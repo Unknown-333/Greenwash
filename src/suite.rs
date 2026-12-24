@@ -184,6 +184,9 @@ impl FileTests {
     }
 }
 
+/// Decides whether a complete set of parameter bindings is acceptable.
+pub type Accept<'a> = &'a dyn Fn(&[(String, Vec<String>)]) -> bool;
+
 /// Bind parameter names in `pattern` to runs of tokens in `text`, so that the
 /// whole of `text` matches and `accept` agrees with the bindings.
 /// A parameter binds only to a bracket-balanced run of tokens, and the search
@@ -193,7 +196,7 @@ pub fn match_pattern(
     text: &[String],
     names: &[String],
     binds: &mut Vec<(String, Vec<String>)>,
-    accept: &dyn Fn(&[(String, Vec<String>)]) -> bool,
+    accept: Accept,
 ) -> bool {
     let mut budget: usize = 20_000;
     mp(pattern, text, names, binds, accept, &mut budget)
@@ -212,7 +215,7 @@ fn mp(
     text: &[String],
     names: &[String],
     binds: &mut Vec<(String, Vec<String>)>,
-    accept: &dyn Fn(&[(String, Vec<String>)]) -> bool,
+    accept: Accept,
     budget: &mut usize,
 ) -> bool {
     if *budget == 0 {

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::analyze::analyze;
+use crate::analyze::analyze_all;
 use crate::git::Repo;
 use crate::report;
 
@@ -219,8 +219,10 @@ pub fn stop(input: &Value) -> Result<StopOutcome> {
         }
         None => repo.resolve("HEAD")?,
     };
-    let cs = repo.changeset(&base, None)?;
-    let rep = analyze(&cs);
+    // Working tree, index and HEAD: a cheat that is committed or staged and then
+    // undone only on disk is still what CI runs.
+    let sets = repo.changesets(&base, None)?;
+    let rep = analyze_all(&sets);
     let note: String = notes.iter().map(|n| format!("({n}.)\n")).collect();
     if rep.findings.is_empty() {
         if note.is_empty() {

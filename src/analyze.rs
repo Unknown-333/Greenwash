@@ -87,6 +87,28 @@ pub fn analyze(cs: &ChangeSet) -> Report {
     report
 }
 
+/// Analyze several views of the same change (working tree, index, HEAD) and
+/// merge the results: a cheat visible in any of them is reported once.
+pub fn analyze_all(sets: &[ChangeSet]) -> Report {
+    let mut out = Report::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (i, cs) in sets.iter().enumerate() {
+        let r = analyze(cs);
+        if i == 0 {
+            out.test_files_checked = r.test_files_checked;
+            out.tests_before = r.tests_before;
+            out.tests_after = r.tests_after;
+        }
+        for item in r.findings.into_iter().chain(r.warnings) {
+            if seen.insert(item.fingerprint()) {
+                out.push(item);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 struct Matching {
     pair: Vec<Option<usize>>,
     merged: Vec<Option<usize>>,

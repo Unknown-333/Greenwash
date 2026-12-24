@@ -126,8 +126,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                 Some(h) => Some(repo.resolve(&h)?),
                 None => None,
             };
-            let cs = repo.changeset(&base_id, head_id.as_deref())?;
-            let rep = analyze::analyze(&cs);
+            let sets = repo.changesets(&base_id, head_id.as_deref())?;
+            let rep = analyze::analyze_all(&sets);
             Ok(emit(&rep, &base_id, format))
         }
         Cmd::Compare { before, after, format } => {
