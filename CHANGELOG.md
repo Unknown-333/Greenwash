@@ -5,6 +5,10 @@
 - GitHub Action (`uses: Unknown-333/Greenwash@v0.1.1`): runs `greenwash check` on a pull request and shows each finding as an annotation on the changed line.
 - `--format github`: GitHub Actions workflow annotations followed by the text report.
 - pre-commit hooks: `greenwash` (built with cargo) and `greenwash-system` (uses the installed binary).
+- `install.ps1` for Windows: `irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex`. Checks the `.sha256`, installs to `%LOCALAPPDATA%\Programs\greenwash` and adds it to the user PATH if missing (`GREENWASH_VERSION`, `GREENWASH_INSTALL_DIR`, `GREENWASH_NO_MODIFY_PATH=1`).
+- `--help` shows examples and exit codes, and describes each `--format` value and the `compare` arguments.
+- Clearer errors: `check` outside a git repository or with an unknown `--base`/`--head` says what to do; `compare` given files instead of folders names them; hook input that is not JSON says so.
+- README: install options, `compare`, trying the hooks by hand, and skipping the pre-commit hook for an intended change.
 
 ## 0.1.0 (2026-12-24)
 
