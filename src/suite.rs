@@ -20,13 +20,17 @@ pub struct Assertion {
     pub note: Option<String>,
     pub text: String,
     pub line: usize,
+    /// The subject is a block of code (Python `with pytest.raises(E): ...`), so the
+    /// check is identified by what it expects, not by that code.
+    pub loose_subject: bool,
 }
 
 impl Assertion {
-    /// Exception and warning checks are identified by what they expect, not by the
-    /// code inside the block: reformatting that code must not hide or fake a match.
+    /// Exception and warning checks written as a block are identified by what they
+    /// expect, not by the code inside the block: reformatting that code must not
+    /// hide or fake a match.
     pub fn keyed_by_expected(&self) -> bool {
-        matches!(self.family.as_str(), "raises" | "warns" | "logs")
+        self.loose_subject && matches!(self.family.as_str(), "raises" | "warns" | "logs")
     }
 
     pub fn canon(&self) -> String {
@@ -62,6 +66,8 @@ impl Assertion {
     pub fn apply_ctx(&mut self, ctx: &Ctx) {
         let reason = if ctx.uncalled {
             Some("inside a function that is never called")
+        } else if ctx.floating {
+            Some("inside a promise callback that is not awaited or returned")
         } else if ctx.dead {
             Some("inside a branch that never runs")
         } else if ctx.unreachable {
@@ -85,6 +91,9 @@ pub struct Ctx {
     pub unreachable: bool,
     pub dead: bool,
     pub uncalled: bool,
+    /// Inside a `.then` / `.catch` callback of a promise chain the test neither
+    /// awaits nor returns: the test can end before the callback runs.
+    pub floating: bool,
     pub depth: u8,
 }
 
@@ -95,11 +104,14 @@ pub enum Row {
     Keyed(Vec<(String, Vec<String>)>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Param {
     pub names: Vec<String>,
     /// Parsed rows, when the table is a literal list.
     pub rows: Option<Vec<Row>>,
+    /// `row_skipped[i]` is true when row `i` is marked skip or xfail
+    /// (`pytest.param(..., marks=pytest.mark.skip)`). Empty means no row is.
+    pub row_skipped: Vec<bool>,
     /// All tokens of the table, used when rows cannot be parsed.
     pub table: Vec<String>,
 }
@@ -167,6 +179,10 @@ pub struct FileTests {
     pub comments: Vec<String>,
     /// Import targets: relative JS specifiers or dotted Python modules.
     pub imports: Vec<String>,
+    /// For each import: the module spec and the local names it binds
+    /// (`from src.cart import total` gives `("src.cart", ["total"])`,
+    /// `import { a as b } from './x'` gives `("./x", ["b"])`).
+    pub import_names: Vec<(String, Vec<String>)>,
 }
 
 impl FileTests {
@@ -180,6 +196,7 @@ impl FileTests {
             uncollected: Vec::new(),
             comments: Vec::new(),
             imports: Vec::new(),
+            import_names: Vec::new(),
         }
     }
 }
@@ -262,8 +279,9 @@ fn mp(
 
 /// Like `table_has`, but a bound value that is a local variable of the old test
 /// may also match through the variable's value (`headers_int = {"foo": 3}`).
-pub fn table_has_with_locals(param: &Param, binds: &[(String, Vec<String>)], old: &TestCase) -> bool {
-    if table_has(param, binds) {
+/// Rows marked skip or xfail count only when `skipped_ok` is true.
+pub fn table_has_with_locals(param: &Param, binds: &[(String, Vec<String>)], old: &TestCase, skipped_ok: bool) -> bool {
+    if table_has_rows(param, binds, skipped_ok) {
         return true;
     }
     let resolved: Vec<(String, Vec<String>)> = binds
@@ -276,16 +294,28 @@ pub fn table_has_with_locals(param: &Param, binds: &[(String, Vec<String>)], old
             (n.clone(), v.clone())
         })
         .collect();
-    table_has(param, &resolved)
+    table_has_rows(param, &resolved, skipped_ok)
 }
 
-/// Does some row of the table hold exactly these bound values?
+/// Does some row that runs hold exactly these bound values?
 pub fn table_has(param: &Param, binds: &[(String, Vec<String>)]) -> bool {
+    table_has_rows(param, binds, false)
+}
+
+fn table_has_rows(param: &Param, binds: &[(String, Vec<String>)], skipped_ok: bool) -> bool {
     if binds.is_empty() {
         return true;
     }
     match &param.rows {
-        Some(rows) => rows.iter().any(|row| match row {
+        Some(rows) => rows.iter().enumerate().any(|(i, row)| {
+            (skipped_ok || !param.row_skipped.get(i).copied().unwrap_or(false)) && row_has(param, row, binds)
+        }),
+        None => binds.iter().all(|(_, v)| crate::lang::contains_run(&param.table, v)),
+    }
+}
+
+fn row_has(param: &Param, row: &Row, binds: &[(String, Vec<String>)]) -> bool {
+    match row {
             Row::Positional(vals) => binds.iter().all(|(name, v)| {
                 let Some(i) = param.names.iter().position(|n| n == name) else {
                     return false;
@@ -295,7 +325,5 @@ pub fn table_has(param: &Param, binds: &[(String, Vec<String>)]) -> bool {
             Row::Keyed(pairs) => binds
                 .iter()
                 .all(|(name, v)| pairs.iter().any(|(k, pv)| k == name && pv == v)),
-        }),
-        None => binds.iter().all(|(_, v)| crate::lang::contains_run(&param.table, v)),
     }
 }

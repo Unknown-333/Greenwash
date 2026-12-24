@@ -596,7 +596,7 @@ impl<'a, 't> Py<'a, 't> {
         if count == 0 {
             return (None, 0);
         }
-        (Some(Param { names, rows, table }), skips)
+        (Some(Param { names, rows, row_skipped: Vec::new(), table }), skips)
     }
 
     fn loop_param(&self, body: Node<'t>) -> Option<Param> {
@@ -621,7 +621,7 @@ impl<'a, 't> Py<'a, 't> {
                     names.reverse();
                     let table = self.resolve(right, Some(body));
                     let rows = self.rows(table, names.len());
-                    return Some(Param { names, rows, table: self.toks(table) });
+                    return Some(Param { names, rows, row_skipped: Vec::new(), table: self.toks(table) });
                 }
             }
             if matches!(n.kind(), "function_definition" | "class_definition") && n != body {
@@ -654,6 +654,7 @@ impl<'a, 't> Py<'a, 't> {
             note: None,
             text: snippet(at, self.src),
             line: line(at),
+            loose_subject: false,
         };
         if family == "eq" || family == "not_eq" {
             if !a.subject.is_empty() && a.subject == a.expected {
@@ -939,6 +940,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                         continue;
                     }
                     if let Some(mut a) = self.py.raises(v, block_toks.clone(), v) {
+                        a.loose_subject = true;
                         a.apply_ctx(&ctx);
                         out.push(a);
                         continue;

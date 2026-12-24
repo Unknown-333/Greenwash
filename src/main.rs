@@ -163,7 +163,20 @@ fn main() -> ExitCode {
             e.exit();
         }
     };
-    let result = std::panic::catch_unwind(|| run(cli));
+    // The parsers and walkers recurse once per syntax-tree level. A very long
+    // `'a' + 'b' + ...` chain nests deeply, and a stack overflow cannot be caught
+    // like a panic, so the work runs on a thread with a large stack.
+    let worker = std::thread::Builder::new()
+        .name("greenwash".into())
+        .stack_size(512 << 20)
+        .spawn(move || std::panic::catch_unwind(|| run(cli)));
+    let result = match worker {
+        Ok(handle) => handle.join().unwrap_or_else(|_| Err(Box::new("worker thread failed"))),
+        Err(e) => {
+            eprintln!("greenwash: error: cannot start the worker thread: {e}");
+            return ExitCode::from(if is_hook { 1 } else { 2 });
+        }
+    };
     match result {
         Ok(Ok(code)) => ExitCode::from(code),
         Ok(Err(e)) => {

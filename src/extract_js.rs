@@ -265,7 +265,7 @@ impl<'a, 't> Js<'a, 't> {
         };
         let names = func.map(|f| fn_params(f, self.src)).unwrap_or_default();
         let rows = self.rows(table, names.len());
-        Some(Param { names, rows, table: self.toks(table) })
+        Some(Param { names, rows, row_skipped: Vec::new(), table: self.toks(table) })
     }
 
     fn rows(&self, table: Node, n_names: usize) -> Option<Vec<Row>> {
@@ -444,6 +444,7 @@ impl<'a, 't> Js<'a, 't> {
             note: None,
             text: snippet(at, src),
             line: line(at),
+            loose_subject: false,
         };
         if let Some(sn) = s {
             let lit = is_literal(sn, src);
