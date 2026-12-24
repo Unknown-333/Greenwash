@@ -1,14 +1,20 @@
 name: action-test
 
 # Runs the action in this repo against a throwaway repository: an honest change
-# must pass and a weakened test must fail.
+# must pass and a weakened test must fail. By default it uses greenwash built
+# from this commit; run it by hand with version=latest (or a tag) to test the
+# release download end to end.
 on:
   push:
     branches: [main, dev]
-    paths: [action.yml, .github/workflows/action-test.yml]
+    paths: [action.yml, install.sh, src/**, .github/workflows/action-test.yml]
   pull_request:
-    paths: [action.yml, .github/workflows/action-test.yml]
+    paths: [action.yml, install.sh, src/**, .github/workflows/action-test.yml]
   workflow_dispatch:
+    inputs:
+      version:
+        description: greenwash version for the action ("installed" builds this commit)
+        default: installed
 
 permissions:
   contents: read
@@ -20,8 +26,20 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ inputs.version || 'installed' }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.VERSION == 'installed'
+      - uses: Swatinem/rust-cache@v2
+        if: env.VERSION == 'installed'
+      - name: Build greenwash from this commit
+        if: env.VERSION == 'installed'
+        shell: bash
+        run: |
+          cargo build --release --locked
+          echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
       - name: Make a sample repository
         shell: bash
         run: |
@@ -40,6 +58,7 @@ jobs:
         with:
           working-directory: ${{ env.SAMPLE }}
           base: HEAD~1
+          version: ${{ env.VERSION }}
       - name: Weaken a test
         shell: bash
         run: |
@@ -53,9 +72,44 @@ jobs:
         with:
           working-directory: ${{ env.SAMPLE }}
           base: HEAD~1
+          version: ${{ env.VERSION }}
       - name: Expect the failure
         shell: bash
         run: |
           echo "outcome=${{ steps.cheat.outcome }} exit=${{ steps.cheat.outputs.exit-code }}"
           test "${{ steps.cheat.outcome }}" = failure
           test "${{ steps.cheat.outputs.exit-code }}" = 1
+      - name: Report-only mode does not fail
+        id: soft
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+          version: ${{ env.VERSION }}
+          fail-on-findings: "false"
+      - name: Expect findings without failure
+        shell: bash
+        run: test "${{ steps.soft.outputs.exit-code }}" = 1
+
+  install-script:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install a pinned release
+        shell: bash
+        run: |
+          GREENWASH_VERSION=v0.1.0 GREENWASH_INSTALL_DIR="$RUNNER_TEMP/pinned" sh install.sh
+          "$RUNNER_TEMP/pinned/greenwash" --version | grep -x 'greenwash 0.1.0'
+      - name: Install the latest release
+        shell: bash
+        run: |
+          GREENWASH_INSTALL_DIR="$RUNNER_TEMP/latest" sh install.sh
+          "$RUNNER_TEMP/latest/greenwash" --version
+      - name: Reject a bad version
+        shell: bash
+        run: |
+          if GREENWASH_VERSION=nope GREENWASH_INSTALL_DIR="$RUNNER_TEMP/bad" sh install.sh; then exit 1; fi

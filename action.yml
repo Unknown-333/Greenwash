@@ -7,9 +7,12 @@ branding:
 
 inputs:
   version:
-    description: Release tag to use, for example v0.1.0. Default is the latest release.
+    description: >-
+      Release tag to download, for example v0.1.1, or "latest". Default: the release matching the
+      action's own tag when used as Unknown-333/Greenwash@vX.Y.Z, otherwise the latest release.
+      "installed" skips the download and uses the greenwash already on PATH.
     required: false
-    default: latest
+    default: ""
   base:
     description: Base revision. Default is the merge base with the pull request's target branch, or the parent commit on a push.
     required: false
@@ -31,35 +34,26 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Download greenwash
+    - name: Install greenwash
+      if: inputs.version != 'installed'
       shell: bash
       env:
-        GH_TOKEN: ${{ github.token }}
         VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        GREENWASH_INSTALL_DIR: ${{ runner.temp }}/greenwash-bin
       run: |
-        set -euo pipefail
-        case "${RUNNER_OS}-${RUNNER_ARCH}" in
-          Linux-X64)   target=x86_64-unknown-linux-gnu; ext=tar.gz ;;
-          macOS-ARM64) target=aarch64-apple-darwin;     ext=tar.gz ;;
-          macOS-X64)   target=x86_64-apple-darwin;      ext=tar.gz ;;
-          Windows-X64) target=x86_64-pc-windows-msvc;   ext=zip ;;
-          *) echo "::error::greenwash has no build for ${RUNNER_OS}-${RUNNER_ARCH}"; exit 2 ;;
-        esac
-        dir="${RUNNER_TEMP}/greenwash-bin"
-        mkdir -p "$dir"
-        cd "$dir"
-        tag=()
-        if [ "$VERSION" != "latest" ]; then tag=("$VERSION"); fi
-        gh release download "${tag[@]}" --repo Unknown-333/Greenwash --pattern "greenwash-*-${target}.${ext}" --pattern "greenwash-*-${target}.${ext}.sha256" --clobber
-        archive=$(ls greenwash-*-"${target}.${ext}")
-        want=$(cut -d' ' -f1 "${archive}.sha256" | tr -d '\r')
-        if command -v sha256sum >/dev/null; then got=$(sha256sum "$archive" | cut -d' ' -f1); else got=$(shasum -a 256 "$archive" | cut -d' ' -f1); fi
-        if [ "$want" != "$got" ]; then echo "::error::checksum mismatch for $archive"; exit 2; fi
-        if [ "$ext" = zip ]; then
-          if command -v unzip >/dev/null; then unzip -q -o "$archive"; else powershell -NoProfile -Command "Expand-Archive -Force -Path '$archive' -DestinationPath ."; fi
-        else tar -xzf "$archive"; fi
-        bin=$(dirname "$(ls greenwash-*-"${target}"/greenwash* | head -n1)")
-        echo "$dir/$bin" >> "$GITHUB_PATH"
+        set -eu
+        v="$VERSION"
+        if [ -z "$v" ]; then
+          # Pin the binary to the action's tag (Unknown-333/Greenwash@v0.1.1 -> v0.1.1).
+          ref="${ACTION_REF:-$(basename "$GITHUB_ACTION_PATH")}"
+          case "$ref" in v[0-9]*) v="$ref" ;; *) v=latest ;; esac
+        fi
+        if ! GREENWASH_VERSION="$v" sh "$GITHUB_ACTION_PATH/install.sh"; then
+          echo "::error::could not install greenwash $v"
+          exit 2
+        fi
+        echo "$GREENWASH_INSTALL_DIR" >> "$GITHUB_PATH"
 
     - name: Check
       id: check
@@ -71,6 +65,12 @@ runs:
         FAIL: ${{ inputs.fail-on-findings }}
       run: |
         set -uo pipefail
+        if ! command -v greenwash >/dev/null 2>&1; then
+          echo "::error::greenwash is not on PATH"
+          echo "exit-code=2" >> "$GITHUB_OUTPUT"
+          exit 2
+        fi
+        greenwash --version
         if [ -z "$BASE" ]; then
           if [ -n "$PR_BASE" ]; then
             git fetch --quiet --no-tags origin "$PR_BASE" || true
