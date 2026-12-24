@@ -41,9 +41,23 @@ Moved, renamed, split and parameterized tests, reformatting, CRLF line endings, 
 
 ## Install
 
+Download the binary for your system from the [latest release](https://github.com/Unknown-333/Greenwash/releases/latest), unpack it and put `greenwash` (`greenwash.exe` on Windows) on your PATH. Builds: Windows x64, Linux x64, macOS Apple Silicon and Intel. Each archive has a `.sha256` file next to it.
+
+Or build it with Rust 1.88 or newer:
+
 ```
-cargo install --path .
+cargo install --git https://github.com/Unknown-333/Greenwash greenwash
 ```
+
+## Quick start with Claude Code
+
+```
+cd your-project
+greenwash init          # adds the hooks to .claude/settings.json
+greenwash check         # optional: check what is changed right now
+```
+
+Then use Claude Code as usual. When the agent stops after deleting, skipping or loosening a test, it is sent back once with the list of findings and asked to restore the tests or explain the change to you.
 
 ## Use
 

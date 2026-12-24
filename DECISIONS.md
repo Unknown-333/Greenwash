@@ -50,7 +50,15 @@ One line per choice, with the reason.
 - Removed a rule that called `expect(x).toBe(saved)` "always passes" when `saved` was a local copy of `x`. Reason: on vue and vitest it flagged dozens of real checks that a mocked value was restored.
 - Added `.github/workflows/ci.yml` for the repo's own tests on Windows, Linux and macOS. Reason: the tool had only been run on Windows; this is CI for this repo, not the GitHub Action integration the brief puts out of scope.
 - Pushes go to `dev` and reach `main` through PRs (#1, #2). Reason: the agent's policy blocks direct pushes to `main`; the owner asked for the PRs to be merged.
-- Kept the official tree-sitter-typescript 0.23.2 grammar even though it cannot read some newer TypeScript syntax in jest's tests. Reason: the only newer crate (tree-sitter-typescript-next) is an unknown fork, and the brief asks for well-maintained crates.
+- Kept the official tree-sitter-typescript 0.23.2 grammar even though it cannot read some newer TypeScript syntax in jest's tests.
+
+## Release
+
+- The owner chose to keep the name greenwash and asked for a release. Reason to note it: RIVALS.md shows the name is taken on PyPI and by a GitHub project with the same purpose; crates.io and npm were free.
+- License: MIT. Reason: the most common permissive license; the owner did not name one.
+- Release binaries are built by `.github/workflows/release.yml` when a GitHub release is published: Windows x64 (MSVC), Linux x64 (glibc), macOS arm64 and x64, each with a SHA-256 file, after `cargo test` on the same runner. Reason: one download with no Rust toolchain needed, and the tests run on each platform before its binary ships.
+- `rust-version = 1.88`. Reason: the code uses let chains, stable since 1.88.
+- Release profile uses `lto`, `codegen-units = 1` and `strip`. Reason: a faster, smaller binary for a tool that runs at every agent stop. Reason: the only newer crate (tree-sitter-typescript-next) is an unknown fork, and the brief asks for well-maintained crates.
 
 ## Hooks
 
