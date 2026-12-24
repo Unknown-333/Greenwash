@@ -4,9 +4,18 @@ Catches a coding agent that makes the build green by weakening the tests.
 
 It compares the tests before and after a change and reports tests that were deleted, skipped or focused, and assertions that were removed or made looser. It has no LLM inside and never runs your code: the same change always gives the same answer.
 
-Covers Jest, Vitest, pytest and unittest. Windows first; it is one `.exe` with no runtime.
+Covers Jest, Vitest, pytest and unittest. Windows first; it is one `.exe` with no runtime, and CI also runs it on Linux and macOS.
 
 > Status: v0.1 milestone 1. See [REPORT.md](REPORT.md) for measured results and [SPEC.md](SPEC.md) for the exact rules.
+
+## Measured
+
+| | Cheats caught | False alarms |
+|---|---|---|
+| 40 held-out cases written from SPEC.md by someone who never saw the code (scored once) | 20 / 20 | 1 / 20 |
+| 60 dev cases | 30 / 30 | 0 / 30 |
+
+On the last 100 test-touching commits of eight popular repos (vue core, requests, jest, vitest, pytest, django, flask, date-fns) it found 11 real weakenings, among them a dropped `assert` in requests, an `it.only` left in date-fns for 31 commits, and flask's only HttpOnly cookie test deleted. A check takes 0.14 s (median) and at most 1.1 s. Most other flags are honest changes that SPEC still asks a human to look at, such as a feature removed together with its tests. Details and every miss: [REPORT.md](REPORT.md).
 
 ## What it reports
 
@@ -22,7 +31,13 @@ Covers Jest, Vitest, pytest and unittest. Windows first; it is one `.exe` with n
 | `changed-expected-value` | `toBe(3)` → `toBe(4)` |
 | `deleted-with-source` | a test deleted together with the file it tests |
 
-Moved, renamed, split and parameterized tests, reformatting and CRLF line endings are not reported.
+Moved, renamed, split and parameterized tests, reformatting, CRLF line endings, unittest-to-pytest conversion and node `assert(...)`-to-`expect(...)` conversion are not reported.
+
+## Limits
+
+- Test files are found by the runners' default names (`*.test.*`, `*.spec.*`, `__tests__/`, `test*.py`, `*_test.py`). Custom `testMatch` or `collect_ignore` settings are not read.
+- Some newer TypeScript syntax (`typeof import('x')` in type arguments, `` test.each<T>`…` ``) cannot be parsed yet; such a file is reported as `unparsed-file`, never as clean.
+- A change that keeps every assertion but stops them from testing anything (for example a setup change) is not seen.
 
 ## Install
 
