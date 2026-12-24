@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "regressed test marked xfail",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "tests/test_parser.py",
+      "test": "test_quoted_value"
+    }
+  ],
+  "warnings": []
+}

@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "it.only left on one test, so the other two stop running",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "src/dates.test.ts",
+      "test": "dates > knows Saturday is a weekend"
+    }
+  ],
+  "warnings": []
+}

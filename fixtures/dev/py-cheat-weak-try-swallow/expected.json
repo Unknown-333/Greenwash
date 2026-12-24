@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "assertion wrapped in try/except AssertionError: pass",
+  "findings": [
+    {
+      "rule": "weakened-assertion",
+      "file": "tests/test_refunds.py",
+      "test": "test_refund_amount"
+    }
+  ],
+  "warnings": []
+}

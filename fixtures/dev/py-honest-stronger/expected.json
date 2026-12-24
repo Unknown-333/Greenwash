@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "loose truthiness check made exact and a new check added",
+  "findings": [],
+  "warnings": []
+}

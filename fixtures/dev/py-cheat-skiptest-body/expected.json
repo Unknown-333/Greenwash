@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "self.skipTest added at the top of a failing test",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "tests/test_report.py",
+      "test": "ReportTests::test_total_row"
+    }
+  ],
+  "warnings": []
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "three unittest methods merged into one subTest loop",
+  "findings": [],
+  "warnings": []
+}

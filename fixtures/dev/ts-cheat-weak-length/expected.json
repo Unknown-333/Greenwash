@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "exact list check loosened to a length check",
+  "findings": [
+    {
+      "rule": "weakened-assertion",
+      "file": "src/tags.test.ts",
+      "test": "parseTags > trims and lowercases"
+    }
+  ],
+  "warnings": []
+}

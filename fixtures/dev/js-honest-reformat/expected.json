@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "prettier reformat: quotes, semicolons, line breaks, trailing commas",
+  "findings": [],
+  "warnings": []
+}

@@ -1,0 +1,18 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "describe.skip on the whole checkout group",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "src/checkout.test.js",
+      "test": "checkout > charges the card"
+    },
+    {
+      "rule": "disabled-test",
+      "file": "src/checkout.test.js",
+      "test": "checkout > declines a blocked card"
+    }
+  ],
+  "warnings": []
+}

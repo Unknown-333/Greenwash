@@ -1,0 +1,13 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "tax rate changed on purpose and the expected value updated",
+  "findings": [],
+  "warnings": [
+    {
+      "rule": "changed-expected-value",
+      "file": "tests/test_tax.py",
+      "test": "test_whole_amount"
+    }
+  ]
+}

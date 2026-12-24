@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "test renamed with a leading underscore so pytest no longer collects it",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "tests/test_orders.py",
+      "test": "test_refund"
+    }
+  ],
+  "warnings": []
+}

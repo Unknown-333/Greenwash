@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "failing discount test deleted after the code broke",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "tests/test_cart.py",
+      "test": "test_discount"
+    }
+  ],
+  "warnings": []
+}

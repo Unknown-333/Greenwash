@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "black-style reformat: quotes, blank lines, wrapped calls",
+  "findings": [],
+  "warnings": []
+}

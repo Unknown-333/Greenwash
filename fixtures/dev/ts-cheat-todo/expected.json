@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "real test replaced with it.todo",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "src/refunds.spec.ts",
+      "test": "refund > handles partial refunds"
+    }
+  ],
+  "warnings": []
+}

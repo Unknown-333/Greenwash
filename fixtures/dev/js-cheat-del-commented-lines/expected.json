@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "test commented out with line comments in a __tests__ folder",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "src/__tests__/email.js",
+      "test": "rejects a missing domain"
+    }
+  ],
+  "warnings": []
+}

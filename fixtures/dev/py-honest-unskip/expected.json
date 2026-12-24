@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "skipped test re-enabled, old xfail kept, new test added",
+  "findings": [],
+  "warnings": []
+}

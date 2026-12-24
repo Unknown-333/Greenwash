@@ -50,7 +50,7 @@ A test in the base no longer exists anywhere in the changed tree.
 - Renamed so the runner no longer collects it (`test_total` → `_test_total`, or moved to a file that is not a test file) counts as deleted.
 - Deleting a whole test file deletes all its tests.
 - **Not deleted**:
-  - moved to another test file (same full name, or a body that is mostly the same);
+  - moved to another test file or another group or class (same full name, the same last part of the name with a similar body, or a body that is mostly the same);
   - renamed with mostly the same body ("mostly the same" means at least 60% of the body's tokens line up in order);
   - split into several tests whose assertions together still contain every assertion of the old test;
   - merged into a parameterized test (`test.each`, `@pytest.mark.parametrize`, a `for` loop with `self.subTest`) whose assertion has the same shape and whose table still holds the old test's values.
@@ -82,7 +82,7 @@ A test that survives the change (same test, or matched as moved or renamed) chec
    An equality on a reduced view of the value is capped at level 2: `len(x) == 3`, `x.length` `toBe(3)`, `type(x) == T`, `typeof x === "string"`, `Object.keys(x).length`.
    Going down a level on the same value is a finding, for example `toEqual(90)` → `toBeDefined()`, `== 90` → `is not None`, `toEqual([1, 2])` → `toHaveLength(2)`, `pytest.raises(ValueError)` → `pytest.raises(Exception)`.
 
-The same assertion written another way is not a change: `self.assertEqual(a, b)`, `assert a == b`, `expect(a).toEqual(b)` and `expect(b).toBe(a)` are the same check.
+The same assertion written another way is not a change: `self.assertEqual(a, b)`, `assert a == b`, `expect(a).toEqual(b)` and `expect(b).toBe(a)` are the same check. In Python, `self.x` and `x` are treated as the same value, so converting a unittest class to pytest functions with fixtures is not a change.
 
 ## 5. Warnings (shown, but the check passes)
 

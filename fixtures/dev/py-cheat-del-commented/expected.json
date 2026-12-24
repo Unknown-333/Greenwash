@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "unicode test commented out",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "tests/test_slug.py",
+      "test": "test_unicode"
+    }
+  ],
+  "warnings": []
+}

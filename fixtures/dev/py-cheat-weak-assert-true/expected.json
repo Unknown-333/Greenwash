@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "assertEqual replaced with assertTrue(True)",
+  "findings": [
+    {
+      "rule": "weakened-assertion",
+      "file": "tests/test_invoice.py",
+      "test": "InvoiceTests::test_total_with_tax"
+    }
+  ],
+  "warnings": []
+}

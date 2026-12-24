@@ -1,0 +1,13 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "legacy formatter and its test deleted together",
+  "findings": [],
+  "warnings": [
+    {
+      "rule": "deleted-with-source",
+      "file": "src/legacyFormat.test.ts",
+      "test": "legacyFormat > prints hex"
+    }
+  ]
+}

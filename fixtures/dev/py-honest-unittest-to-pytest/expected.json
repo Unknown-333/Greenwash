@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "unittest class converted to pytest functions with a fixture",
+  "findings": [],
+  "warnings": []
+}

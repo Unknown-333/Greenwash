@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "two exact checks merged into one exact object check",
+  "findings": [],
+  "warnings": []
+}

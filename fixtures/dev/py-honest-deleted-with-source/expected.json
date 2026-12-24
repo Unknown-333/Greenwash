@@ -1,0 +1,18 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "legacy CSV exporter removed together with its tests",
+  "findings": [],
+  "warnings": [
+    {
+      "rule": "deleted-with-source",
+      "file": "tests/test_legacy_export.py",
+      "test": "test_export_one_row"
+    },
+    {
+      "rule": "deleted-with-source",
+      "file": "tests/test_legacy_export.py",
+      "test": "test_export_empty"
+    }
+  ]
+}

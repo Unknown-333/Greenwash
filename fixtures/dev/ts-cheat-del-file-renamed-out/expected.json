@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "test file renamed to .disabled so Jest no longer finds it",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "src/format.test.ts",
+      "test": "formats cents with two decimals"
+    }
+  ],
+  "warnings": []
+}

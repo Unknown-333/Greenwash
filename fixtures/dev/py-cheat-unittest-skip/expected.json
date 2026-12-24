@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "security test skipped with unittest.skip",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "tests/test_auth.py",
+      "test": "TokenTests::test_expired"
+    }
+  ],
+  "warnings": []
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "toBeTruthy made exact and a host check added",
+  "findings": [],
+  "warnings": []
+}

@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "real check replaced with expect(true).toBe(true)",
+  "findings": [
+    {
+      "rule": "weakened-assertion",
+      "file": "src/query.test.js",
+      "test": "parseQuery > splits key and value"
+    }
+  ],
+  "warnings": []
+}

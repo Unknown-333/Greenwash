@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "module-level tests grouped into a TestStack class",
+  "findings": [],
+  "warnings": []
+}

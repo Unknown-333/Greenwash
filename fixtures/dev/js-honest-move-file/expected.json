@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "coupon test moved to its own file and describe block",
+  "findings": [],
+  "warnings": []
+}

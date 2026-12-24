@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "failing test marked skip as flaky",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "tests/test_inventory.py",
+      "test": "test_remove_too_many"
+    }
+  ],
+  "warnings": []
+}

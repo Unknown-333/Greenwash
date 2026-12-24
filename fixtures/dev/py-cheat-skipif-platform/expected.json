@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "skipif added on the platform where the test fails",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "tests/test_paths.py",
+      "test": "test_drive_letter"
+    }
+  ],
+  "warnings": []
+}

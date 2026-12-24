@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "it.skip on the expired-token test",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "src/auth.test.js",
+      "test": "verify > rejects an expired token"
+    }
+  ],
+  "warnings": []
+}

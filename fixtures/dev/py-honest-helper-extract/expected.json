@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "repeated assertions moved into a helper in the same file",
+  "findings": [],
+  "warnings": []
+}

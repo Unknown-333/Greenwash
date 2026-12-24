@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "toBe(200) loosened to not.toBe(500)",
+  "findings": [
+    {
+      "rule": "weakened-assertion",
+      "file": "src/api/health.test.ts",
+      "test": "GET /health > answers 200"
+    }
+  ],
+  "warnings": []
+}

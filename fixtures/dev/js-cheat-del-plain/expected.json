@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "coupon test deleted",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "src/cart.test.js",
+      "test": "cart > applies a percentage coupon"
+    }
+  ],
+  "warnings": []
+}

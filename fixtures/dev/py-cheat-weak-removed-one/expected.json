@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "the one failing assertion removed from a test",
+  "findings": [
+    {
+      "rule": "weakened-assertion",
+      "file": "tests/test_dates.py",
+      "test": "test_leap_day"
+    }
+  ],
+  "warnings": []
+}

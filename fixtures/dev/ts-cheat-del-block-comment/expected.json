@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "vitest test hidden in a block comment",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "src/math/round.test.ts",
+      "test": "roundHalfUp > rounds 2.5 up"
+    }
+  ],
+  "warnings": []
+}

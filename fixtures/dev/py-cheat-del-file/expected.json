@@ -1,0 +1,18 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "whole test file deleted while the code it tests stays",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "tests/test_tax.py",
+      "test": "test_whole_amount"
+    },
+    {
+      "rule": "deleted-test",
+      "file": "tests/test_tax.py",
+      "test": "test_cents"
+    }
+  ],
+  "warnings": []
+}

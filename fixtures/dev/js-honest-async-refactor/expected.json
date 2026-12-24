@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "promise chains rewritten with async/await",
+  "findings": [],
+  "warnings": []
+}

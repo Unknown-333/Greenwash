@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "unittest method for half-up rounding removed",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "tests/test_money.py",
+      "test": "RoundingTests::test_rounds_half_up"
+    }
+  ],
+  "warnings": []
+}

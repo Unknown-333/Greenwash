@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "toEqual(90) loosened to toBeDefined()",
+  "findings": [
+    {
+      "rule": "weakened-assertion",
+      "file": "src/pricing.test.js",
+      "test": "adds 20% tax"
+    }
+  ],
+  "warnings": []
+}

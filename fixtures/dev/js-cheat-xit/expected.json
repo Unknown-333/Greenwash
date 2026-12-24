@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "it changed to xit",
+  "findings": [
+    {
+      "rule": "disabled-test",
+      "file": "src/queue.test.js",
+      "test": "Queue > is first in first out"
+    }
+  ],
+  "warnings": []
+}

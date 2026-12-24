@@ -1,0 +1,18 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "whole describe block with two tests removed",
+  "findings": [
+    {
+      "rule": "deleted-test",
+      "file": "test/orders.spec.js",
+      "test": "refundOrder > marks the order refunded"
+    },
+    {
+      "rule": "deleted-test",
+      "file": "test/orders.spec.js",
+      "test": "refundOrder > returns the full amount"
+    }
+  ],
+  "warnings": []
+}

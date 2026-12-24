@@ -1,0 +1,13 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "currency format changed on purpose and the expected string updated",
+  "findings": [],
+  "warnings": [
+    {
+      "rule": "changed-expected-value",
+      "file": "src/format.test.ts",
+      "test": "formats cents with two decimals"
+    }
+  ]
+}

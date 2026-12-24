@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "tests regrouped into nested describe blocks",
+  "findings": [],
+  "warnings": []
+}

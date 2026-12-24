@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "the failing role assertion removed",
+  "findings": [
+    {
+      "rule": "weakened-assertion",
+      "file": "src/user.test.ts",
+      "test": "makeUser fills defaults"
+    }
+  ],
+  "warnings": []
+}

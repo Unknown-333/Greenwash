@@ -1,0 +1,13 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "pytest.raises(ValueError, match=...) loosened to Exception",
+  "findings": [
+    {
+      "rule": "weakened-assertion",
+      "file": "tests/test_account.py",
+      "test": "test_withdraw_negative"
+    }
+  ],
+  "warnings": []
+}
