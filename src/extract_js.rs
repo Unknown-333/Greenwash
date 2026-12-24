@@ -661,6 +661,7 @@ impl<'a, 't> Js<'a, 't> {
             early_return = w.early_return(b);
             ctx_skip = self.ctx_skip(f, b);
         }
+        let guarded = body.is_some_and(|b| crate::suite::first_check_is_guarded(b, &assertions.iter().filter(|a| a.level > 0).map(|a| a.line).collect::<Vec<_>>()));
         out.tests.push(TestCase {
             file: self.path.to_string(),
             groups: g.names.clone(),
@@ -676,6 +677,7 @@ impl<'a, 't> Js<'a, 't> {
             param_skips: 0,
             early_return,
             locals: body.map(|b| self.locals(b)).unwrap_or_default(),
+            guarded,
         });
     }
 
@@ -1176,7 +1178,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 }
                 return Some(inner);
             }
-            let helper_like = ["assert", "check", "verify", "expect", "should", "validate"].iter().any(|p| {
+            // A helper that is not defined in this file counts only when its name says
+            // it asserts. `validateX(...)` or `checkX(...)` is usually the code under test.
+            let helper_like = ["assert", "expect"].iter().any(|p| {
                 name.strip_prefix(p).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase() || c == '_'))
             });
             if helper_like {

@@ -194,8 +194,25 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
         }
     }
 
+    // Merges into a parameterized test are decided before renames: a test folded
+    // into `it.each` must not be mistaken for a rename of a similar neighbour.
+    let params: Vec<usize> = (0..a.len()).filter(|&ai| a[ai].param.is_some()).collect();
+    let mut merged: Vec<Option<usize>> = vec![None; b.len()];
+    let mut merged_skipped: Vec<bool> = vec![false; b.len()];
+    for bi in 0..b.len() {
+        if pair[bi].is_some() || b[bi].param.is_some() {
+            continue;
+        }
+        merged[bi] = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], false));
+        if merged[bi].is_none()
+            && let Some(ai) = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], true)) {
+                merged[bi] = Some(ai);
+                merged_skipped[bi] = true;
+            }
+    }
+
     // 4. Renamed: a mostly identical body.
-    let open_b: Vec<usize> = (0..b.len()).filter(|i| pair[*i].is_none()).collect();
+    let open_b: Vec<usize> = (0..b.len()).filter(|i| pair[*i].is_none() && merged[*i].is_none()).collect();
     let open_a: Vec<usize> = (0..a.len()).filter(|i| !taken[*i]).collect();
     let wide = open_b.len() * open_a.len() > 40_000;
     let mut cands: Vec<(f64, usize, usize)> = Vec::new();
@@ -221,22 +238,6 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
         }
     }
 
-    // 5. Merged into a parameterized test. A merge whose only matching row is
-    // marked skip or xfail is recorded separately: the old test no longer runs.
-    let mut merged: Vec<Option<usize>> = vec![None; b.len()];
-    let mut merged_skipped: Vec<bool> = vec![false; b.len()];
-    for bi in 0..b.len() {
-        if pair[bi].is_some() || b[bi].param.is_some() {
-            continue;
-        }
-        let params: Vec<usize> = (0..a.len()).filter(|&ai| a[ai].param.is_some()).collect();
-        merged[bi] = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], false));
-        if merged[bi].is_none()
-            && let Some(ai) = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], true)) {
-                merged[bi] = Some(ai);
-                merged_skipped[bi] = true;
-            }
-    }
     Matching { pair, merged, merged_skipped, taken }
 }
 
@@ -360,7 +361,7 @@ impl<'r, 'x> Engine<'r, 'x> {
         if at.param_skips > bt.param_skips {
             return Some("a parameter case is now marked skip or xfail".to_string());
         }
-        if at.early_return.is_some() && bt.early_return.is_none() {
+        if at.early_return.is_some() && bt.early_return.is_none() && !bt.guarded {
             return Some("now returns early, before any assertion runs".to_string());
         }
         None

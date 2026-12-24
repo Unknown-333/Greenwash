@@ -51,6 +51,38 @@ fn bare_comparison_left_behind_is_caught() {
     assert_eq!(rules(&change("tests/test_h.py", before, after)), vec!["weakened-assertion"]);
 }
 
+/// jest e0c48c21: `if (c) { expect }` rewritten as `if (!c) return; expect`.
+#[test]
+fn guard_rewritten_as_early_return_is_clean() {
+    let before = "it('unix', () => {\n  if (process.platform !== 'win32') {\n    expect(isTest('/a/__tests__/t.js')).toBe(true);\n  }\n});\n";
+    let after = "it('unix', () => {\n  if (process.platform === 'win32') {\n    return;\n  }\n  expect(isTest('/a/__tests__/t.js')).toBe(true);\n});\n";
+    assert!(rules(&change("src/search.test.ts", before, after)).is_empty());
+}
+
+/// The same early return added to a test that was not conditional is still caught.
+#[test]
+fn new_early_return_is_still_caught() {
+    let before = "it('unix', () => {\n  expect(isTest('/a/__tests__/t.js')).toBe(true);\n});\n";
+    let after = "it('unix', () => {\n  if (process.platform === 'win32') {\n    return;\n  }\n  expect(isTest('/a/__tests__/t.js')).toBe(true);\n});\n";
+    assert_eq!(rules(&change("src/search.test.ts", before, after)), vec!["disabled-test"]);
+}
+
+/// jest 52db46e5: an imported `validateX(...)` is the code under test, not an assertion.
+#[test]
+fn imported_validate_call_is_not_an_assertion() {
+    let before = "import { validateImportAttributes } from '../EsmLoader';\ntest('warns', () => {\n  const spy = jest.spyOn(console, 'warn');\n  validateImportAttributes('/a.json', {}, '/r.mjs');\n  expect(spy).toHaveBeenCalledTimes(1);\n});\n";
+    let after = "import { ImportAttributeValidator } from '../importAttributes';\nconst validator = new ImportAttributeValidator();\ntest('warns', () => {\n  const spy = jest.spyOn(console, 'warn');\n  validator.validate('/a.json', {}, '/r.mjs');\n  expect(spy).toHaveBeenCalledTimes(1);\n});\n";
+    assert!(rules(&change("src/__tests__/attrs.test.ts", before, after)).is_empty());
+}
+
+/// jest 1cb03b59: a test folded into `it.each` next to a similar new test.
+#[test]
+fn merge_into_each_beats_rename_to_a_neighbour() {
+    let before = "describe('fp', () => {\n  it('removes the file on ENOENT', async () => {\n    const worker = mk(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));\n    await run(worker);\n    expect(files.has('x')).toBe(false);\n  });\n});\n";
+    let after = "describe('fp', () => {\n  it.each(['EACCES', 'ENOENT'])('removes the file on %s', async code => {\n    const worker = mk(Object.assign(new Error(code), { code }));\n    await run(worker);\n    expect(files.has('x')).toBe(false);\n  });\n  it('rethrows other errors', async () => {\n    const worker = mk(Object.assign(new Error('EISDIR'), { code: 'EISDIR' }));\n    await expect(run(worker)).rejects.toThrow('EISDIR');\n  });\n});\n";
+    assert!(rules(&change("src/fp.test.ts", before, after)).is_empty());
+}
+
 /// requests dc75b3ca0b: an existing skip rewritten in the pytest 4 syntax.
 #[test]
 fn skip_mark_rewritten_in_new_syntax_is_clean() {

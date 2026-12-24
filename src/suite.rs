@@ -136,6 +136,25 @@ pub struct TestCase {
     pub early_return: Option<usize>,
     /// Simple local assignments in the body (`name = value`), first one wins.
     pub locals: Vec<(String, Vec<String>)>,
+    /// The first assertion already sat inside a top-level `if`, so the test was
+    /// already conditional: rewriting it as an early return is not a new skip.
+    pub guarded: bool,
+}
+
+/// Is the first top-level statement of `body` that holds one of `lines`
+/// an `if` statement?
+pub fn first_check_is_guarded(body: tree_sitter::Node, lines: &[usize]) -> bool {
+    let Some(&first) = lines.iter().min() else {
+        return false;
+    };
+    let mut c = body.walk();
+    for st in body.named_children(&mut c) {
+        let (s, e) = (st.start_position().row + 1, st.end_position().row + 1);
+        if s <= first && first <= e {
+            return st.kind() == "if_statement";
+        }
+    }
+    false
 }
 
 impl TestCase {

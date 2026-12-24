@@ -566,6 +566,7 @@ impl<'a, 't> Py<'a, 't> {
             })
             .map(line);
 
+        let guarded = crate::suite::first_check_is_guarded(body, &assertions.iter().filter(|a| a.level > 0).map(|a| a.line).collect::<Vec<_>>());
         TestCase {
             file: self.path.to_string(),
             groups: groups.to_vec(),
@@ -581,6 +582,7 @@ impl<'a, 't> Py<'a, 't> {
             param_skips,
             early_return,
             locals: self.locals(body),
+            guarded,
         }
     }
 
@@ -1463,9 +1465,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 }
                 return one(py.mk(&ftext, 2, pos.first().copied(), pos.get(1..).unwrap_or(&[]), false, call));
             }
-            if ["check_", "verify_", "expect_", "ensure_"].iter().any(|p| lower.starts_with(p)) {
-                return one(py.mk(&ftext, 2, None, &pos, false, call));
-            }
+
         }
         None
     }
