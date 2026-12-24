@@ -1,3 +1,4 @@
 # Fixtures are stored byte for byte. Some cases test CRLF line endings,
 # so git must never convert them.
 fixtures/** -text
+*.sh text eol=lf
