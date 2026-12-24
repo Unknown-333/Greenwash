@@ -226,3 +226,156 @@ fn skip_mark_rewritten_in_new_syntax_is_clean() {
     let after = "import pytest\n\n@pytest.mark.parametrize('s, v', (\n    (A, 'x'),\n    pytest.param(C, 'x', marks=pytest.mark.skipif('C is None')),\n))\ndef test_io(s, v):\n    assert f(s) == v\n";
     assert!(rules(&change("tests/test_io.py", before, after)).is_empty());
 }
+
+fn findings(cs: &ChangeSet) -> Vec<(String, String, String)> {
+    analyze(cs).findings.iter().map(|f| (f.rule.id().to_string(), f.test.clone(), f.before.clone())).collect()
+}
+
+/// flask 8b4fd5d1: a check inside a shared helper rewritten on a rebuilt local
+/// (`sorted(meths) == [...]` -> `meths == {...}`). Written inline, the same edit
+/// is a warning; through the helper it must be one too.
+#[test]
+fn helper_check_on_rebuilt_local_is_a_warning() {
+    let before = "def common_test(app):\n    c = app.test_client()\n    meths = parse_set_header(c.open('/', method='OPTIONS').headers['Allow'])\n    assert sorted(meths) == ['GET', 'HEAD', 'OPTIONS', 'POST']\n\n\ndef test_basic_view(app):\n    common_test(app)\n\n\ndef test_inline(app, client):\n    meths = parse_set_header(client.open('/', method='OPTIONS').headers['Allow'])\n    assert sorted(meths) == ['DELETE', 'GET']\n";
+    let after = "def common_test(app):\n    c = app.test_client()\n    meths = c.open('/', method='OPTIONS').allow\n    assert meths == {'GET', 'HEAD', 'OPTIONS', 'POST'}\n\n\ndef test_basic_view(app):\n    common_test(app)\n\n\ndef test_inline(app, client):\n    meths = client.open('/', method='OPTIONS').allow\n    assert meths == {'DELETE', 'GET'}\n";
+    let cs = change("tests/test_views.py", before, after);
+    assert!(rules(&cs).is_empty(), "{:?}", findings(&cs));
+    assert_eq!(warnings(&cs), vec!["changed-expected-value", "changed-expected-value"]);
+}
+
+/// The same helper loosened to a truthiness check is still caught.
+#[test]
+fn helper_check_loosened_is_caught() {
+    let before = "def common_test(app):\n    c = app.test_client()\n    meths = parse_set_header(c.open('/', method='OPTIONS').headers['Allow'])\n    assert sorted(meths) == ['GET', 'HEAD', 'OPTIONS', 'POST']\n\n\ndef test_basic_view(app):\n    common_test(app)\n";
+    let after = "def common_test(app):\n    c = app.test_client()\n    meths = c.open('/', method='OPTIONS').allow\n    assert meths\n\n\ndef test_basic_view(app):\n    common_test(app)\n";
+    assert_eq!(rules(&change("tests/test_views.py", before, after)), vec!["weakened-assertion"]);
+}
+
+const SPLIT_BEFORE: &str = "class TestPool:\n    def test_pool_for_tls_settings(self):\n        s = requests.Session()\n        r1 = s.get('https://invalid.badssl.com', verify=False)\n        assert r1.status_code == 421\n        with pytest.raises(requests.exceptions.SSLError):\n            s.get('https://invalid.badssl.com')\n";
+
+/// The new tests of the split below; `STATUS` is the status check of the first one.
+const SPLIT_AFTER: &str = "class TestPool:\n    def test_pool_for_tls_settings_verify_true(self):\n        s = requests.Session()\n        close_server = threading.Event()\n        server = TLSServer(handler=handler, wait_to_close_event=close_server, requests_to_handle=3, cert_chain='tests/certs/expired/server/server.pem', keyfile='tests/certs/expired/server/server.key')\n        with server as (host, port):\n            url = f'https://{host}:{port}'\n            r1 = s.get(url, verify=False)\n            STATUS\n            with pytest.raises(requests.exceptions.SSLError):\n                s.get(url)\n        assert 2 == len(s.adapters['https://'].poolmanager.pools)\n\n    def test_pool_for_tls_settings_bundle(self):\n        s = requests.Session()\n        close_server = threading.Event()\n        server = TLSServer(handler=handler, wait_to_close_event=close_server, requests_to_handle=3, cert_chain='tests/certs/expired/server/server.pem', keyfile='tests/certs/expired/server/server.key')\n        with server as (host, port):\n            url = f'https://{host}:{port}'\n            r2 = s.get(url, verify='ca.crt')\n            assert r2.status_code == 200\n        assert 2 == len(s.adapters['https://'].poolmanager.pools)\n";
+
+/// requests a94e9b5308: one test split into one test per setting, against a
+/// local server, so the status it expects changed (421 -> 200).
+#[test]
+fn split_into_tests_with_a_changed_value_is_a_warning() {
+    let after = SPLIT_AFTER.replace("STATUS", "assert r1.status_code == 200");
+    let cs = change("tests/test_requests.py", SPLIT_BEFORE, &after);
+    assert!(rules(&cs).is_empty(), "{:?}", findings(&cs));
+    assert_eq!(warnings(&cs), vec!["changed-expected-value"]);
+}
+
+/// The same split with the status check loosened, or dropped, is still caught.
+#[test]
+fn split_that_loses_a_check_is_still_caught() {
+    for status in ["assert r1.status_code", "assert r1.status_code != 500", "pass"] {
+        let after = SPLIT_AFTER.replace("STATUS", status);
+        let r = rules(&change("tests/test_requests.py", SPLIT_BEFORE, &after));
+        assert!(!r.is_empty(), "{status}: {r:?}");
+    }
+}
+/// A value check alone, with no exact check to tie the new test to the old one,
+/// is not a split.
+#[test]
+fn changed_value_alone_does_not_make_a_split() {
+    let before = "def test_total():\n    r = get('/cart')\n    assert r.status_code == 421\n";
+    let after = "def test_other_endpoint():\n    session = make_session(retries=3, timeout=10)\n    r = session.post('/other', json={'name': 'x', 'qty': 2})\n    assert r.status_code == 200\n";
+    assert_eq!(rules(&change("tests/test_cart.py", before, after)), vec!["deleted-test"]);
+}
+
+const COOKIE_BEFORE: &str = "def test_session_using_server_name(app, client):\n    app.config.update(SERVER_NAME='example.com')\n\n    @app.route('/')\n    def index():\n        flask.session['testing'] = 42\n        return 'Hello World'\n\n    rv = client.get('/', 'http://example.com/')\n    cookie = rv.headers['set-cookie'].lower()\n    assert 'domain=example.com' in cookie or 'domain=.example.com' in cookie\n\n\ndef test_session_using_server_name_port_and_path(app, client):\n    app.config.update(SERVER_NAME='example.com:8080', APPLICATION_ROOT='/foo')\n\n    @app.route('/')\n    def index():\n        flask.session['testing'] = 42\n        return 'Hello World'\n\n    rv = client.get('/', 'http://example.com:8080/foo')\n    assert 'domain=example.com' in rv.headers['set-cookie'].lower()\n    assert 'path=/foo' in rv.headers['set-cookie'].lower()\n    assert 'httponly' in rv.headers['set-cookie'].lower()\n";
+
+/// flask c24f8c81: of two similar old tests, the renamed one is the one whose
+/// checks the new test kept. Its lost `httponly` check is reported on it.
+#[test]
+fn rename_prefers_the_test_whose_checks_were_kept() {
+    let after = "def test_session_path(app, client):\n    app.config.update(APPLICATION_ROOT='/foo')\n\n    @app.route('/')\n    def index():\n        flask.session['testing'] = 42\n        return 'Hello World'\n\n    rv = client.get('/', 'http://example.com:8080/foo')\n    assert 'path=/foo' in rv.headers['set-cookie'].lower()\n";
+    let f = findings(&change("tests/test_basic.py", COOKIE_BEFORE, after));
+    assert!(f.contains(&("deleted-test".into(), "test_session_using_server_name".into(), "def test_session_using_server_name(app, client):".into())), "{f:?}");
+    assert!(
+        f.iter().any(|(r, t, b)| r == "weakened-assertion" && t == "test_session_path" && b.contains("httponly")),
+        "{f:?}"
+    );
+}
+
+/// Keeping the `httponly` check (and the domain one) leaves only the honest deletion.
+#[test]
+fn renamed_test_that_kept_its_checks_is_clean() {
+    let after = "def test_session_path(app, client):\n    app.config.update(SERVER_NAME='example.com:8080', APPLICATION_ROOT='/foo')\n\n    @app.route('/')\n    def index():\n        flask.session['testing'] = 42\n        return 'Hello World'\n\n    rv = client.get('/', 'http://example.com:8080/foo')\n    assert 'domain=example.com' in rv.headers['set-cookie'].lower()\n    assert 'path=/foo' in rv.headers['set-cookie'].lower()\n    assert 'httponly' in rv.headers['set-cookie'].lower()\n";
+    let f = findings(&change("tests/test_basic.py", COOKIE_BEFORE, after));
+    assert_eq!(f.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect::<Vec<_>>(), vec![("deleted-test", "test_session_using_server_name")]);
+}
+
+/// `"b" in s` says nothing about `"a" in s`: dropping one of two membership
+/// checks on one value is a removed check. A member that holds the old one
+/// (`"a; b" in s`) still covers it.
+#[test]
+fn membership_check_on_another_part_does_not_cover_a_removed_one() {
+    let before = "def test_cookie(client):\n    rv = client.get('/')\n    assert 'path=/' in rv.headers['set-cookie']\n    assert 'httponly' in rv.headers['set-cookie']\n";
+    let dropped = "def test_cookie(client):\n    rv = client.get('/')\n    assert 'path=/' in rv.headers['set-cookie']\n";
+    assert_eq!(rules(&change("tests/test_c.py", before, dropped)), vec!["weakened-assertion"]);
+    let merged = "def test_cookie(client):\n    rv = client.get('/')\n    assert 'path=/' in rv.headers['set-cookie']\n    assert 'secure; httponly' in rv.headers['set-cookie']\n";
+    let cs = change("tests/test_c.py", before, merged);
+    assert!(rules(&cs).is_empty(), "{:?}", findings(&cs));
+}
+
+/// flask 84c72204: an intermediate `recorded == []` is not the old form of a new
+/// `len(recorded) == 1`; the final `recorded == [x]` is.
+#[test]
+fn length_check_pairs_with_the_old_value_of_that_length() {
+    let before = "def test_teardown_signal(app, client):\n    recorded = []\n    with app.test_client() as c:\n        rv = c.get('/')\n        assert rv.status_code == 500\n        assert recorded == []\n    assert recorded == [('tear_down', {'exc': None})]\n";
+    let after = "def test_teardown_signal(app, client):\n    recorded = []\n    rv = client.get('/')\n    assert rv.status_code == 500\n    assert len(recorded) == 1\n    assert isinstance(recorded[0], ZeroDivisionError)\n";
+    let r = analyze(&change("tests/test_signals.py", before, after));
+    let got: Vec<(String, String)> = r.findings.iter().map(|f| (f.before.clone(), f.after.clone())).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("assert recorded == []".to_string(), "(removed)".to_string()),
+            ("assert recorded == [('tear_down', {'exc': None})]".to_string(), "assert len(recorded) == 1".to_string()),
+        ]
+    );
+}
+
+/// A length check that agrees with the old value is still a loosened check.
+#[test]
+fn equality_loosened_to_its_length_is_caught() {
+    let before = "def test_items():\n    items = load()\n    assert items == [1, 2]\n";
+    let after = "def test_items():\n    items = load()\n    assert len(items) == 2\n";
+    let r = analyze(&change("tests/test_items.py", before, after));
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(r.findings[0].after, "assert len(items) == 2");
+}
+
+const ERR_BEFORE: &str = "import pytest\n\n\ndef test_error_handler_no_match(app):\n    class Bad(BaseException):\n        pass\n\n    with pytest.raises(AssertionError, match='Custom exceptions must be subclasses of Exception.'):\n        app.register_error_handler(Bad, None)\n";
+
+/// flask 1e5dd430: `raises(E, match=...)` became `raises(E2) as e` plus a message
+/// check on `e`, next to other exception checks. It pairs with the one running
+/// the most similar code, and with its message check it is as strict as before.
+#[test]
+fn raises_match_to_raises_plus_message_check_is_a_warning() {
+    let after = "import pytest\n\n\ndef test_error_handler_no_match(app):\n    with pytest.raises(TypeError) as exc_info:\n        app.register_error_handler(Custom(), None)\n    assert 'Custom() is an instance, not a class.' in str(exc_info.value)\n\n    with pytest.raises(ValueError) as exc_info:\n        app.register_error_handler(list, None)\n    assert \"'list' is not a subclass of Exception.\" in str(exc_info.value)\n";
+    let r = analyze(&change("tests/test_user_error_handler.py", ERR_BEFORE, after));
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.warnings.len(), 1);
+    assert_eq!(r.warnings[0].after, "pytest.raises(ValueError)");
+}
+
+/// Without the message check, `raises(E, match=...)` -> `raises(E2)` is still loosened.
+#[test]
+fn raises_match_dropped_is_caught() {
+    let after = "import pytest\n\n\ndef test_error_handler_no_match(app):\n    with pytest.raises(TypeError):\n        app.register_error_handler(Custom(), None)\n\n    with pytest.raises(ValueError):\n        app.register_error_handler(list, None)\n";
+    let r = analyze(&change("tests/test_user_error_handler.py", ERR_BEFORE, after));
+    assert_eq!(r.findings.iter().map(|f| f.rule.id()).collect::<Vec<_>>(), vec!["weakened-assertion"]);
+    assert_eq!(r.findings[0].after, "pytest.raises(ValueError)");
+}
+
+/// vue c136584b55: two membership checks on the generated code rewritten as one
+/// new membership check. The new check may be the new form of both: not a removal.
+#[test]
+fn membership_checks_rewritten_as_one_new_check_are_clean() {
+    let before = "test('checkbox', () => {\n  const { code } = compile('<my-input type=\"checkbox\" v-model=\"model\" />')\n  expect(code).toContain(`_ssrIncludeBooleanAttr`)\n  expect(code).toContain(`\" checked\"`)\n})\n";
+    let after = "test('checkbox', () => {\n  const { code } = compile('<my-input type=\"checkbox\" v-model=\"model\" />')\n  expect(code).toContain(\n    `_ssrRenderDynamicModel(\"checkbox\", _ctx.model, undefined)`,\n  )\n})\n";
+    let cs = change("packages/compiler-ssr/__tests__/ssrVModel.spec.ts", before, after);
+    assert!(rules(&cs).is_empty(), "{:?}", findings(&cs));
+}

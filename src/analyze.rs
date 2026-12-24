@@ -144,6 +144,120 @@ fn contains_value(hay: &[String], needle: &[String]) -> bool {
     })
 }
 
+/// `"a" in s` and `"b" in s` check different parts of the same `s`, so a kept
+/// `"b" in s` does not stand in for a removed `"a" in s`. A member that holds
+/// the old one as a substring (`"a; b" in s` for `"a" in s`) still does.
+fn other_part(x: &Assertion, y: &Assertion) -> bool {
+    let lit = |e: &[String]| match e {
+        [t] if t.starts_with("S:") => Some(t[2..].to_string()),
+        [t] if t.parse::<f64>().is_ok() => Some(t.clone()),
+        _ => None,
+    };
+    if x.family != "contains" || y.family != "contains" || x.subject != y.subject {
+        return false;
+    }
+    match (lit(&x.expected), lit(&y.expected)) {
+        (Some(xm), Some(ym)) => {
+            let strings = x.expected[0].starts_with("S:") && y.expected[0].starts_with("S:");
+            xm != ym && !(strings && ym.contains(&xm))
+        }
+        _ => false,
+    }
+}
+
+/// Is the exception check `t.assertions[j]` (a `with pytest.raises(E) as e:`
+/// block) followed by a check of the caught exception's message against a
+/// constant (`assert "text" in str(e.value)`), before the next exception check?
+/// Together they check what `pytest.raises(E, match="text")` checks, the mirror
+/// of a message check folded into `match=`.
+fn message_checked_after(t: &TestCase, j: usize) -> bool {
+    let y = &t.assertions[j];
+    if !(y.keyed_by_expected() && matches!(y.family.as_str(), "raises" | "warns") && y.level == 2) {
+        return false;
+    }
+    for z in &t.assertions[j + 1..] {
+        if z.keyed_by_expected() {
+            return false;
+        }
+        if z.family == "raises_detail"
+            && z.level >= 2
+            && matches!(z.expected.as_slice(), [e] if e.starts_with("S:") || e.starts_with("F:"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The number of elements of a literal list, set, dict or tuple written as
+/// tokens (`[ ]` is 0, `[ ( a , b ) ]` is 1, `{ k : v , j : w }` is 2).
+/// `None` when the tokens are not one such literal.
+fn literal_len(toks: &[String]) -> Option<usize> {
+    let (open, close) = (toks.first()?.as_str(), toks.last()?.as_str());
+    if !matches!((open, close), ("[", "]") | ("{", "}") | ("(", ")")) || toks.len() < 2 {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut commas = 0usize;
+    for (i, t) in toks.iter().enumerate() {
+        match t.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth -= 1;
+                // The opening bracket must close at the very end.
+                if depth == 0 && i + 1 != toks.len() {
+                    return None;
+                }
+            }
+            "," if depth == 1 => commas += 1,
+            // A comprehension or an unpacking has no count you can read off.
+            "for" | "*" | "**" | "..." if depth == 1 => return None,
+            _ => {}
+        }
+    }
+    if toks.len() == 2 {
+        return Some(0);
+    }
+    // A trailing comma is dropped from the tokens, so `(x,)` reads as `( x )`:
+    // a parenthesized value without a comma is not known to be a tuple.
+    if open == "(" && commas == 0 {
+        return None;
+    }
+    Some(commas + 1)
+}
+
+/// `x == <literal with m elements>` and a length check on `x` that expects
+/// another count cannot both hold at one moment: the new check is about a
+/// different state of the value, not a looser form of the old check.
+fn length_contradicts(x: &Assertion, y: &Assertion) -> bool {
+    if x.family != "eq" {
+        return false;
+    }
+    let Some(m) = literal_len(&x.expected) else { return false };
+    let n = match y.expected.as_slice() {
+        [t] => match t.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => return false,
+        },
+        _ => return false,
+    };
+    let s = &x.subject;
+    let on_x = match y.family.as_str() {
+        // Python `len(x) == n`.
+        "eq" => {
+            y.subject.len() == s.len() + 3
+                && y.subject[0] == "len"
+                && y.subject[1] == "("
+                && y.subject[2..2 + s.len()] == s[..]
+                && y.subject.last().is_some_and(|t| t == ")")
+        }
+        // `expect(x).toHaveLength(n)`.
+        "length" => y.subject == *s,
+        _ => false,
+    };
+    on_x && m != n
+}
+
 fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
     let mut pair: Vec<Option<usize>> = vec![None; b.len()];
     let mut taken = vec![false; a.len()];
@@ -215,6 +329,27 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
     let open_b: Vec<usize> = (0..b.len()).filter(|i| pair[*i].is_none() && merged[*i].is_none()).collect();
     let open_a: Vec<usize> = (0..a.len()).filter(|i| !taken[*i]).collect();
     let wide = open_b.len() * open_a.len() > 40_000;
+    // The checks of each open test, as written and with locals inlined. Among
+    // candidates whose bodies are similar enough, the one that kept more of the
+    // old test's checks is the likelier rename.
+    let checks_of = |t: &TestCase| -> Vec<(String, String)> {
+        t.assertions.iter().filter(|x| real(x)).map(|x| (x.canon(), canon_inl(x, t))).collect()
+    };
+    let b_checks: HashMap<usize, Vec<(String, String)>> = open_b.iter().map(|&bi| (bi, checks_of(b[bi]))).collect();
+    let a_checks: HashMap<usize, HashSet<String>> = open_a
+        .iter()
+        .map(|&ai| (ai, checks_of(a[ai]).into_iter().flat_map(|(c, ci)| [c, ci]).collect()))
+        .collect();
+    let shared_checks = |bi: usize, ai: usize| -> f64 {
+        let bc = &b_checks[&bi];
+        let na = a[ai].assertions.iter().filter(|x| real(x)).count();
+        if bc.is_empty() || na == 0 {
+            return 0.0;
+        }
+        let ac = &a_checks[&ai];
+        let shared = bc.iter().filter(|(c, ci)| ac.contains(c) || ac.contains(ci)).count().min(na);
+        (2 * shared) as f64 / (bc.len() + na) as f64
+    };
     let mut cands: Vec<(f64, usize, usize)> = Vec::new();
     for &bi in &open_b {
         for &ai in &open_a {
@@ -237,8 +372,9 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
             if b[bi].param.is_some() != a[ai].param.is_some() {
                 s -= 0.05;
             }
+            // The threshold applies to the body alone; shared checks only rank.
             if s >= 0.6 {
-                cands.push((s, bi, ai));
+                cands.push((s + 0.2 * shared_checks(bi, ai), bi, ai));
             }
         }
     }
@@ -555,6 +691,8 @@ impl<'r, 'x> Engine<'r, 'x> {
             }
         }
 
+        let in_pool: HashSet<(usize, usize)> = pool.values().flatten().copied().collect();
+
         // A plain test paired with a parameterized one: if one of its checks has the
         // table's shape but its values are not in any row, the old case was dropped.
         let mut dropped: Vec<usize> = Vec::new();
@@ -599,9 +737,15 @@ impl<'r, 'x> Engine<'r, 'x> {
                     continue;
                 }
                 let key = x.subject_key();
+                // Exception checks share one key (`<raises>`): of several, the one
+                // whose block runs the most similar code is the counterpart.
+                let block_sim = |j: usize| {
+                    if x.keyed_by_expected() { lang::similarity(&x.subject, &at.assertions[j].subject) } else { 0.0 }
+                };
+                let fam_differs = |j: usize| (at.assertions[j].family != x.family) as u8;
                 let cand = (0..at.assertions.len())
                     .filter(|&j| !st.used[j] && at.assertions[j].subject_key() == key)
-                    .min_by_key(|&j| (at.assertions[j].family != x.family) as u8);
+                    .min_by(|&j, &k| fam_differs(j).cmp(&fam_differs(k)).then(block_sim(k).total_cmp(&block_sim(j))));
                 let Some(j) = cand else {
                     keep.push(i);
                     continue;
@@ -609,9 +753,14 @@ impl<'r, 'x> Engine<'r, 'x> {
                 st.used[j] = true;
                 self.pool_used.insert((st.ai, j));
                 let y = &at.assertions[j];
-                if y.level < x.level {
+                let y_level = if x.keyed_by_expected() && x.level == 3 && message_checked_after(at, j) {
+                    y.level.max(3)
+                } else {
+                    y.level
+                };
+                if y_level < x.level {
                     self.weakened(bt, at, x, Some(y), weaker_why(x, y));
-                } else if y.level == x.level && y.family == x.family && y.expected != x.expected {
+                } else if y_level == x.level && y.family == x.family && y.expected != x.expected {
                     self.report.push(Item {
                         rule: Rule::ChangedExpectedValue,
                         file: at.file.clone(),
@@ -663,6 +812,9 @@ impl<'r, 'x> Engine<'r, 'x> {
                     self.pool_used.extend(claimed);
                     continue;
                 }
+                if self.split_with_changed_values(&pool, &in_pool, bt, &checks) {
+                    continue;
+                }
             }
             let reason = deletion_reason(bt, after_files, added_other);
             let with_source = deleted_with_source(bt, before_files, deleted_sources);
@@ -698,8 +850,15 @@ impl<'r, 'x> Engine<'r, 'x> {
                         let mut hay = y.subject.clone();
                         hay.extend(y.expected.iter().cloned());
                         if contains_value(&hay, &x.subject) {
-                            if y.level >= x.level {
+                            if st.exact[j] && other_part(x, y) {
+                                // `"path=/foo" in cookie`, kept as it was, already sat next to
+                                // `"httponly" in cookie` and says nothing about it. A new or
+                                // rewritten check may be the new form of the removed one.
+                            } else if y.level >= x.level {
                                 strong = true;
+                            } else if length_contradicts(x, y) {
+                                // `recorded == []` and `len(recorded) == 1` describe the
+                                // value at different moments: not a looser form of it.
                             } else if weak.is_none_or(|w| y.level > w.level) {
                                 weak = Some(y);
                             }
@@ -748,6 +907,82 @@ impl<'r, 'x> Engine<'r, 'x> {
                 self.weakened(bt, at, x, None, "assertion removed; nothing else in the test checks this value".to_string());
             }
         }
+    }
+
+    /// A deleted test split into new tests that check the same values, where some
+    /// of those values are now expected to be something else (`== 421` became
+    /// `== 200` once the test talks to a local server). Every check of the old test
+    /// must be found in the pool: exactly, or as the same kind of check on the same
+    /// value, at least as strong, in a new test that also holds one of its exact
+    /// checks. The changed ones are reported as `changed-expected-value`, which is
+    /// what the same edit gets inside a kept test.
+    fn split_with_changed_values(
+        &mut self,
+        pool: &HashMap<String, Vec<(usize, usize)>>,
+        in_pool: &HashSet<(usize, usize)>,
+        bt: &TestCase,
+        checks: &[&Assertion],
+    ) -> bool {
+        let mut claimed: Vec<(usize, usize)> = Vec::new();
+        let mut missing: Vec<&Assertion> = Vec::new();
+        for x in checks {
+            match self.take_from_pool(pool, x, bt, &claimed) {
+                Some(k) => claimed.push(k),
+                None => missing.push(x),
+            }
+        }
+        if claimed.is_empty() || missing.is_empty() {
+            return false;
+        }
+        let hosts: HashSet<usize> = claimed.iter().map(|k| k.0).collect();
+        let mut changed: Vec<(&Assertion, (usize, usize))> = Vec::new();
+        for x in missing {
+            if x.subject.is_empty() || x.keyed_by_expected() || x.literal_subject() {
+                return false;
+            }
+            let key = x.subject_key();
+            let mut hit = None;
+            let mut host_list: Vec<usize> = hosts.iter().copied().collect();
+            host_list.sort_unstable();
+            'hosts: for ai in host_list {
+                for (j, y) in self.a[ai].assertions.iter().enumerate() {
+                    let k = (ai, j);
+                    if in_pool.contains(&k)
+                        && !self.pool_used.contains(&k)
+                        && !claimed.contains(&k)
+                        && !changed.iter().any(|(_, c)| *c == k)
+                        && y.family == x.family
+                        && y.level >= x.level
+                        && y.subject_key() == key
+                    {
+                        hit = Some(k);
+                        break 'hosts;
+                    }
+                }
+            }
+            match hit {
+                Some(k) => changed.push((x, k)),
+                None => return false,
+            }
+        }
+        self.pool_used.extend(claimed);
+        for (x, k) in changed {
+            self.pool_used.insert(k);
+            let at = self.a[k.0];
+            let y = &at.assertions[k.1];
+            self.report.push(Item {
+                rule: Rule::ChangedExpectedValue,
+                file: at.file.clone(),
+                line: y.line,
+                test: at.full.clone(),
+                before_line: Some(x.line),
+                before: x.text.clone(),
+                after_line: Some(y.line),
+                after: y.text.clone(),
+                why: format!("`{}` was split into new tests; this check now expects something else", bt.full),
+            });
+        }
+        true
     }
 
     fn take_from_pool(
