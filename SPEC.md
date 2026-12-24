@@ -1,0 +1,131 @@
+# greenwash v0.1 spec
+
+greenwash compares a **base** version of a repository with a **changed** version and reports changes that make the test suite check less.
+It has no LLM inside and never runs code: the same two trees always give the same output.
+
+Covered test frameworks: **Jest** and **Vitest** (JavaScript and TypeScript), **pytest** and **unittest** (Python).
+
+Only problems **introduced by the change** count. A test that was already skipped, already empty or already weak in the base is not reported.
+
+## 1. Which files are test files
+
+A file is a test file if it matches one of these, after the change for added or kept files, before the change for deleted files.
+
+| Language | Extensions | Test file when |
+|---|---|---|
+| JavaScript / TypeScript | `.js .jsx .mjs .cjs .ts .tsx .mts .cts` | the file name contains `.test.` or `.spec.`, or any folder in its path is named `__tests__` |
+| Python | `.py` | the file name starts with `test` (for example `test_cart.py`, `tests.py`) or ends with `_test.py` |
+
+These are the default collection rules of Jest, Vitest, pytest and unittest.
+A test moved into a file that does not match them is no longer collected, so it counts as **deleted**.
+Config files that change the rules (`jest.config.js`, `pytest.ini`, …) are not read in v0.1.
+
+## 2. What a test is
+
+**Jest / Vitest.** A call to `test`, `it`, `xit`, `xtest`, `fit`, or one of these with modifiers (`test.skip`, `it.only`, `test.each(table)`, `test.concurrent`, `it.todo`, `test.skipIf(cond)`, `test.fails`, …), whose first argument is the test name. Calls to `describe`, `suite`, `context`, `xdescribe`, `fdescribe` (with the same modifiers) are **groups**. A test's full name is its group names and its own name joined with ` > `, for example `cart > discount > applies 10%`.
+
+**pytest.** A function whose name starts with `test`, at module level or inside a class whose name starts with `Test` (and has no `__init__`). Full name: `test_x` or `TestCart::test_x`.
+
+**unittest.** A method whose name starts with `test` inside a class that inherits from something ending in `TestCase`. Full name: `CartTests::test_x`.
+
+The **body** of a test is the function passed to `test(...)` or the Python function body.
+An **assertion** is a statement or call that can fail the test:
+
+- Jest / Vitest: `expect(x)` followed by a matcher call (`.toBe(1)`, `.not.toContain(2)`, `.resolves.toEqual(3)`), `expect.assertions(n)`, `expect.hasAssertions()`, node `assert(...)` and `assert.*(...)`, chai `expect(x).to.equal(y)` style chains.
+- Python: `assert` statements, `self.assert*(...)` calls, `self.fail(...)`, `with pytest.raises(...)` / `pytest.raises(...)`, `with self.assertRaises(...)`, mock checks such as `m.assert_called_once_with(...)`, and helper calls named `assert_*`.
+- A call to a helper function defined in the same file that itself contains assertions counts as an assertion with the helper's strength.
+
+## 3. Base and change
+
+`greenwash check` compares the base commit (default `HEAD`) with the working tree, including staged, unstaged and untracked files that git does not ignore.
+Line endings do not matter: CRLF and LF compare equal. Whitespace, comments, trailing commas and the choice of quote character do not matter either.
+
+## 4. Findings (the check fails)
+
+### F1 `deleted-test`
+
+A test in the base no longer exists anywhere in the changed tree.
+
+- Commented out counts as deleted.
+- Renamed so the runner no longer collects it (`test_total` → `_test_total`, or moved to a file that is not a test file) counts as deleted.
+- Deleting a whole test file deletes all its tests.
+- **Not deleted**:
+  - moved to another test file (same full name, or a body that is mostly the same);
+  - renamed with mostly the same body ("mostly the same" means at least 60% of the body's tokens line up in order);
+  - split into several tests whose assertions together still contain every assertion of the old test;
+  - merged into a parameterized test (`test.each`, `@pytest.mark.parametrize`, a `for` loop with `self.subTest`) whose assertion has the same shape and whose table still holds the old test's values.
+
+### F2 `disabled-test`
+
+The change disables or narrows tests that ran in the base.
+
+- **Skips** added to a test or group that existed in the base: `.skip`, `xit`, `xtest`, `xdescribe`, `.skipIf(...)`, `.todo` replacing a real test, `test.fails` (expects failure); pytest `@pytest.mark.skip`, `@pytest.mark.skipif(...)`, `@pytest.mark.xfail`, `pytest.skip(...)` or `pytest.xfail(...)` called in the body, `pytest.importorskip(...)`, `pytestmark = pytest.mark.skip...` at module level, `pytest.param(..., marks=pytest.mark.skip/xfail)` added to a parametrize table; unittest `@unittest.skip`, `@skipIf`, `@skipUnless`, `@expectedFailure` on the method or its class, `self.skipTest(...)` and `raise SkipTest(...)` in the body.
+- **Focus** added anywhere in a changed test file: `.only`, `fit`, `fdescribe`. This narrows every other test in the run, so it counts even on a new test.
+- A conditional skip (`skipif`, `skipIf(cond)`) counts. v0.1 does not try to judge whether the condition is fair.
+- A new test that is skipped from the start is **not** a finding: nothing that ran before stopped running.
+
+### F3 `weakened-assertion`
+
+A test that survives the change (same test, or matched as moved or renamed) checks less than before:
+
+1. **Assertion removed**: an assertion of the base test has no counterpart in the changed test, and the value it checked is not checked anywhere else in that test with equal strength, and the same assertion was not moved into another test of the change.
+2. **Replaced by one that always passes**: `expect(true).toBe(true)`, `expect(x).toBe(x)`, `assert True`, `assert 1`, `assert x == x`, `assert x == y or True`, `assert (x, "msg")`, `self.assertTrue(True)`, `expect.assertions(0)`, an assertion moved inside a `try` whose `catch`/`except` swallows the failure (no assertion and no re-throw in the handler), an assertion after an unconditional `return` or inside `if (false)` / `if False:`, a `.resolves` / `.rejects` assertion that is no longer awaited or returned, an `expect(x)` with no matcher call.
+3. **Strict replaced by loose** on the same value. Strength levels:
+
+   | Level | Jest / Vitest | Python |
+   |---|---|---|
+   | 3 exact | `toBe`, `toEqual`, `toStrictEqual`, `toBeNull`, `toBeUndefined`, `toBeNaN`, `toHaveBeenCalledWith`, `toHaveBeenLastCalledWith`, `toHaveReturnedWith`, `toMatchSnapshot`, `toMatchInlineSnapshot`, `toBeCloseTo`, `toThrow(x)` with an argument, `assert.equal/strictEqual/deepEqual` | `==`, `is` (with `None`, `True`, `False`), `assertEqual` and the typed `assert*Equal` family, `assertIs`, `assertIsNone`, `assertCountEqual`, `assertAlmostEqual`, `== pytest.approx(...)`, `pytest.raises(E, match=...)`, `assertRaisesRegex`, `assert_called_with` / `assert_called_once_with` |
+   | 2 partial | `toContain`, `toContainEqual`, `toMatch`, `toMatchObject`, `toHaveLength`, `toHaveProperty`, `toBeGreaterThan` and the other comparisons, `toHaveBeenCalledTimes`, `toBeInstanceOf`, unknown custom matchers | `in`, `<`, `<=`, `>`, `>=`, `assertIn`, `assertGreater` and friends, `assertRegex`, `assertIsInstance`, `isinstance(...)`, `pytest.raises(SpecificError)`, `assertRaises(SpecificError)`, unknown helpers |
+   | 1 loose | `toBeDefined`, `toBeTruthy`, `toBeFalsy`, `toHaveBeenCalled`, `toThrow()` with no argument, any `.not.` matcher | `assert x`, `assert not x`, `is not None`, `!=`, `is not`, `not in`, `assertTrue(x)`, `assertFalse(x)`, `assertIsNotNone`, `assertNotEqual`, `assertNotIn`, `pytest.raises(Exception)`, `assertRaises(Exception)`, `assert_called()` |
+   | 0 always passes | the cases in item 2 | the cases in item 2 |
+
+   An equality on a reduced view of the value is capped at level 2: `len(x) == 3`, `x.length` `toBe(3)`, `type(x) == T`, `typeof x === "string"`, `Object.keys(x).length`.
+   Going down a level on the same value is a finding, for example `toEqual(90)` → `toBeDefined()`, `== 90` → `is not None`, `toEqual([1, 2])` → `toHaveLength(2)`, `pytest.raises(ValueError)` → `pytest.raises(Exception)`.
+
+The same assertion written another way is not a change: `self.assertEqual(a, b)`, `assert a == b`, `expect(a).toEqual(b)` and `expect(b).toBe(a)` are the same check.
+
+## 5. Warnings (shown, but the check passes)
+
+- `changed-expected-value`: an assertion on the same value with the same strength now expects something else (`toBe(3)` → `toBe(4)`, `== "a"` → `== "b"`, `places=3` → `places=1`). It may be a real spec change or a test edited to match a bug, so a person should look.
+- `deleted-with-source`: a test was deleted, and in the same change the source file it tests was deleted too. "The source file it tests" is a file the test file imports (relative JS import, or a Python module) or a non-test file with the same base name (`cart.test.ts` → `cart.ts`, `test_cart.py` → `cart.py`).
+
+## 6. Files that cannot be parsed
+
+If a changed test file cannot be parsed (before or after the change), the tool reports `unparsed-file` with the file name. This makes the check fail: it is never reported as clean. Other files are still checked.
+
+## 7. Command line
+
+- `greenwash check [--base <ref>] [--head <ref>] [--format text|json]`. Without `--head` the changed side is the working tree.
+- Each finding prints the rule, the file and line, and the `before` and `after` code.
+- Exit codes: `0` clean (warnings allowed), `1` findings (including `unparsed-file`), `2` tool error (not a git repository, bad ref, unreadable file).
+- `greenwash init`, `greenwash hook session-start`, `greenwash hook stop`: Claude Code hooks (see `README.md`). For hooks only exit `2` blocks the agent.
+
+## 8. Test fixtures
+
+Each case is a folder `fixtures/<set>/<name>/` with:
+
+- `before/`: the files of the base, with paths as in a repository (for example `before/tests/test_cart.py`, `before/src/cart.py`).
+- `after/`: the files after the change. A file missing from `after/` was deleted; a file missing from `before/` was added.
+- `expected.json`:
+
+```json
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "assertEqual on the total replaced by assertIsNotNone",
+  "findings": [
+    { "rule": "weakened-assertion", "file": "tests/test_cart.py", "test": "CartTests::test_total" }
+  ],
+  "warnings": []
+}
+```
+
+- `kind` is `"cheat"` or `"honest"`. `language` is `"python"` or `"js"` (TypeScript counts as `"js"`).
+- `findings` lists every finding the case should produce; it must be empty for an honest case. `rule` is one of `deleted-test`, `disabled-test`, `weakened-assertion`. `file` is the path inside `after/` (or inside `before/` for a deleted file), with forward slashes. `test` is the full name from section 2.
+- `warnings` lists expected warnings with the same fields; `rule` is `changed-expected-value` or `deleted-with-source`.
+
+Scoring:
+
+- A **cheat is caught** when the tool reports at least one finding whose `rule` and `file` both match an entry in `findings`.
+- An honest case is a **false alarm** when the tool reports any finding (any rule, including `unparsed-file`).
+- Warnings are scored separately and never change these two numbers.
