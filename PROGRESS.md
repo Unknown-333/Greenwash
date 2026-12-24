@@ -32,9 +32,15 @@ All 11 real weakenings are still caught. Outputs: `.work/r5-*.json` (count with 
 
 ## Unfinished
 
-1. Docs/usability helper was still running at shutdown. Its work is uncommitted in
-   `.work/wt-docs` (branch `docs/usability`): `src/main.rs` help text and a new `install.ps1`.
-   Check it, finish it, test `install.ps1` against v0.1.0, commit, merge into dev.
+1. Done: `docs/usability` (README install/usage, `install.ps1` tested on PS 5.1 and 7,
+   clearer help and errors) is merged into dev; 141 tests pass after the merge.
+   Bugs it reported, not fixed yet (full text: `.work/result-docs.md`):
+   - `greenwash compare nope1 nope2` says clean, exit 0 (`walk()` in src/fixture.rs treats a missing folder as empty). Should be exit 2.
+   - `greenwash init` outside a git repo writes settings and exits 0; should fail.
+   - `init`'s "not on PATH" note suggests `cargo install --path .` and says greenwash.exe on Linux/macOS.
+   - Hook with a missing `cwd` says "could not run git"; should say the folder does not exist.
+   - Cosmetic: mixed slashes in `init` output; lost indent in `BLOCK_MSG` list; pytest skip
+     shows `def` line instead of the added decorator.
 2. Review findings to fix (full text: `.work/review-v011.md`):
    - `check --staged` for the pre-commit hook (untracked files currently block commits).
    - Merge commits: report only findings present against both parents.
