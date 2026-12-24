@@ -28,7 +28,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: 0 clean, 1 findings, 2 tool error.
+    description: 0 clean, 1 findings, 2 tool error. Set only when the action succeeds, so read it with fail-on-findings set to "false".
     value: ${{ steps.check.outputs.exit-code }}
 
 runs:
