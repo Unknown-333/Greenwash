@@ -550,7 +550,7 @@ impl<'a, 't> Py<'a, 't> {
             param = self.loop_param(body);
         }
 
-        let walker = Walker { py: self, methods, test_body: body };
+        let walker = Walker { py: self, methods, test_body: body, exc_vars: Default::default() };
         let mut assertions = Vec::new();
         walker.walk(body, Ctx::default(), &mut assertions);
 
@@ -1084,16 +1084,18 @@ impl<'a, 't> Py<'a, 't> {
         let short = f.trim_start_matches("self.").trim_start_matches("pytest.");
         let (regex_variant, base) = match short {
             "raises" | "assertRaises" => (false, "raises"),
-            "assertRaisesRegex" | "assertRaisesRegexp" => (true, "raises"),
+            "assertRaisesRegex" | "assertRaisesRegexp" | "assertRaisesMessage" => (true, "raises"),
             "warns" | "assertWarns" => (false, "warns"),
-            "assertWarnsRegex" => (true, "warns"),
+            "assertWarnsRegex" | "assertWarnsMessage" => (true, "warns"),
             "assertLogs" => (false, "logs"),
             _ => return None,
         };
         let (pos, kw) = split_args(call, self.src);
         let exc = pos.first().copied();
         let exc_text = exc.map(|e| nospace(text(e, self.src))).unwrap_or_default();
-        let broad = matches!(exc_text.as_str(), "Exception" | "BaseException" | "builtins.Exception" | "object" | "");
+        // `pytest.warns(None)` was the old spelling of "any warning" (pytest 8 removed
+        // it in favour of `pytest.warns()`), so it is as broad as no argument.
+        let broad = matches!(exc_text.as_str(), "Exception" | "BaseException" | "builtins.Exception" | "object" | "" | "None" | "Warning");
         let has_match = regex_variant || kw.iter().any(|(k, _)| k == "match" || k == "expected_regex");
         let level = if base == "logs" {
             2
@@ -1156,6 +1158,9 @@ struct Walker<'w, 'a, 't> {
     py: &'w Py<'a, 't>,
     methods: &'w HashMap<String, (Vec<String>, Node<'t>)>,
     test_body: Node<'t>,
+    /// Names bound by `with pytest.raises(E) as name`: checks on them are part
+    /// of the exception check.
+    exc_vars: std::cell::RefCell<Vec<String>>,
 }
 
 impl<'w, 'a, 't> Walker<'w, 'a, 't> {
@@ -1169,6 +1174,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             "assert_statement" => {
                 if let Some(cond) = named_children(node).into_iter().find(|c| c.kind() != "comment") {
                     for mut a in self.py.condition(cond, node) {
+                        self.tag_exc_detail(&mut a);
                         a.apply_ctx(&ctx);
                         out.push(a);
                     }
@@ -1197,6 +1203,19 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             }
             "try_statement" => {
                 let parts = named_children(node);
+                // `try: f() / except E: pass / else: raise AssertionError(...)` is the old
+                // way to write `with pytest.raises(E): f()`: read it as that check.
+                if let Some(a) = self.expected_exception(node, &parts) {
+                    let mut a = a;
+                    a.apply_ctx(&ctx);
+                    out.push(a);
+                    for p in parts {
+                        if p.kind() != "else_clause" {
+                            self.walk(p, Ctx { swallow: false, ..ctx }, out);
+                        }
+                    }
+                    return;
+                }
                 let swallow = parts.iter().any(|p| {
                     p.kind() == "except_clause"
                         && self.catches_assertion(*p)
@@ -1233,6 +1252,15 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     }
                 }
                 for v in items {
+                    // `with pytest.raises(E) as excinfo:` remembers `excinfo`.
+                    let alias = if v.kind() == "as_pattern" {
+                        named_children(v).into_iter().nth(1).map(|n| {
+                            let t = text(n, src);
+                            t.trim_start_matches("as").trim().to_string()
+                        })
+                    } else {
+                        None
+                    };
                     let v = if v.kind() == "as_pattern" { named_children(v).into_iter().next().unwrap_or(v) } else { v };
                     if v.kind() != "call" {
                         continue;
@@ -1240,6 +1268,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     if let Some(mut a) = self.py.raises(v, Some(block_toks.clone()), v) {
                         a.loose_subject = true;
                         a.apply_ctx(&ctx);
+                        if let Some(name) = alias.filter(|n| !n.is_empty()) {
+                            self.exc_vars.borrow_mut().push(name);
+                        }
                         out.push(a);
                         continue;
                     }
@@ -1294,7 +1325,10 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
     fn expr(&self, node: Node<'t>, ctx: Ctx, out: &mut Vec<Assertion>) {
         match node.kind() {
             "call" => {
-                if let Some(v) = self.call(node, ctx) {
+                if let Some(mut v) = self.call(node, ctx) {
+                    for a in &mut v {
+                        self.tag_exc_detail(a);
+                    }
                     out.extend(v);
                     return;
                 }
@@ -1337,6 +1371,66 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             })
     }
 
+    /// A check on the caught exception (`excinfo.value`, `exc_info.errisinstance(E)`)
+    /// refines the `pytest.raises` it belongs to; a narrower exception class or a
+    /// `match=` on the `raises` can stand in for it.
+    fn tag_exc_detail(&self, a: &mut Assertion) {
+        let vars = self.exc_vars.borrow();
+        if vars.is_empty() {
+            return;
+        }
+        let uses = |toks: &[String]| toks.iter().any(|t| vars.iter().any(|v| v == t));
+        if uses(&a.subject) || uses(&a.expected) {
+            a.family = "raises_detail".to_string();
+            a.symmetric = false;
+        }
+    }
+
+    /// `try: ... except E: ... else: raise AssertionError` (or `pytest.fail` /
+    /// `self.fail` as the last statement of the `try` body): an expected exception.
+    fn expected_exception(&self, node: Node<'t>, parts: &[Node<'t>]) -> Option<Assertion> {
+        let src = self.src();
+        let is_fail = |st: Node| {
+            let t = nospace(text(st, src));
+            t.starts_with("raiseAssertionError") || t.starts_with("pytest.fail(") || t.starts_with("self.fail(")
+                || t == "assertFalse" || t.starts_with("assertFalse,") || t.starts_with("assert0")
+        };
+        let body = parts.iter().copied().find(|p| p.kind() == "block")?;
+        let in_else = parts.iter().any(|p| {
+            p.kind() == "else_clause"
+                && p.child_by_field_name("body").or_else(|| named_children(*p).into_iter().find(|c| c.kind() == "block"))
+                    .and_then(|b| named_children(b).into_iter().next())
+                    .is_some_and(is_fail)
+        });
+        let last_in_body = named_children(body).last().copied().is_some_and(is_fail);
+        if !in_else && !last_in_body {
+            return None;
+        }
+        let types: Vec<Node> = parts
+            .iter()
+            .filter(|p| p.kind() == "except_clause")
+            .filter_map(|p| named_children(*p).into_iter().find(|c| c.kind() != "block" && c.kind() != "comment"))
+            .map(|t| if t.kind() == "as_pattern" { named_children(t).into_iter().next().unwrap_or(t) } else { t })
+            .collect();
+        if types.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = types.iter().map(|t| nospace(text(*t, src))).collect();
+        let broad = names.iter().any(|n| matches!(n.as_str(), "Exception" | "BaseException"));
+        let mut a = self.py.mk("raises", if broad { 1 } else { 2 }, None, &types, false, node);
+        let mut subject = self.py.toks(body);
+        if last_in_body {
+            // The fail call is not part of what is expected to raise.
+            if let Some(last) = named_children(body).last() {
+                let n = self.py.toks(*last).len();
+                subject.truncate(subject.len().saturating_sub(n));
+            }
+        }
+        a.subject = subject;
+        a.loose_subject = true;
+        Some(a)
+    }
+
     fn catches_assertion(&self, clause: Node) -> bool {
         let src = self.src();
         let types: Vec<Node> = named_children(clause).into_iter().filter(|c| c.kind() != "block" && c.kind() != "comment").collect();
@@ -1367,7 +1461,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         }
         let (pos, _) = split_args(call, self.src());
         let mut inner = Vec::new();
-        let sub = Walker { py: self.py, methods: self.methods, test_body: h.body };
+        let sub = Walker { py: self.py, methods: self.methods, test_body: h.body, exc_vars: Default::default() };
         sub.walk(h.body, Ctx { depth: ctx.depth + 1, ..Ctx::default() }, &mut inner);
         if inner.is_empty() {
             return None;

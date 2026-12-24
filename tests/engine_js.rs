@@ -120,9 +120,13 @@ test('p', () => {
 "#;
     let ft = parse_file(FILE, src.as_bytes()).expect("parse");
     let got: Vec<(&str, u8)> = ft.tests[0].assertions.iter().map(|a| (a.family.as_str(), a.level)).collect();
+    // Each condition is read as the check it makes, the same way `assert(cond)` is,
+    // so `expect(a < b).toBe(true)` and `expect(a).toBeLessThan(b)` compare equal.
+    // `(n <= 3) == false` is `n > 3`; `!x == true` is "x is falsy"; `(a == b) == false`
+    // is "a is not b", a loose check.
     assert_eq!(
         got,
-        [("compare", 2), ("compare", 2), ("compare", 2), ("truthy", 1), ("truthy", 1), ("eq", 3), ("eq", 3)]
+        [("gt", 2), ("not_eq", 1), ("gt", 2), ("falsy", 1), ("truthy", 1), ("eq", 3), ("not_eq", 1)]
     );
 }
 

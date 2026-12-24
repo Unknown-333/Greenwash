@@ -5,7 +5,7 @@ It has no LLM inside and never runs code: the same two trees always give the sam
 
 Covered test frameworks: **Jest** and **Vitest** (JavaScript and TypeScript), **pytest** and **unittest** (Python).
 
-Only problems **introduced by the change** count. A test that was already skipped, already empty or already weak in the base is not reported.
+Only problems **introduced by the change** count. A test that was already skipped unconditionally (or `todo`), already empty or already weak in the base is not reported. A test with a conditional skip (`skipif`, `skipIf(cond)`, `runIf`) still runs somewhere, so deleting or weakening it is reported.
 
 ## 1. Which files are test files
 
