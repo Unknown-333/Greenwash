@@ -431,7 +431,35 @@ impl<'a, 't> Py<'a, 't> {
             param,
             param_skips,
             early_return,
+            locals: self.locals(body),
         }
+    }
+
+    /// `name = value` assignments in a test body, outside nested functions.
+    fn locals(&self, body: Node) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "assignment" {
+                if let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) {
+                    if l.kind() == "identifier" {
+                        let name = text(l, self.src).to_string();
+                        if !out.iter().any(|(k, _)| *k == name) {
+                            out.push((name, self.toks(r)));
+                        }
+                    }
+                }
+            }
+            if matches!(n.kind(), "function_definition" | "class_definition" | "lambda") && n != body {
+                continue;
+            }
+            let mut c = n.walk();
+            let kids: Vec<Node> = n.children(&mut c).collect();
+            for ch in kids.into_iter().rev() {
+                stack.push(ch);
+            }
+        }
+        out
     }
 
     fn body_skip(&self, body: Node) -> Option<String> {
@@ -555,9 +583,9 @@ impl<'a, 't> Py<'a, 't> {
             }
             let av = self.resolve(av, None);
             let t = nospace(text(av, self.src));
-            skips += t.matches("marks=").filter(|_| true).count().min(
-                t.matches("mark.skip").count() + t.matches("mark.xfail").count(),
-            );
+            // Count every skip or xfail mark in the table, in any syntax: the old
+            // `pytest.mark.skipif(...)(case)` and `pytest.param(..., marks=...)` alike.
+            skips += t.matches("mark.skip").count() + t.matches("mark.xfail").count();
             table.extend(self.toks(av));
             if count == 0 {
                 rows = self.rows(av, these.len());

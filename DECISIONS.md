@@ -41,7 +41,10 @@ One line per choice, with the reason.
 - Deleting a test that was already skipped or todo in the base is not reported. Reason: it did not run, so nothing that ran stopped running.
 - `.only` and friends are reported per marker, not per silenced test. Reason: one line to fix.
 - `.js` files that fail to parse with the JavaScript grammar are retried with TSX. Reason: Flow-style annotations are common in older JS repos, and a false `unparsed-file` fails the check.
-- Round 0 (the first full implementation) met the dev bar: 30/30 caught, 0/30 false alarms. No rule-change rounds were used. Reason to note it: the dev set was written by the same author as the rules, so this number says little; the held-out set and real history are the real test.
+- Round 0 (the first full implementation) met the dev bar: 30/30 caught, 0/30 false alarms. No rule-change rounds were needed for the dev bar. Reason to note it: the dev set was written by the same author as the rules, so this number says little; the held-out set and real history are the real test.
+- The held-out set was scored exactly once with a saved copy of the binary built from df3319d (sha256 F2BC9E1B…4449, kept in `.work/`). Reason: later fixes must not leak into the held-out number.
+- Round 1 (after the held-out run, driven only by the vue core and requests history triage, not by the held-out result): exception and warning checks (`pytest.raises`, `assertRaises`, `pytest.warns`, `toThrow` stays as is) are keyed by the exception and its message, not by the code in the block; old values held in local variables count when matching a parameter table; every skip or xfail mark in a parametrize table is counted whatever its syntax; a removed assertion whose kind of check reappears on a renamed or rebuilt value becomes a `changed-expected-value` warning instead of a finding. Reason: each fixes a tool mistake seen in that history (black reformat, old `pytest.raises(E, "code")` form, parametrize with locals, `pytest.mark.skipif(...)(case)` → `pytest.param`, API renames). Checked on jest and vitest history that was not used for tuning.
+- Kept the official tree-sitter-typescript 0.23.2 grammar even though it cannot read some newer TypeScript syntax in jest's tests. Reason: the only newer crate (tree-sitter-typescript-next) is an unknown fork, and the brief asks for well-maintained crates.
 
 ## Hooks
 

@@ -23,7 +23,16 @@ pub struct Assertion {
 }
 
 impl Assertion {
+    /// Exception and warning checks are identified by what they expect, not by the
+    /// code inside the block: reformatting that code must not hide or fake a match.
+    pub fn keyed_by_expected(&self) -> bool {
+        matches!(self.family.as_str(), "raises" | "warns" | "logs")
+    }
+
     pub fn canon(&self) -> String {
+        if self.keyed_by_expected() {
+            return format!("{}||{}", self.family, self.expected.join(" "));
+        }
         let s = self.subject.join(" ");
         let e = self.expected.join(" ");
         if self.symmetric && e < s {
@@ -34,7 +43,19 @@ impl Assertion {
     }
 
     pub fn subject_key(&self) -> String {
+        if self.keyed_by_expected() {
+            return format!("<{}>", self.family);
+        }
         self.subject.join(" ")
+    }
+
+    /// The subject is a single constant, such as the expected warning text in
+    /// `expect('message').toHaveBeenWarned()`.
+    pub fn literal_subject(&self) -> bool {
+        self.subject.len() == 1
+            && (self.subject[0].starts_with("S:")
+                || self.subject[0].starts_with("T:")
+                || self.subject[0].parse::<f64>().is_ok())
     }
 
     /// Lower the level because of where the assertion sits.
@@ -101,6 +122,22 @@ pub struct TestCase {
     pub param_skips: usize,
     /// Line of an `if (...) return` that comes before every assertion.
     pub early_return: Option<usize>,
+    /// Simple local assignments in the body (`name = value`), first one wins.
+    pub locals: Vec<(String, Vec<String>)>,
+}
+
+impl TestCase {
+    /// Replace a token that names a local variable by the variable's value.
+    pub fn inline_locals(&self, toks: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(toks.len());
+        for t in toks {
+            match self.locals.iter().find(|(n, _)| n == t) {
+                Some((_, v)) if v.len() < 400 => out.extend(v.iter().cloned()),
+                _ => out.push(t.clone()),
+            }
+        }
+        out
+    }
 }
 
 /// A function that looks like a former test but is no longer collected (`_test_x`).
@@ -180,6 +217,26 @@ pub fn match_pattern(
         return match_pattern(&pattern[1..], &text[1..], names, binds);
     }
     false
+}
+
+/// Like `table_has`, but a bound value that is a local variable of the old test
+/// may also match through the variable's value (`headers_int = {"foo": 3}`).
+pub fn table_has_with_locals(param: &Param, binds: &[(String, Vec<String>)], old: &TestCase) -> bool {
+    if table_has(param, binds) {
+        return true;
+    }
+    let resolved: Vec<(String, Vec<String>)> = binds
+        .iter()
+        .map(|(n, v)| {
+            if v.len() == 1 {
+                if let Some((_, val)) = old.locals.iter().find(|(ln, _)| *ln == v[0]) {
+                    return (n.clone(), val.clone());
+                }
+            }
+            (n.clone(), v.clone())
+        })
+        .collect();
+    table_has(param, &resolved)
 }
 
 /// Does some row of the table hold exactly these bound values?

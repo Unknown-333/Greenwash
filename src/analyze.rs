@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::lang::{self, Lang, decode, is_test_file, lang_of};
 use crate::model::{ChangeSet, Item, Report, Rule};
-use crate::suite::{Assertion, FileTests, TestCase, match_pattern, table_has};
+use crate::suite::{Assertion, FileTests, TestCase, match_pattern, table_has_with_locals};
 use crate::{extract_js, extract_py};
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
@@ -186,20 +186,48 @@ fn merges_into(b: &TestCase, a: &TestCase) -> bool {
     if checks.is_empty() {
         return lang::similarity(&b.body, &a.body) >= 0.5;
     }
-    checks.iter().all(|x| a.assertions.iter().any(|y| pattern_match(x, y, param)))
+    checks.iter().all(|x| a.assertions.iter().any(|y| pattern_match(x, y, param, b)))
 }
 
-fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param) -> bool {
+/// Does the old, concrete assertion `x` match the parameterized assertion `y`,
+/// with the bound values found in one row of the table?
+fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase) -> bool {
     if x.family != y.family || y.level < x.level {
         return false;
     }
-    let try_orient = |ys: &[String], ye: &[String]| {
+    let try_orient = |ys: &[String], ye: &[String], xs: &[String]| {
         let mut binds = Vec::new();
-        match_pattern(ys, &x.subject, &param.names, &mut binds)
+        match_pattern(ys, xs, &param.names, &mut binds)
             && match_pattern(ye, &x.expected, &param.names, &mut binds)
-            && table_has(param, &binds)
+            && table_has_with_locals(param, &binds, old)
     };
-    try_orient(&y.subject, &y.expected) || (y.symmetric && try_orient(&y.expected, &y.subject))
+    // Exception checks are keyed by the exception; the block is matched only loosely.
+    if x.keyed_by_expected() {
+        let mut binds = Vec::new();
+        return match_pattern(&y.expected, &x.expected, &param.names, &mut binds)
+            && table_has_with_locals(param, &binds, old);
+    }
+    try_orient(&y.subject, &y.expected, &x.subject)
+        || (y.symmetric && try_orient(&y.expected, &y.subject, &x.subject))
+}
+
+/// Is `y` the same check as `x` written on a renamed or rebuilt value?
+/// Same kind of check, and either the same expectation, the same constant-only
+/// shape (an expected message), or a value that is mostly the same once local
+/// variables are inlined.
+fn same_check_other_value(x: &Assertion, bt: &TestCase, y: &Assertion, at: &TestCase) -> bool {
+    if x.family != y.family || x.keyed_by_expected() {
+        return false;
+    }
+    if !x.expected.is_empty() && x.expected == y.expected {
+        return true;
+    }
+    if x.literal_subject() && y.literal_subject() {
+        return true;
+    }
+    let xs = bt.inline_locals(&x.subject);
+    let ys = at.inline_locals(&y.subject);
+    !xs.is_empty() && lang::similarity(&xs, &ys) >= 0.6
 }
 
 struct Engine<'r, 'x> {
@@ -338,12 +366,12 @@ impl<'r, 'x> Engine<'r, 'x> {
         for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
             if let Some(param) = &at.param {
-                st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param)));
+                st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param, bt)));
             }
             let mut keep = Vec::new();
             for &i in &st.left {
                 let x = &bt.assertions[i];
-                if x.subject.is_empty() {
+                if x.subject.is_empty() && !x.keyed_by_expected() {
                     keep.push(i);
                     continue;
                 }
@@ -424,7 +452,7 @@ impl<'r, 'x> Engine<'r, 'x> {
         }
 
         // Step 4: what is still unaccounted for in kept tests.
-        for st in &states {
+        for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
             for &i in &st.left {
                 let x = &bt.assertions[i];
@@ -456,6 +484,30 @@ impl<'r, 'x> Engine<'r, 'x> {
                         self.weakened(bt, at, x, Some(y), weaker_why(x, y));
                         continue;
                     }
+                }
+                // The same kind of check, rewritten on a renamed or rebuilt value.
+                let other = (0..at.assertions.len()).find(|&j| {
+                    !st.used[j] && !st.exact[j] && same_check_other_value(x, bt, &at.assertions[j], at)
+                });
+                if let Some(j) = other {
+                    st.used[j] = true;
+                    let y = &at.assertions[j];
+                    if y.level < x.level {
+                        self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                    } else {
+                        self.report.push(Item {
+                            rule: Rule::ChangedExpectedValue,
+                            file: at.file.clone(),
+                            line: y.line,
+                            test: at.full.clone(),
+                            before_line: Some(x.line),
+                            before: x.text.clone(),
+                            after_line: Some(y.line),
+                            after: y.text.clone(),
+                            why: "the same kind of check now looks at a different value or expects something else".to_string(),
+                        });
+                    }
+                    continue;
                 }
                 self.weakened(bt, at, x, None, "assertion removed; nothing else in the test checks this value".to_string());
             }

@@ -396,7 +396,35 @@ impl<'a, 't> Js<'a, 't> {
             param: param.or_else(|| g.param.clone()),
             param_skips: 0,
             early_return,
+            locals: body.map(|b| self.locals(b)).unwrap_or_default(),
         });
+    }
+
+    /// `const name = value` declarations in a test body, outside nested functions.
+    fn locals(&self, body: Node) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "variable_declarator" {
+                if let (Some(name), Some(value)) = (n.child_by_field_name("name"), n.child_by_field_name("value")) {
+                    if name.kind() == "identifier" && !is_fn(value) {
+                        let k = text(name, self.src).to_string();
+                        if !out.iter().any(|(x, _)| *x == k) {
+                            out.push((k, self.toks(value)));
+                        }
+                    }
+                }
+            }
+            if is_fn(n) && n != body {
+                continue;
+            }
+            let mut c = n.walk();
+            let kids: Vec<Node> = n.children(&mut c).collect();
+            for ch in kids.into_iter().rev() {
+                stack.push(ch);
+            }
+        }
+        out
     }
 
     fn mk(&self, family: &str, level: u8, subject: Option<Node>, expected: &[Node], symmetric: bool, at: Node) -> Assertion {
