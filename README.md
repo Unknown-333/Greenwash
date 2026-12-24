@@ -59,6 +59,34 @@ greenwash check         # optional: check what is changed right now
 
 Then use Claude Code as usual. When the agent stops after deleting, skipping or loosening a test, it is sent back once with the list of findings and asked to restore the tests or explain the change to you.
 
+## In CI (GitHub Actions)
+
+```yaml
+# .github/workflows/greenwash.yml
+on: pull_request
+jobs:
+  greenwash:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: Unknown-333/Greenwash@v0.1.1
+```
+
+Each finding shows up as an annotation on the changed line of the pull request, and the job fails. Inputs: `base` (default: the merge base with the target branch), `version` (default: latest), `working-directory`, and `fail-on-findings: false` to annotate without failing.
+
+## Before each commit (pre-commit)
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/Unknown-333/Greenwash
+    rev: v0.1.1
+    hooks:
+      - id: greenwash          # builds with cargo; use greenwash-system if it is already on PATH
+```
+
 ## Use
 
 ```

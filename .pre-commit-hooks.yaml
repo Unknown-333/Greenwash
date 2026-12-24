@@ -1,0 +1,16 @@
+# For the pre-commit framework (https://pre-commit.com).
+# `greenwash` builds the tool with cargo; `greenwash-system` uses a greenwash already on PATH.
+- id: greenwash
+  name: greenwash
+  description: Fail when the staged change deletes, skips or loosens tests.
+  entry: greenwash check
+  language: rust
+  pass_filenames: false
+  always_run: true
+- id: greenwash-system
+  name: greenwash (installed)
+  description: Same check, with a greenwash binary already on PATH.
+  entry: greenwash check
+  language: system
+  pass_filenames: false
+  always_run: true

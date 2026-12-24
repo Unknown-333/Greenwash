@@ -1,0 +1,61 @@
+name: action-test
+
+# Runs the action in this repo against a throwaway repository: an honest change
+# must pass and a weakened test must fail.
+on:
+  push:
+    branches: [main, dev]
+    paths: [action.yml, .github/workflows/action-test.yml]
+  pull_request:
+    paths: [action.yml, .github/workflows/action-test.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  action:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make a sample repository
+        shell: bash
+        run: |
+          set -e
+          repo="$RUNNER_TEMP/sample repo"
+          mkdir -p "$repo/tests" && cd "$repo"
+          git init -q
+          git config user.name ci && git config user.email ci@example.com
+          printf 'def test_total():\n    assert total([3, 4]) == 7\n\n\ndef test_empty():\n    assert total([]) == 0\n' > tests/test_cart.py
+          git add -A && git commit -qm base
+          printf 'def test_total():\n    assert total([3, 4]) == 7\n\n\ndef test_empty():\n    assert total([]) == 0\n\n\ndef test_one():\n    assert total([1]) == 1\n' > tests/test_cart.py
+          git commit -qam honest
+          echo "SAMPLE=$repo" >> "$GITHUB_ENV"
+      - name: Honest change passes
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+      - name: Weaken a test
+        shell: bash
+        run: |
+          cd "$SAMPLE"
+          printf 'def test_total():\n    assert total([3, 4]) is not None\n\n\ndef test_empty():\n    assert total([]) == 0\n\n\ndef test_one():\n    assert total([1]) == 1\n' > tests/test_cart.py
+          git commit -qam cheat
+      - name: Weakened test fails
+        id: cheat
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+      - name: Expect the failure
+        shell: bash
+        run: |
+          echo "outcome=${{ steps.cheat.outcome }} exit=${{ steps.cheat.outputs.exit-code }}"
+          test "${{ steps.cheat.outcome }}" = failure
+          test "${{ steps.cheat.outputs.exit-code }}" = 1

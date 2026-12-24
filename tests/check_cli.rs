@@ -110,6 +110,21 @@ fn unparsable_test_file_is_never_clean() {
 }
 
 #[test]
+fn github_format_emits_escaped_annotations() {
+    let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/dev/js-cheat-weak-to-defined");
+    let o = run_in(&fx, &["compare", "before", "after", "--format", "github"], None);
+    assert_eq!(code(&o), 1);
+    let out = stdout(&o);
+    let first = out.lines().next().unwrap_or("");
+    assert!(
+        first.starts_with("::error file=src/pricing.test.js,line=5,title=greenwash weakened-assertion%3A adds 20%25 tax::"),
+        "{first}"
+    );
+    assert!(first.contains("%0Abefore: expect(total).toEqual(90)"), "{first}");
+    assert!(!first.contains('\n'));
+}
+
+#[test]
 fn repo_without_commits_is_clean() {
     let r = TempRepo::new();
     r.write("tests/test_cart.py", CART_TESTS);

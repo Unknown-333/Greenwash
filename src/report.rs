@@ -47,6 +47,39 @@ pub fn text(r: &Report, base: &str) -> String {
     s
 }
 
+/// GitHub Actions workflow commands: each finding becomes an `::error` and each
+/// warning a `::warning` annotation on the changed line of the pull request.
+pub fn github(r: &Report, base: &str) -> String {
+    fn data(s: &str) -> String {
+        s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
+    }
+    fn prop(s: &str) -> String {
+        data(s).replace(':', "%3A").replace(',', "%2C")
+    }
+    let mut out = String::new();
+    for (kind, items) in [("error", &r.findings), ("warning", &r.warnings)] {
+        for i in items {
+            let title = if i.test.is_empty() { format!("greenwash {}", i.rule.id()) } else { format!("greenwash {}: {}", i.rule.id(), i.test) };
+            let mut msg = i.why.clone();
+            if !i.before.is_empty() {
+                msg.push_str(&format!("\nbefore: {}", i.before));
+            }
+            if !i.after.is_empty() {
+                msg.push_str(&format!("\nafter:  {}", i.after));
+            }
+            out.push_str(&format!(
+                "::{kind} file={},line={},title={}::{}\n",
+                prop(&i.file),
+                i.line.max(1),
+                prop(&title),
+                data(&msg)
+            ));
+        }
+    }
+    out.push_str(&text(r, base));
+    out
+}
+
 pub fn json(r: &Report, base: &str) -> String {
     let v = serde_json::json!({
         "base": base,

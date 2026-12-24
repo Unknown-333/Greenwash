@@ -1,0 +1,86 @@
+name: greenwash
+description: Fail a pull request that deletes, skips or loosens tests (Jest, Vitest, pytest, unittest). Deterministic, no LLM.
+author: Unknown-333
+branding:
+  icon: check-circle
+  color: green
+
+inputs:
+  version:
+    description: Release tag to use, for example v0.1.0. Default is the latest release.
+    required: false
+    default: latest
+  base:
+    description: Base revision. Default is the merge base with the pull request's target branch, or the parent commit on a push.
+    required: false
+    default: ""
+  working-directory:
+    description: Folder of the git checkout to check.
+    required: false
+    default: "."
+  fail-on-findings:
+    description: Set to "false" to report findings as annotations without failing the job.
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: 0 clean, 1 findings, 2 tool error.
+    value: ${{ steps.check.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download greenwash
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64)   target=x86_64-unknown-linux-gnu; ext=tar.gz ;;
+          macOS-ARM64) target=aarch64-apple-darwin;     ext=tar.gz ;;
+          macOS-X64)   target=x86_64-apple-darwin;      ext=tar.gz ;;
+          Windows-X64) target=x86_64-pc-windows-msvc;   ext=zip ;;
+          *) echo "::error::greenwash has no build for ${RUNNER_OS}-${RUNNER_ARCH}"; exit 2 ;;
+        esac
+        dir="${RUNNER_TEMP}/greenwash-bin"
+        mkdir -p "$dir"
+        cd "$dir"
+        tag=()
+        if [ "$VERSION" != "latest" ]; then tag=("$VERSION"); fi
+        gh release download "${tag[@]}" --repo Unknown-333/Greenwash --pattern "greenwash-*-${target}.${ext}" --pattern "greenwash-*-${target}.${ext}.sha256" --clobber
+        archive=$(ls greenwash-*-"${target}.${ext}")
+        want=$(cut -d' ' -f1 "${archive}.sha256" | tr -d '\r')
+        if command -v sha256sum >/dev/null; then got=$(sha256sum "$archive" | cut -d' ' -f1); else got=$(shasum -a 256 "$archive" | cut -d' ' -f1); fi
+        if [ "$want" != "$got" ]; then echo "::error::checksum mismatch for $archive"; exit 2; fi
+        if [ "$ext" = zip ]; then
+          if command -v unzip >/dev/null; then unzip -q -o "$archive"; else powershell -NoProfile -Command "Expand-Archive -Force -Path '$archive' -DestinationPath ."; fi
+        else tar -xzf "$archive"; fi
+        bin=$(dirname "$(ls greenwash-*-"${target}"/greenwash* | head -n1)")
+        echo "$dir/$bin" >> "$GITHUB_PATH"
+
+    - name: Check
+      id: check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BASE: ${{ inputs.base }}
+        PR_BASE: ${{ github.base_ref }}
+        FAIL: ${{ inputs.fail-on-findings }}
+      run: |
+        set -uo pipefail
+        if [ -z "$BASE" ]; then
+          if [ -n "$PR_BASE" ]; then
+            git fetch --quiet --no-tags origin "$PR_BASE" || true
+            BASE=$(git merge-base "origin/$PR_BASE" HEAD) || { echo "::error::cannot find the merge base with origin/$PR_BASE; use actions/checkout with fetch-depth: 0"; exit 2; }
+          else
+            BASE=$(git rev-parse HEAD~1) || { echo "::error::no parent commit; use actions/checkout with fetch-depth: 2 or more"; exit 2; }
+          fi
+        fi
+        greenwash check --base "$BASE" --head HEAD --format github
+        code=$?
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" = 1 ] && [ "$FAIL" = "false" ]; then exit 0; fi
+        exit $code

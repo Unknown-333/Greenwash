@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 (2026-12-24)
+
+- GitHub Action (`uses: Unknown-333/Greenwash@v0.1.1`): runs `greenwash check` on a pull request and shows each finding as an annotation on the changed line.
+- `--format github`: GitHub Actions workflow annotations followed by the text report.
+- pre-commit hooks: `greenwash` (built with cargo) and `greenwash-system` (uses the installed binary).
+
 ## 0.1.0 (2026-12-24)
 
 First release.

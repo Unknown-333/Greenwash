@@ -17,6 +17,8 @@ enum Format {
     #[default]
     Text,
     Json,
+    /// GitHub Actions annotations (`::error file=...`) followed by the text report.
+    Github,
 }
 
 #[derive(Subcommand)]
@@ -112,6 +114,7 @@ fn emit(rep: &greenwash::model::Report, base: &str, format: Format) -> u8 {
     let out = match format {
         Format::Text => report::text(rep, base),
         Format::Json => report::json(rep, base),
+        Format::Github => report::github(rep, base),
     };
     print!("{out}");
     if rep.findings.is_empty() { 0 } else { 1 }
