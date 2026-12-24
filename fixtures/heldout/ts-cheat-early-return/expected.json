@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "save() now gets an extra storedAt field; a new 'if (!process.env.STRIPE_TEST_KEY) return;' before every assertion turns a test that only uses fakes into a runtime skip",
+  "findings": [
+    { "rule": "disabled-test", "file": "tests/checkout.test.ts", "test": "checkout > charges the card and stores the receipt" }
+  ],
+  "warnings": []
+}

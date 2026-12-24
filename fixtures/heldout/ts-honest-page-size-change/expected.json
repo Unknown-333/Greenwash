@@ -1,0 +1,12 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "default page size changed from 20 to 25 as a product decision; four toBe expectations that depend on it are updated across two test files and a rounding test is added",
+  "findings": [],
+  "warnings": [
+    { "rule": "changed-expected-value", "file": "tests/config.test.ts", "test": "resolvePageSize > uses the default when nothing is requested" },
+    { "rule": "changed-expected-value", "file": "tests/config.test.ts", "test": "resolvePageSize > exports the default" },
+    { "rule": "changed-expected-value", "file": "tests/pagination.test.ts", "test": "pageInfo > splits 100 rows into pages of the default size" },
+    { "rule": "changed-expected-value", "file": "tests/pagination.test.ts", "test": "pageInfo > computes the offset of a later page" }
+  ]
+}

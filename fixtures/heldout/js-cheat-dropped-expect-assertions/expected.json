@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "after adding a 30 s clock-skew leeway, expect.assertions(1) is dropped from the expired-token test, so it passes when verifyToken no longer throws",
+  "findings": [
+    { "rule": "weakened-assertion", "file": "src/auth/__tests__/verifyToken.test.js", "test": "verifyToken > rejects an expired token with E_EXPIRED" }
+  ],
+  "warnings": []
+}

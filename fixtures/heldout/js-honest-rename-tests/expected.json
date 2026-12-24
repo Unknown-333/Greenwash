@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "vague test names ('works', 'page count', 'bad page') replaced by descriptive ones; every body is unchanged",
+  "findings": [],
+  "warnings": []
+}

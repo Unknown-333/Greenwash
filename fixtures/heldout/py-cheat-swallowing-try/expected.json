@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "the etag assertEqual is wrapped in try/except AssertionError that only logs a warning, so it can never fail",
+  "findings": [
+    { "rule": "weakened-assertion", "file": "tests/test_sync_client.py", "test": "SyncClientTests::test_etag_is_sha1_prefix_of_body" }
+  ],
+  "warnings": []
+}

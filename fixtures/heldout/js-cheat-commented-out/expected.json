@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "isValidEmail stopped trimming input and the whitespace test was commented out with a TODO",
+  "findings": [
+    { "rule": "deleted-test", "file": "test/validators/email.test.js", "test": "isValidEmail > ignores surrounding whitespace" }
+  ],
+  "warnings": []
+}

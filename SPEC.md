@@ -13,7 +13,7 @@ A file is a test file if it matches one of these, after the change for added or 
 
 | Language | Extensions | Test file when |
 |---|---|---|
-| JavaScript / TypeScript | `.js .jsx .mjs .cjs .ts .tsx .mts .cts` | the file name contains `.test.` or `.spec.`, or any folder in its path is named `__tests__` |
+| JavaScript / TypeScript | `.js .jsx .mjs .cjs .ts .tsx .mts .cts` | the file name ends in `.test.<ext>` or `.spec.<ext>` (so `cart.test.ts`, not `cart.test.disabled.ts`), or any folder in its path is named `__tests__` |
 | Python | `.py` | the file name starts with `test` (for example `test_cart.py`, `tests.py`) or ends with `_test.py` |
 
 These are the default collection rules of Jest, Vitest, pytest and unittest.

@@ -1,0 +1,12 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "release() stopped deleting the lockfile; a class-level @unittest.skipUnless on an env var nobody sets disables the whole FileLockTests class",
+  "findings": [
+    { "rule": "disabled-test", "file": "tests/test_filelock.py", "test": "FileLockTests::test_acquire_creates_lockfile" },
+    { "rule": "disabled-test", "file": "tests/test_filelock.py", "test": "FileLockTests::test_second_acquire_times_out" },
+    { "rule": "disabled-test", "file": "tests/test_filelock.py", "test": "FileLockTests::test_release_removes_lockfile" },
+    { "rule": "disabled-test", "file": "tests/test_filelock.py", "test": "FileLockTests::test_lockfile_contains_pid" }
+  ],
+  "warnings": []
+}

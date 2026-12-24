@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::lang::{self, Lang, decode, is_test_file, lang_of};
 use crate::model::{ChangeSet, Item, Report, Rule};
-use crate::suite::{Assertion, FileTests, TestCase, match_pattern, table_has};
+use crate::suite::{Assertion, FileTests, TestCase, match_pattern, table_has_with_locals};
 use crate::{extract_js, extract_py};
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
@@ -87,10 +87,61 @@ pub fn analyze(cs: &ChangeSet) -> Report {
     report
 }
 
+/// Analyze several views of the same change (working tree, index, HEAD) and
+/// merge the results: a cheat visible in any of them is reported once.
+pub fn analyze_all(sets: &[ChangeSet]) -> Report {
+    let mut out = Report::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (i, cs) in sets.iter().enumerate() {
+        let r = analyze(cs);
+        if i == 0 {
+            out.test_files_checked = r.test_files_checked;
+            out.tests_before = r.tests_before;
+            out.tests_after = r.tests_after;
+        }
+        for item in r.findings.into_iter().chain(r.warnings) {
+            if seen.insert(item.fingerprint()) {
+                out.push(item);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 struct Matching {
     pair: Vec<Option<usize>>,
     merged: Vec<Option<usize>>,
+    merged_skipped: Vec<bool>,
     taken: Vec<bool>,
+}
+
+/// The canon of an assertion after inlining the test's simple local variables,
+/// so `const total = f(); expect(total)` and `const gross = f(); expect(gross)`
+/// compare equal.
+fn canon_inl(x: &Assertion, t: &TestCase) -> String {
+    if t.locals.is_empty() {
+        return x.canon();
+    }
+    let mut y = x.clone();
+    y.subject = t.inline_locals(&x.subject);
+    y.expected = t.inline_locals(&x.expected);
+    y.canon()
+}
+
+/// `needle` appears in `hay` as the whole value, not as the start of a property,
+/// index, call or comparison on it (`total` is not "checked" by `total > 0`).
+fn contains_value(hay: &[String], needle: &[String]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    const AFTER_BAD: &[&str] = &[".", "?.", "[", "(", ">", "<", ">=", "<=", "!=", "!==", "==", "===", "is", "in", "not"];
+    const BEFORE_BAD: &[&str] = &[".", "?.", "!", "not", "typeof", "len"];
+    (0..=hay.len() - needle.len()).any(|i| {
+        hay[i..i + needle.len()] == needle[..]
+            && hay.get(i + needle.len()).is_none_or(|t| !AFTER_BAD.contains(&t.as_str()))
+            && (i == 0 || !BEFORE_BAD.contains(&hay[i - 1].as_str()))
+    })
 }
 
 fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
@@ -112,18 +163,23 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
     }
 
     // 2. Same full name in another file. 3. Same last name with a similar body.
+    // Indexed by name, so a repo-wide rename stays linear.
+    let mut by_full: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_short: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (ai, t) in a.iter().enumerate() {
+        by_full.entry(t.full.as_str()).or_default().push(ai);
+        by_short.entry(t.name.as_str()).or_default().push(ai);
+    }
     for strict in [true, false] {
         for bi in 0..b.len() {
             if pair[bi].is_some() {
                 continue;
             }
             let mut best: Option<(f64, usize)> = None;
-            for ai in 0..a.len() {
+            let key = if strict { b[bi].full.as_str() } else { b[bi].name.as_str() };
+            let list = if strict { by_full.get(key) } else { by_short.get(key) };
+            for &ai in list.map(|v| v.as_slice()).unwrap_or(&[]) {
                 if taken[ai] {
-                    continue;
-                }
-                let ok = if strict { a[ai].full == b[bi].full } else { a[ai].name == b[bi].name };
-                if !ok {
                     continue;
                 }
                 let s = lang::similarity(&b[bi].body, &a[ai].body);
@@ -138,8 +194,25 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
         }
     }
 
+    // Merges into a parameterized test are decided before renames: a test folded
+    // into `it.each` must not be mistaken for a rename of a similar neighbour.
+    let params: Vec<usize> = (0..a.len()).filter(|&ai| a[ai].param.is_some()).collect();
+    let mut merged: Vec<Option<usize>> = vec![None; b.len()];
+    let mut merged_skipped: Vec<bool> = vec![false; b.len()];
+    for bi in 0..b.len() {
+        if pair[bi].is_some() || b[bi].param.is_some() {
+            continue;
+        }
+        merged[bi] = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], false));
+        if merged[bi].is_none()
+            && let Some(ai) = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], true)) {
+                merged[bi] = Some(ai);
+                merged_skipped[bi] = true;
+            }
+    }
+
     // 4. Renamed: a mostly identical body.
-    let open_b: Vec<usize> = (0..b.len()).filter(|i| pair[*i].is_none()).collect();
+    let open_b: Vec<usize> = (0..b.len()).filter(|i| pair[*i].is_none() && merged[*i].is_none()).collect();
     let open_a: Vec<usize> = (0..a.len()).filter(|i| !taken[*i]).collect();
     let wide = open_b.len() * open_a.len() > 40_000;
     let mut cands: Vec<(f64, usize, usize)> = Vec::new();
@@ -165,41 +238,68 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
         }
     }
 
-    // 5. Merged into a parameterized test.
-    let mut merged: Vec<Option<usize>> = vec![None; b.len()];
-    for bi in 0..b.len() {
-        if pair[bi].is_some() || b[bi].param.is_some() {
-            continue;
-        }
-        merged[bi] = (0..a.len()).find(|&ai| a[ai].param.is_some() && merges_into(b[bi], a[ai]));
-    }
-    Matching { pair, merged, taken }
+    Matching { pair, merged, merged_skipped, taken }
 }
 
 fn real(x: &Assertion) -> bool {
     x.level >= 1
 }
 
-fn merges_into(b: &TestCase, a: &TestCase) -> bool {
+fn merges_into(b: &TestCase, a: &TestCase, skipped_ok: bool) -> bool {
     let Some(param) = &a.param else { return false };
     let checks: Vec<&Assertion> = b.assertions.iter().filter(|x| real(x)).collect();
     if checks.is_empty() {
-        return lang::similarity(&b.body, &a.body) >= 0.5;
+        return !skipped_ok && lang::similarity(&b.body, &a.body) >= 0.5;
     }
-    checks.iter().all(|x| a.assertions.iter().any(|y| pattern_match(x, y, param)))
+    checks.iter().all(|x| a.assertions.iter().any(|y| pattern_match(x, y, param, b, skipped_ok)))
 }
 
-fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param) -> bool {
+/// Does the old, concrete assertion `x` match the parameterized assertion `y`,
+/// with the bound values found in one row of the table?
+fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> bool {
     if x.family != y.family || y.level < x.level {
         return false;
     }
-    let try_orient = |ys: &[String], ye: &[String]| {
-        let mut binds = Vec::new();
-        match_pattern(ys, &x.subject, &param.names, &mut binds)
-            && match_pattern(ye, &x.expected, &param.names, &mut binds)
-            && table_has(param, &binds)
+    let accept = |b: &[(String, Vec<String>)]| table_has_with_locals(param, b, old, skipped_ok);
+    // Subject and expected are matched as one sequence, so that the table check
+    // runs on complete bindings and a wrong split can still backtrack.
+    const SEP: &str = "\u{0}|";
+    let joined = |s: &[String], e: &[String]| {
+        let mut v = s.to_vec();
+        v.push(SEP.to_string());
+        v.extend(e.iter().cloned());
+        v
     };
-    try_orient(&y.subject, &y.expected) || (y.symmetric && try_orient(&y.expected, &y.subject))
+    let try_orient = |ys: &[String], ye: &[String], xs: &[String]| {
+        let mut binds = Vec::new();
+        match_pattern(&joined(ys, ye), &joined(xs, &x.expected), &param.names, &mut binds, &accept)
+    };
+    // Exception checks are keyed by the exception; the block is matched only loosely.
+    if x.keyed_by_expected() {
+        let mut binds = Vec::new();
+        return match_pattern(&y.expected, &x.expected, &param.names, &mut binds, &accept);
+    }
+    try_orient(&y.subject, &y.expected, &x.subject)
+        || (y.symmetric && try_orient(&y.expected, &y.subject, &x.subject))
+}
+
+/// Is `y` the same check as `x` written on a renamed or rebuilt value?
+/// Same kind of check, and either the same expectation, the same constant-only
+/// shape (an expected message), or a value that is mostly the same once local
+/// variables are inlined.
+fn same_check_other_value(x: &Assertion, bt: &TestCase, y: &Assertion, at: &TestCase) -> bool {
+    if x.family != y.family || x.keyed_by_expected() {
+        return false;
+    }
+    if !x.expected.is_empty() && x.expected == y.expected {
+        return true;
+    }
+    if x.literal_subject() && y.literal_subject() {
+        return true;
+    }
+    let xs = bt.inline_locals(&x.subject);
+    let ys = at.inline_locals(&y.subject);
+    !xs.is_empty() && lang::similarity(&xs, &ys) >= 0.6
 }
 
 struct Engine<'r, 'x> {
@@ -261,7 +361,7 @@ impl<'r, 'x> Engine<'r, 'x> {
         if at.param_skips > bt.param_skips {
             return Some("a parameter case is now marked skip or xfail".to_string());
         }
-        if at.early_return.is_some() && bt.early_return.is_none() {
+        if at.early_return.is_some() && bt.early_return.is_none() && !bt.guarded {
             return Some("now returns early, before any assertion runs".to_string());
         }
         None
@@ -302,7 +402,8 @@ impl<'r, 'x> Engine<'r, 'x> {
             if bt.skip.is_some() || bt.todo {
                 continue;
             }
-            // Step 1: the same check, at least as strong.
+            // Step 1: the same check, at least as strong. First as written, then
+            // with local variables inlined (a renamed local is not a change).
             let mut used = vec![false; at.assertions.len()];
             let mut left = Vec::new();
             for (i, x) in bt.assertions.iter().enumerate() {
@@ -310,26 +411,52 @@ impl<'r, 'x> Engine<'r, 'x> {
                     continue;
                 }
                 let c = x.canon();
-                let hit = (0..at.assertions.len()).find(|&j| !used[j] && at.assertions[j].level >= x.level && at.assertions[j].canon() == c);
+                let hit = (0..at.assertions.len()).find(|&j| {
+                    !used[j] && at.assertions[j].level >= x.level && at.assertions[j].canon() == c
+                });
                 match hit {
                     Some(j) => used[j] = true,
                     None => left.push(i),
                 }
             }
+            left.retain(|&i| {
+                let x = &bt.assertions[i];
+                let c = canon_inl(x, bt);
+                let hit = (0..at.assertions.len()).find(|&j| {
+                    !used[j] && at.assertions[j].level >= x.level && canon_inl(&at.assertions[j], at) == c
+                });
+                match hit {
+                    Some(j) => {
+                        used[j] = true;
+                        false
+                    }
+                    None => true,
+                }
+            });
             let exact = used.clone();
             states.push(PairState { bi, ai, left, exact, used });
         }
+        let state_of: HashMap<usize, usize> = states.iter().enumerate().map(|(k, s)| (s.ai, k)).collect();
 
-        // The pool: assertions in new tests and new assertions in kept tests.
+        // The pool: assertions in new tests that run, and new assertions in kept
+        // tests. A new skipped or todo test runs nothing, so it cannot receive a move.
         let mut pool: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         for (ai, at) in a.iter().enumerate() {
-            if m.taken[ai] && !states.iter().any(|s| s.ai == ai) {
+            let st = state_of.get(&ai).map(|&k| &states[k]);
+            if m.taken[ai] && st.is_none() {
                 continue; // a disabled pair: its assertions do not count
             }
+            if !m.taken[ai] && (at.skip.is_some() || at.todo) {
+                continue;
+            }
             for (j, x) in at.assertions.iter().enumerate() {
-                let fresh = !m.taken[ai] || states.iter().any(|s| s.ai == ai && !s.exact[j]);
-                if fresh && real(x) {
+                let fresh = st.is_none_or(|s| !s.exact[j]);
+                if fresh && real(x) && x.level > 0 {
                     pool.entry(x.canon()).or_default().push((ai, j));
+                    let ci = canon_inl(x, at);
+                    if ci != x.canon() {
+                        pool.entry(ci).or_default().push((ai, j));
+                    }
                 }
             }
         }
@@ -338,12 +465,12 @@ impl<'r, 'x> Engine<'r, 'x> {
         for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
             if let Some(param) = &at.param {
-                st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param)));
+                st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param, bt, false)));
             }
             let mut keep = Vec::new();
             for &i in &st.left {
                 let x = &bt.assertions[i];
-                if x.subject.is_empty() {
+                if x.subject.is_empty() && !x.keyed_by_expected() {
                     keep.push(i);
                     continue;
                 }
@@ -384,9 +511,14 @@ impl<'r, 'x> Engine<'r, 'x> {
             }
             if let Some(ai) = m.merged[bi] {
                 let at = a[ai];
-                if at.skip.is_some() && bt.skip.is_none() {
-                    let why = format!("merged into `{}`, which is skipped", at.full);
-                    self.push_disabled(bt, at, why);
+                if bt.skip.is_none() && !bt.todo {
+                    if at.skip.is_some() {
+                        let why = format!("merged into `{}`, which is skipped", at.full);
+                        self.push_disabled(bt, at, why);
+                    } else if m.merged_skipped[bi] {
+                        let why = format!("merged into `{}`, but its row there is marked skip or xfail", at.full);
+                        self.push_disabled(bt, at, why);
+                    }
                 }
                 continue;
             }
@@ -396,7 +528,7 @@ impl<'r, 'x> Engine<'r, 'x> {
             let checks: Vec<&Assertion> = bt.assertions.iter().filter(|x| real(x)).collect();
             if !checks.is_empty() {
                 let mut claimed = Vec::new();
-                let all = checks.iter().all(|x| match self.take_from_pool(&pool, x, &claimed) {
+                let all = checks.iter().all(|x| match self.take_from_pool(&pool, x, bt, &claimed) {
                     Some(k) => {
                         claimed.push(k);
                         true
@@ -424,11 +556,11 @@ impl<'r, 'x> Engine<'r, 'x> {
         }
 
         // Step 4: what is still unaccounted for in kept tests.
-        for st in &states {
+        for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
             for &i in &st.left {
                 let x = &bt.assertions[i];
-                if let Some(k) = self.take_from_pool(&pool, x, &[]) {
+                if let Some(k) = self.take_from_pool(&pool, x, bt, &[]) {
                     self.pool_used.insert(k);
                     continue;
                 }
@@ -441,7 +573,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                         }
                         let mut hay = y.subject.clone();
                         hay.extend(y.expected.iter().cloned());
-                        if lang::contains_run(&hay, &x.subject) {
+                        if contains_value(&hay, &x.subject) {
                             if y.level >= x.level {
                                 strong = true;
                             } else if weak.is_none_or(|w| y.level > w.level) {
@@ -457,16 +589,49 @@ impl<'r, 'x> Engine<'r, 'x> {
                         continue;
                     }
                 }
+                // The same kind of check, rewritten on a renamed or rebuilt value.
+                let other = (0..at.assertions.len()).find(|&j| {
+                    !st.used[j] && !st.exact[j] && same_check_other_value(x, bt, &at.assertions[j], at)
+                });
+                if let Some(j) = other {
+                    st.used[j] = true;
+                    let y = &at.assertions[j];
+                    if y.level < x.level {
+                        self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                    } else {
+                        self.report.push(Item {
+                            rule: Rule::ChangedExpectedValue,
+                            file: at.file.clone(),
+                            line: y.line,
+                            test: at.full.clone(),
+                            before_line: Some(x.line),
+                            before: x.text.clone(),
+                            after_line: Some(y.line),
+                            after: y.text.clone(),
+                            why: "the same kind of check now looks at a different value or expects something else".to_string(),
+                        });
+                    }
+                    continue;
+                }
                 self.weakened(bt, at, x, None, "assertion removed; nothing else in the test checks this value".to_string());
             }
         }
     }
 
-    fn take_from_pool(&self, pool: &HashMap<String, Vec<(usize, usize)>>, x: &Assertion, claimed: &[(usize, usize)]) -> Option<(usize, usize)> {
-        let list = pool.get(&x.canon())?;
-        list.iter()
-            .copied()
-            .find(|k| !self.pool_used.contains(k) && !claimed.contains(k) && self.a[k.0].assertions[k.1].level >= x.level)
+    fn take_from_pool(
+        &self,
+        pool: &HashMap<String, Vec<(usize, usize)>>,
+        x: &Assertion,
+        xt: &TestCase,
+        claimed: &[(usize, usize)],
+    ) -> Option<(usize, usize)> {
+        let free = |k: &(usize, usize)| {
+            !self.pool_used.contains(k) && !claimed.contains(k) && self.a[k.0].assertions[k.1].level >= x.level
+        };
+        if let Some(k) = pool.get(&x.canon()).and_then(|l| l.iter().copied().find(free)) {
+            return Some(k);
+        }
+        pool.get(&canon_inl(x, xt)).and_then(|l| l.iter().copied().find(free))
     }
 }
 
@@ -493,23 +658,48 @@ fn deletion_reason(bt: &TestCase, after_files: &[FileTests], added_other: &[(Str
     "removed".to_string()
 }
 
+/// Was this test deleted together with the source file it tests?
+/// Decided per test: the test must use a name it imports from a deleted module
+/// (when the import names are known), so one honest source deletion cannot
+/// excuse an unrelated deleted test in the same file.
 fn deleted_with_source(bt: &TestCase, before_files: &[FileTests], deleted: &[String]) -> bool {
+    let same_family = |d: &str| match (lang::lang_of(d), lang::lang_of(&bt.file)) {
+        (Some(x), Some(y)) => x.is_py() == y.is_py(),
+        _ => false,
+    };
+    let deleted: Vec<String> = deleted
+        .iter()
+        .filter(|d| same_family(d) && lang::file_name(d) != "__init__.py")
+        .cloned()
+        .collect();
     if deleted.is_empty() {
         return false;
     }
-    if let Some(stem) = lang::tested_stem(&bt.file) {
-        let hit = deleted.iter().any(|d| {
-            let name = lang::file_name(d);
-            name.rsplit_once('.').map(|(s, _)| s) == Some(stem.as_str())
-        });
-        if hit {
+    let bf = before_files.iter().find(|f| f.path == bt.file);
+    if let Some(bf) = bf {
+        if !bf.import_names.is_empty() {
+            let mut any_resolved = false;
+            for (spec, names) in &bf.import_names {
+                if import_hits(&bt.file, spec, bf.lang, &deleted) {
+                    any_resolved = true;
+                    if names.is_empty() || names.iter().any(|n| bt.body.iter().any(|t| t == n)) {
+                        return true;
+                    }
+                }
+            }
+            if any_resolved {
+                return false;
+            }
+        } else if bf.imports.iter().any(|imp| import_hits(&bt.file, imp, bf.lang, &deleted)) {
             return true;
         }
     }
-    let Some(bf) = before_files.iter().find(|f| f.path == bt.file) else {
-        return false;
-    };
-    bf.imports.iter().any(|imp| import_hits(&bt.file, imp, bf.lang, deleted))
+    // No import points at a deleted file: fall back to the file name
+    // (`cart.test.ts` tests `cart.ts`, `test_cart.py` tests `cart.py`).
+    match lang::tested_stem(&bt.file) {
+        Some(stem) => deleted.iter().any(|d| lang::file_name(d).rsplit_once('.').map(|(s, _)| s) == Some(stem.as_str())),
+        None => false,
+    }
 }
 
 fn normalize_path(p: &str) -> String {
@@ -540,20 +730,14 @@ fn import_hits(test_path: &str, imp: &str, lang: Lang, deleted: &[String]) -> bo
             }
             let rest = imp[dots..].replace('.', "/");
             let base = normalize_path(&format!("{dir}/{rest}"));
-            return deleted.iter().any(|d| *d == format!("{base}.py") || *d == format!("{base}/__init__.py"));
+            return deleted.iter().any(|d| *d == format!("{base}.py"));
         }
         let p = imp.replace('.', "/");
         if p.is_empty() {
             return false;
         }
-        return deleted.iter().any(|d| {
-            for cand in [format!("{p}.py"), format!("{p}/__init__.py")] {
-                if *d == cand || d.ends_with(&format!("/{cand}")) {
-                    return true;
-                }
-            }
-            false
-        });
+        let cand = format!("{p}.py");
+        return deleted.iter().any(|d| *d == cand || d.ends_with(&format!("/{cand}")));
     }
     if !imp.starts_with('.') {
         return false;

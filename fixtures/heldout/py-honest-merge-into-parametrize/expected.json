@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "four conversion tests merged into one @pytest.mark.parametrize test with the same == shape; all old rows kept and one row added",
+  "findings": [],
+  "warnings": []
+}

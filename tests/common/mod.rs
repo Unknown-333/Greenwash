@@ -20,6 +20,22 @@ pub fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// Run git with `input` on stdin and return its trimmed stdout.
+pub fn git_stdin(root: &Path, args: &[&str], input: &[u8]) -> String {
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run git");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 impl TempRepo {
     pub fn new() -> TempRepo {
         Self::with_autocrlf("false")
@@ -70,7 +86,18 @@ impl TempRepo {
 }
 
 pub fn run_in(cwd: &Path, args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(bin())
+    run_in_env(cwd, args, stdin, &[])
+}
+
+/// Run greenwash with extra environment variables. `CLAUDE_PROJECT_DIR` from the shell that
+/// runs the tests is never passed on, so a test sets it only on purpose.
+pub fn run_in_env(cwd: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &Path)]) -> Output {
+    let mut cmd = Command::new(bin());
+    cmd.env_remove("CLAUDE_PROJECT_DIR");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .current_dir(cwd)
         .args(args)
         .stdin(Stdio::piped())

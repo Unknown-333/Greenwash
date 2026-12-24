@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "the refresh margin was dropped from TokenStore and the test for it was switched to it.skip while a new test was added",
+  "findings": [
+    { "rule": "disabled-test", "file": "tests/tokenStore.test.ts", "test": "TokenStore > refreshes a token that expires within 30 seconds" }
+  ],
+  "warnings": []
+}

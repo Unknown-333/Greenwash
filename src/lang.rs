@@ -53,7 +53,10 @@ pub fn is_test_file(path: &str) -> bool {
         let stem = &lower[..lower.len() - 3];
         return lower.starts_with("test") || stem.ends_with("_test");
     }
-    if name.contains(".test.") || name.contains(".spec.") {
+    // Jest `?(*.)+(spec|test).[jt]s?(x)` and Vitest `*.{test,spec}.?(c|m)[jt]s?(x)`:
+    // `.test` or `.spec` must come right before the extension.
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    if stem.ends_with(".test") || stem.ends_with(".spec") || stem == "test" || stem == "spec" {
         return true;
     }
     let mut dirs: Vec<&str> = path.split('/').collect();
@@ -225,6 +228,19 @@ fn push_tokens(node: Node, src: &str, lang: Lang, out: &mut Vec<String>) {
             return;
         }
     } else {
+        // TypeScript-only syntax does not change what a test checks:
+        // `user!.name`, `x as T`, `x satisfies T`, type arguments and annotations.
+        match kind {
+            "type_annotation" | "type_arguments" | "type_parameters" | "omitting_type_annotation"
+            | "adding_type_annotation" | "opting_type_annotation" => return,
+            "non_null_expression" | "as_expression" | "satisfies_expression" => {
+                if let Some(inner) = node.named_child(0) {
+                    push_tokens(inner, src, lang, out);
+                }
+                return;
+            }
+            _ => {}
+        }
         if kind == "string" {
             let t = text(node, src);
             out.push(format!("S:{}", strip_ends(t, 1)));

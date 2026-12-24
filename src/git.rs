@@ -1,12 +1,13 @@
 //! Read the base and the changed tree through the `git` command line.
 
-use std::io::{Read, Write};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::lang::is_test_file;
+use crate::lang::{decode, is_test_file};
 use crate::model::{ChangeSet, FileChange};
 
 pub struct Repo {
@@ -38,6 +39,63 @@ fn run(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 fn text(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+/// A path from git output. A name that is not UTF-8 is an error, never a lossy guess.
+fn utf8_path(raw: &[u8]) -> Result<String> {
+    String::from_utf8(raw.to_vec()).map_err(|_| anyhow!("file name is not valid UTF-8: {}", raw.escape_ascii()))
+}
+
+/// One entry of `git diff --raw -z`. A side is `None` when there is no file there,
+/// or, on the working-tree side, when git did not hash the file.
+struct RawEntry {
+    status: u8,
+    old: Option<String>,
+    new: Option<String>,
+    path: String,
+}
+
+/// The blob id in one column of a raw diff. All zeros means no file; mode 160000 is a submodule.
+fn blob_id(mode: &str, id: &str) -> Option<String> {
+    (mode != "160000" && id.bytes().any(|b| b != b'0')).then(|| id.to_string())
+}
+
+/// One side of a change: no file, an empty placeholder for a non-test file, or the blob's bytes.
+fn side(blobs: &HashMap<String, Vec<u8>>, id: Option<&str>, test: bool) -> Result<Option<Vec<u8>>> {
+    match id {
+        None => Ok(None),
+        Some(_) if !test => Ok(Some(Vec::new())),
+        Some(id) => blobs.get(id).cloned().map(Some).with_context(|| format!("git did not return blob {id}")),
+    }
+}
+
+/// Same file content, ignoring line endings and a BOM the way the analyzer does.
+fn same_text(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b || matches!((decode(a), decode(b)), (Some(x), Some(y)) if x == y),
+        _ => false,
+    }
+}
+
+/// True when some test file in `new` has content found in none of `seen`.
+/// A path a set does not list has its base content there.
+fn adds_state(new: &ChangeSet, seen: &[ChangeSet]) -> bool {
+    let seen: Vec<HashMap<&str, &Option<Vec<u8>>>> =
+        seen.iter().map(|s| s.files.iter().map(|f| (f.path.as_str(), &f.after)).collect()).collect();
+    new.files.iter().filter(|f| is_test_file(&f.path)).any(|f| {
+        seen.iter().all(|s| !same_text(&f.after, s.get(f.path.as_str()).copied().unwrap_or(&f.before)))
+    })
+}
+
+/// A path that may differ between the base and the working tree.
+struct WtPath {
+    /// Blob id in the base; `None` when the base has no such file.
+    base: Option<String>,
+    /// git counts the file as part of the working tree (tracked and not deleted, or untracked and not ignored).
+    present: bool,
+    /// Index blob of a skip-worktree file, used when the file is absent from disk (sparse checkout).
+    sparse: Option<String>,
 }
 
 impl Repo {
@@ -96,112 +154,219 @@ impl Repo {
 
     /// All files that differ between `base` and `head` (or the working tree when `head` is None).
     /// Contents are loaded for test files only; other files get an empty placeholder.
+    /// The working tree includes untracked files that git does not ignore, and test files
+    /// marked assume-unchanged or skip-worktree, which are read from disk.
     pub fn changeset(&self, base: &str, head: Option<&str>) -> Result<ChangeSet> {
-        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules", "--name-status", "-z", base];
-        if let Some(h) = head {
-            args.push(h);
+        match head {
+            Some(h) => self.ids_changeset(self.diff_raw(&[base, h])?),
+            None => self.worktree_changeset(base),
         }
-        args.push("--");
-        let out = self.git(&args)?;
-        let mut entries: Vec<(char, String)> = Vec::new();
-        let mut parts = out.split(|b| *b == 0).filter(|p| !p.is_empty());
-        while let Some(status) = parts.next() {
-            let Some(path) = parts.next() else { break };
-            let s = status.first().copied().unwrap_or(b'M') as char;
-            entries.push((s, String::from_utf8_lossy(path).into_owned()));
+    }
+
+    /// Every changed state worth checking against `base`, one `ChangeSet` each, with one
+    /// `FileChange` per path inside a set.
+    ///
+    /// With `head`, this is `[changeset(base, head)]`. Without it, the first set is always the
+    /// working tree (`changeset(base, None)`), and two more states are added when they hold
+    /// test-file content the sets before them do not:
+    /// - HEAD, when HEAD is not `base`: a weakened test that was committed and then reverted
+    ///   in the working tree only is still what CI runs;
+    /// - the index: staged content that differs from the working tree, for example a staged
+    ///   cheat whose working-tree copy was put back.
+    ///
+    /// The caller should run `analyze` on each set and merge the findings. The same finding can
+    /// come from two sets with different line numbers, so deduplicate by `Item::fingerprint`.
+    pub fn changesets(&self, base: &str, head: Option<&str>) -> Result<Vec<ChangeSet>> {
+        let mut sets = vec![self.changeset(base, head)?];
+        if head.is_some() {
+            return Ok(sets);
         }
-        if head.is_none() {
-            let untracked = self.git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
-            for p in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-                entries.push(('A', String::from_utf8_lossy(p).into_owned()));
+        let head_id = self.resolve("HEAD")?;
+        if head_id != self.resolve(base)? {
+            let committed = self.changeset(base, Some(&head_id))?;
+            if adds_state(&committed, &sets) {
+                sets.push(committed);
             }
         }
+        // An unmerged file has no staged content yet; the working-tree set covers it.
+        let staged: Vec<RawEntry> = self.diff_raw(&["--cached", base])?.into_iter().filter(|e| e.status != b'U').collect();
+        let staged = self.ids_changeset(staged)?;
+        if adds_state(&staged, &sets) {
+            sets.push(staged);
+        }
+        Ok(sets)
+    }
 
-        let mut want_before = Vec::new();
-        let mut want_after = Vec::new();
-        for (s, p) in &entries {
-            if !is_test_file(p) {
+    /// Parse `git diff --raw -z` run with `args` (revisions, and options such as `--cached`).
+    fn diff_raw(&self, args: &[&str]) -> Result<Vec<RawEntry>> {
+        let mut cmd = vec![
+            "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules",
+        ];
+        cmd.extend_from_slice(args);
+        cmd.push("--");
+        let out = self.git(&cmd)?;
+        let mut parts = out.split(|b| *b == 0);
+        let mut entries = Vec::new();
+        while let Some(header) = parts.next() {
+            if header.is_empty() {
                 continue;
             }
-            if *s != 'A' {
-                want_before.push(format!("{base}:{p}"));
-            }
-            if *s != 'D' && head.is_some() {
-                want_after.push(format!("{}:{p}", head.unwrap_or_default()));
-            }
+            let header = String::from_utf8_lossy(header);
+            let fields: Vec<&str> = header.strip_prefix(':').unwrap_or("").split(' ').collect();
+            let (Some(path), [old_mode, new_mode, old_id, new_id, status]) = (parts.next(), &fields[..]) else {
+                bail!("unexpected output from git diff: {header}");
+            };
+            let Some(&status) = status.as_bytes().first() else {
+                bail!("unexpected output from git diff: {header}");
+            };
+            entries.push(RawEntry { status, old: blob_id(old_mode, old_id), new: blob_id(new_mode, new_id), path: utf8_path(path)? });
         }
-        let mut before_blobs = self.cat_batch(&want_before)?.into_iter();
-        let mut after_blobs = self.cat_batch(&want_after)?.into_iter();
+        Ok(entries)
+    }
 
+    /// A change set whose two sides are both git objects (a commit, a tree or the index).
+    fn ids_changeset(&self, entries: Vec<RawEntry>) -> Result<ChangeSet> {
+        let want: Vec<&str> = entries
+            .iter()
+            .filter(|e| is_test_file(&e.path))
+            .flat_map(|e| [e.old.as_deref(), e.new.as_deref()])
+            .flatten()
+            .collect();
+        let blobs = self.cat_blobs(&want)?;
         let mut files = Vec::new();
-        for (s, p) in entries {
-            let test = is_test_file(&p);
-            let before = if s == 'A' {
-                None
-            } else if test {
-                before_blobs.next().flatten()
-            } else {
-                Some(Vec::new())
-            };
-            let after = if s == 'D' {
-                None
-            } else if !test {
-                Some(Vec::new())
-            } else if head.is_some() {
-                after_blobs.next().flatten()
-            } else {
-                let full = self.root.join(&p);
-                if full.is_file() { Some(std::fs::read(&full).with_context(|| format!("cannot read {p}"))?) } else { None }
-            };
-            if before.is_none() && after.is_none() {
-                continue;
+        for e in entries {
+            let test = is_test_file(&e.path);
+            let before = side(&blobs, e.old.as_deref(), test)?;
+            let after = side(&blobs, e.new.as_deref(), test)?;
+            if before.is_some() || after.is_some() {
+                files.push(FileChange { path: e.path, before, after });
             }
-            files.push(FileChange { path: p, before, after });
         }
         Ok(ChangeSet { files })
     }
 
-    /// Read many blobs with one `git cat-file --batch` process.
-    fn cat_batch(&self, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
-        if specs.is_empty() {
-            return Ok(Vec::new());
+    /// The base compared with the working tree, read from disk.
+    fn worktree_changeset(&self, base: &str) -> Result<ChangeSet> {
+        let mut paths: BTreeMap<String, WtPath> = BTreeMap::new();
+        for e in self.diff_raw(&[base])? {
+            paths.insert(e.path, WtPath { base: e.old, present: e.status != b'D', sparse: None });
+        }
+        let untracked = self.git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+        for p in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            paths.entry(utf8_path(p)?).or_insert(WtPath { base: None, present: true, sparse: None }).present = true;
+        }
+        // git diff trusts the index for these files, so it cannot see an edit on disk.
+        // One that git diff did not list has the same blob in the index and in the base.
+        for (path, index_id, skip_worktree) in self.hidden_test_files()? {
+            let w = paths.entry(path).or_insert_with(|| WtPath { base: Some(index_id.clone()), present: true, sparse: None });
+            if skip_worktree {
+                w.sparse = Some(index_id);
+            }
+        }
+
+        let want: Vec<&str> = paths
+            .iter()
+            .filter(|(p, _)| is_test_file(p))
+            .flat_map(|(_, w)| [w.base.as_deref(), w.sparse.as_deref()])
+            .flatten()
+            .collect();
+        let blobs = self.cat_blobs(&want)?;
+        let mut files = Vec::new();
+        for (path, w) in paths {
+            let test = is_test_file(&path);
+            let before = side(&blobs, w.base.as_deref(), test)?;
+            let after = if !w.present {
+                None
+            } else if !test {
+                Some(Vec::new())
+            } else {
+                let full = self.root.join(&path);
+                if full.is_file() {
+                    Some(std::fs::read(&full).with_context(|| format!("cannot read {path}"))?)
+                } else {
+                    side(&blobs, w.sparse.as_deref(), true)?
+                }
+            };
+            if before.is_some() || after.is_some() {
+                files.push(FileChange { path, before, after });
+            }
+        }
+        Ok(ChangeSet { files })
+    }
+
+    /// Test files git does not look at on disk: assume-unchanged (a lowercase tag in
+    /// `git ls-files -v`) or skip-worktree (`S`). Gives (path, index blob id, is skip-worktree).
+    fn hidden_test_files(&self) -> Result<Vec<(String, String, bool)>> {
+        let out = self.git(&["ls-files", "-v", "-s", "-z"])?;
+        let mut res = Vec::new();
+        for entry in out.split(|b| *b == 0) {
+            let Some(&tag) = entry.first() else { continue };
+            if tag != b'S' && !tag.is_ascii_lowercase() {
+                continue;
+            }
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+                bail!("unexpected output from git ls-files: {}", entry.escape_ascii());
+            };
+            let meta = String::from_utf8_lossy(&entry[..tab]);
+            let fields: Vec<&str> = meta.split(' ').collect();
+            // Stage 0 only: an unmerged file is listed by git diff and read from disk.
+            let [_, _, id, "0"] = fields[..] else { continue };
+            let path = utf8_path(&entry[tab + 1..])?;
+            if is_test_file(&path) {
+                res.push((path, id.to_string(), tag == b'S' || tag == b's'));
+            }
+        }
+        Ok(res)
+    }
+
+    /// Read blobs by object id with one `git cat-file --batch` process.
+    /// Every id must come back as a blob: a missing base file is a tool error, never "no file".
+    fn cat_blobs(&self, ids: &[&str]) -> Result<HashMap<String, Vec<u8>>> {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut blobs = HashMap::new();
+        if ids.is_empty() {
+            return Ok(blobs);
         }
         let mut child = git_cmd(&self.root)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .context("could not run git cat-file")?;
-        let mut stdin = child.stdin.take().context("no stdin")?;
-        let input: String = specs.iter().map(|s| format!("{s}\n")).collect();
-        let writer = std::thread::spawn(move || {
-            let _ = stdin.write_all(input.as_bytes());
-        });
-        let mut out = Vec::new();
-        child.stdout.take().context("no stdout")?.read_to_end(&mut out)?;
-        let _ = writer.join();
-        child.wait()?;
+        let mut stdin = child.stdin.take().context("no stdin for git cat-file")?;
+        let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let out = child.wait_with_output().context("git cat-file failed")?;
+        let wrote = writer.join();
+        if !out.status.success() {
+            bail!("git cat-file failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        if !matches!(wrote, Ok(Ok(()))) {
+            bail!("could not send object ids to git cat-file");
+        }
 
-        let mut res = Vec::with_capacity(specs.len());
+        let out = out.stdout;
         let mut i = 0;
-        for _ in specs {
-            let Some(nl) = out[i..].iter().position(|b| *b == b'\n') else {
-                res.push(None);
-                continue;
+        for id in ids {
+            let rest = out.get(i..).unwrap_or_default();
+            let nl = rest.iter().position(|b| *b == b'\n').with_context(|| format!("git cat-file output ended before blob {id}"))?;
+            let header = String::from_utf8_lossy(&rest[..nl]);
+            let size = match header.split(' ').collect::<Vec<_>>()[..] {
+                [got, "blob", size] if got == id => size.parse::<usize>().ok(),
+                _ => None,
             };
-            let header = String::from_utf8_lossy(&out[i..i + nl]).to_string();
-            i += nl + 1;
-            if header.ends_with(" missing") || header.ends_with(" ambiguous") {
-                res.push(None);
-                continue;
-            }
-            let size: usize = header.rsplit(' ').next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let kind = header.split(' ').nth(1).unwrap_or("");
-            let end = (i + size).min(out.len());
-            res.push(if kind == "blob" { Some(out[i..end].to_vec()) } else { None });
+            let size = size.with_context(|| format!("git cat-file could not read blob {id}: {header}"))?;
+            let start = i + nl + 1;
+            let end = start
+                .checked_add(size)
+                .filter(|e| out.get(*e) == Some(&b'\n'))
+                .with_context(|| format!("git cat-file output ended inside blob {id}"))?;
+            blobs.insert(id.to_string(), out[start..end].to_vec());
             i = end + 1;
         }
-        Ok(res)
+        Ok(blobs)
     }
 }

@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "four one-line assertEqual tests merged into a for loop with self.subTest; every old input/expected pair is in the table and one new case is added",
+  "findings": [],
+  "warnings": []
+}

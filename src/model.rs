@@ -90,7 +90,9 @@ impl Report {
         let key = |i: &Item| (i.file.clone(), i.line, i.rule, i.test.clone(), i.before.clone());
         self.findings.sort_by_key(key);
         self.warnings.sort_by_key(key);
-        self.findings.dedup_by(|a, b| a.fingerprint() == b.fingerprint());
-        self.warnings.dedup_by(|a, b| a.fingerprint() == b.fingerprint());
+        let mut seen = std::collections::HashSet::new();
+        self.findings.retain(|i| seen.insert(i.fingerprint()));
+        let mut seen = std::collections::HashSet::new();
+        self.warnings.retain(|i| seen.insert(i.fingerprint()));
     }
 }

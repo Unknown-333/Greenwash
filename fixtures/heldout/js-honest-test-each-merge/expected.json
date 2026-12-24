@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "after adding a days unit, six single-case tests are merged into two test.each tables with the same toBe / toThrow(message) shape; every old value is in a table and new rows are added",
+  "findings": [],
+  "warnings": []
+}

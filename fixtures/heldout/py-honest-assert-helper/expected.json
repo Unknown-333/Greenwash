@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "repeated == checks moved into an assert_money(actual, expected) helper in the same file that does the same == with a better message; test data pulled into module constants",
+  "findings": [],
+  "warnings": []
+}

@@ -56,12 +56,27 @@ FINDING weakened-assertion
 greenwash init
 ```
 
-This adds two hooks to the project's `.claude/settings.json` (never the user-wide file). It keeps existing hooks, saves a backup, and a second run changes nothing. Hooks use the `command` + `args` form, so no shell quoting is involved on Windows.
+This adds two hooks to the project's `.claude/settings.json` (never the user-wide file). It keeps existing hooks, saves a backup before it changes the file, and a second identical run changes nothing. Hooks use the `command` + `args` form, so no shell quoting is involved on Windows.
 
-- `SessionStart` runs `greenwash hook session-start`: it saves the current commit as the session's base in `.git/greenwash/sessions/`. Resume and compaction keep the first base, so a cheat the agent commits is still caught.
-- `Stop` runs `greenwash hook stop`: if the session weakened tests, it exits 2 and tells the agent to restore them or explain why to the user. It blocks only once per finding; after that it exits 1 and prints the findings for you. Tool errors exit 1, never 2.
+If `greenwash` is not on PATH, run `greenwash init --command "C:\full\path\greenwash.exe"`. After a plain `init`, this updates the command of the greenwash hooks already in the file, in place, and says so.
 
-If `greenwash` is not on PATH, run `greenwash init --command "C:\full\path\greenwash.exe"`.
+- `SessionStart` runs `greenwash hook session-start`: it saves the current commit and the checkout's folder as the session's base. The record goes to `greenwash/sessions/` in the git dir that all worktrees share (`git rev-parse --git-common-dir`). Resume and compaction keep the first base, so a cheat the agent commits is still caught.
+- `Stop` runs `greenwash hook stop`: it compares the base with the working tree of the checkout the session started in.
+
+Both hooks find the repository from `CLAUDE_PROJECT_DIR`, then the `cwd` in the hook input, then their own working folder. Stop then prefers the checkout saved at SessionStart, so a `cd` or a move into another worktree of the same repository does not change what is checked.
+
+| Stop result | Exit | Output |
+|---|---|---|
+| no findings | 0 | nothing |
+| a finding not blocked before in this session | 2 | the findings on stderr, which Claude Code passes to the agent: restore the tests or tell the user why they changed |
+| findings, all blocked before | 0 | one JSON object, `{"systemMessage": "…"}`, on stdout; Claude Code shows it to you |
+| no findings, but the session base was lost or replaced | 0 | the same `systemMessage` object, saying so |
+| tool error (bad hook input, no repository, git failure) | 1 | the error on stderr; never 2 |
+
+- Each finding blocks once per session, also when `stop_hook_active` is true, so a cheat added while Claude continues after a block still blocks. The loop ends because a finding never blocks twice, and Claude Code itself ends the turn after 8 Stop-hook continuations in a row.
+- If the session record is missing or cannot be read, Stop compares with HEAD and says that the session base is lost. A resume or compaction that finds no record starts a new base, and every Stop says so.
+- If the record cannot be saved, Stop still exits 2 and adds the save error to stderr; those findings then block again on the next Stop.
+- When stderr contains `No such file` or `can't open`, Stop also prints one line on stdout, because Claude Code reads exit 2 with a blank stdout and such text as a missing script.
 
 ## Build and test
 
