@@ -36,7 +36,7 @@ Moved, renamed, split and parameterized tests, reformatting, CRLF line endings, 
 ## Limits
 
 - Test files are found by the runners' default names (`*.test.*`, `*.spec.*`, `__tests__/`, `test*.py`, `*_test.py`). Custom `testMatch` or `collect_ignore` settings are not read.
-- Some newer TypeScript syntax (`typeof import('x')` in type arguments, `` test.each<T>`…` ``) cannot be parsed yet; such a file is reported as `unparsed-file`, never as clean.
+- The bundled grammars cannot read some newer syntax (`typeof import('x')` in type arguments, `` test.each<T>`…` ``, `Mock<<T>(x: T) => T>`, source-phase imports). greenwash re-reads such a file with that syntax blanked out; any other syntax a grammar cannot read still gives `unparsed-file`, never a clean result.
 - A change that keeps every assertion but stops them from testing anything (for example a setup change) is not seen.
 
 ## Install
