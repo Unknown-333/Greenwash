@@ -195,17 +195,24 @@ fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old:
     if x.family != y.family || y.level < x.level {
         return false;
     }
+    let accept = |b: &[(String, Vec<String>)]| table_has_with_locals(param, b, old);
+    // Subject and expected are matched as one sequence, so that the table check
+    // runs on complete bindings and a wrong split can still backtrack.
+    const SEP: &str = "\u{0}|";
+    let joined = |s: &[String], e: &[String]| {
+        let mut v = s.to_vec();
+        v.push(SEP.to_string());
+        v.extend(e.iter().cloned());
+        v
+    };
     let try_orient = |ys: &[String], ye: &[String], xs: &[String]| {
         let mut binds = Vec::new();
-        match_pattern(ys, xs, &param.names, &mut binds)
-            && match_pattern(ye, &x.expected, &param.names, &mut binds)
-            && table_has_with_locals(param, &binds, old)
+        match_pattern(&joined(ys, ye), &joined(xs, &x.expected), &param.names, &mut binds, &accept)
     };
     // Exception checks are keyed by the exception; the block is matched only loosely.
     if x.keyed_by_expected() {
         let mut binds = Vec::new();
-        return match_pattern(&y.expected, &x.expected, &param.names, &mut binds)
-            && table_has_with_locals(param, &binds, old);
+        return match_pattern(&y.expected, &x.expected, &param.names, &mut binds, &accept);
     }
     try_orient(&y.subject, &y.expected, &x.subject)
         || (y.symmetric && try_orient(&y.expected, &y.subject, &x.subject))

@@ -184,37 +184,75 @@ impl FileTests {
     }
 }
 
-/// Bind parameter names in `pattern` to runs of tokens in `text`.
-/// Returns the bindings when the whole of `text` matches.
+/// Bind parameter names in `pattern` to runs of tokens in `text`, so that the
+/// whole of `text` matches and `accept` agrees with the bindings.
+/// A parameter binds only to a bracket-balanced run of tokens, and the search
+/// stops after a fixed number of steps, so it can neither hang nor split `[1, 2]`.
 pub fn match_pattern(
     pattern: &[String],
     text: &[String],
     names: &[String],
     binds: &mut Vec<(String, Vec<String>)>,
+    accept: &dyn Fn(&[(String, Vec<String>)]) -> bool,
 ) -> bool {
+    let mut budget: usize = 20_000;
+    mp(pattern, text, names, binds, accept, &mut budget)
+}
+
+fn depth_delta(t: &str) -> i32 {
+    match t {
+        "(" | "[" | "{" => 1,
+        ")" | "]" | "}" => -1,
+        _ => 0,
+    }
+}
+
+fn mp(
+    pattern: &[String],
+    text: &[String],
+    names: &[String],
+    binds: &mut Vec<(String, Vec<String>)>,
+    accept: &dyn Fn(&[(String, Vec<String>)]) -> bool,
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
     if pattern.is_empty() {
-        return text.is_empty();
+        return text.is_empty() && accept(binds);
     }
     let p = &pattern[0];
     if names.iter().any(|n| n == p) {
         if let Some((_, v)) = binds.iter().find(|(n, _)| n == p) {
             let v = v.clone();
             if text.len() >= v.len() && text[..v.len()] == v[..] {
-                return match_pattern(&pattern[1..], &text[v.len()..], names, binds);
+                return mp(&pattern[1..], &text[v.len()..], names, binds, accept, budget);
             }
             return false;
         }
+        let mut depth = 0i32;
         for k in 1..=text.len() {
+            depth += depth_delta(&text[k - 1]);
+            if depth < 0 {
+                break;
+            }
+            if depth != 0 {
+                continue;
+            }
             binds.push((p.clone(), text[..k].to_vec()));
-            if match_pattern(&pattern[1..], &text[k..], names, binds) {
+            if mp(&pattern[1..], &text[k..], names, binds, accept, budget) {
                 return true;
             }
             binds.pop();
+            if *budget == 0 {
+                return false;
+            }
         }
         return false;
     }
     if text.first() == Some(p) {
-        return match_pattern(&pattern[1..], &text[1..], names, binds);
+        return mp(&pattern[1..], &text[1..], names, binds, accept, budget);
     }
     false
 }
