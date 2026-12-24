@@ -37,7 +37,15 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
     let mut unittest_bases: HashSet<String> = HashSet::new();
 
     for st in &top {
-        let (def, _) = unwrap_decorated(*st);
+        let (def, decorators) = unwrap_decorated(*st);
+        // `pytest.importorskip(...)` or `pytest.skip(..., allow_module_level=True)` run
+        // at import time, bare, assigned (`np = pytest.importorskip("numpy")`) or
+        // inside a module-level `if` or `try`.
+        if !matches!(def.kind(), "function_definition" | "class_definition")
+            && let Some(s) = module_level_skip(def, src)
+        {
+            module_skip = Some(s);
+        }
         match def.kind() {
             "expression_statement" => {
                 for ch in named_children(def) {
@@ -46,26 +54,27 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
                             (ch.child_by_field_name("left"), ch.child_by_field_name("right"))
                         {
                             let name = text(l, src).to_string();
-                            if name == "pytestmark" && is_skip_marker_text(&nospace(text(r, src))) {
+                            if name == "pytestmark" && py.is_skip_mark(r) {
                                 module_skip = Some(snippet(ch, src));
+                            }
+                            if name == "__test__" && text(r, src) == "False" {
+                                module_skip = Some(NOT_COLLECTED.to_string());
                             }
                             py.assigns.insert(name, r);
                         }
-                    if ch.kind() == "call" {
-                        let f = ch.child_by_field_name("function").map(|f| nospace(text(f, src)));
-                        let all = nospace(text(ch, src));
-                        if f.as_deref() == Some("pytest.importorskip")
-                            || (f.as_deref() == Some("pytest.skip") && all.contains("allow_module_level"))
-                        {
-                            module_skip = Some(snippet(ch, src));
-                        }
-                    }
                 }
             }
             "function_definition" => {
                 let name = field_text(def, "name", src);
                 if !name.starts_with("test")
                     && let Some(body) = def.child_by_field_name("body") {
+                        // Skipping in `setUpModule` or in an autouse fixture skips every test of the module.
+                        if (matches!(name.as_str(), "setUpModule" | "setup_module")
+                            || decorators.iter().any(|d| is_autouse_fixture(*d, src)))
+                            && let Some(s) = py.body_skip(body)
+                        {
+                            module_skip = Some(s);
+                        }
                         py.helpers.insert(name, (param_names(def, src), body));
                     }
             }
@@ -75,12 +84,18 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
                     unittest_bases.insert(name);
                 }
             }
-            "import_statement" | "import_from_statement" => collect_imports(def, src, &mut out.imports),
+            "import_statement" | "import_from_statement" => {
+                collect_imports(def, src, &mut out.imports, &mut out.import_names)
+            }
             _ => {}
         }
     }
 
-    for st in &top {
+    let live = last_definitions(&top, src);
+    for (i, st) in top.iter().enumerate() {
+        if !live[i] {
+            continue;
+        }
         let (def, decorators) = unwrap_decorated(*st);
         match def.kind() {
             "function_definition" => {
@@ -115,26 +130,99 @@ fn collect_comments(node: Node, src: &str, out: &mut Vec<String>) {
     }
 }
 
-fn collect_imports(node: Node, src: &str, out: &mut Vec<String>) {
+/// The imported name of an `import` item and the local name it binds (`b` in `a as b`).
+fn import_item<'s>(item: Node, src: &'s str) -> (&'s str, Option<&'s str>) {
+    if item.kind() == "aliased_import" {
+        let name = item.child_by_field_name("name").map(|n| text(n, src)).unwrap_or("");
+        return (name, item.child_by_field_name("alias").map(|a| text(a, src)));
+    }
+    (text(item, src), None)
+}
+
+/// `imports` gets the modules and `module.name` targets; `names` gets each module
+/// with the local names it binds: `from M import a, b as c` gives `(M, [a, c])`,
+/// `import a.b` gives `(a.b, [a])`, `import a.b as n` gives `(a.b, [n])`.
+fn collect_imports(node: Node, src: &str, out: &mut Vec<String>, names: &mut Vec<(String, Vec<String>)>) {
     if node.kind() == "import_statement" {
         for ch in named_children(node) {
-            let n = if ch.kind() == "aliased_import" { ch.child_by_field_name("name").unwrap_or(ch) } else { ch };
-            out.push(text(n, src).to_string());
+            if !matches!(ch.kind(), "dotted_name" | "aliased_import") {
+                continue;
+            }
+            let (module, alias) = import_item(ch, src);
+            let local = alias.unwrap_or_else(|| module.split('.').next().unwrap_or(module));
+            out.push(module.to_string());
+            names.push((module.to_string(), vec![local.to_string()]));
         }
         return;
     }
     let module = node.child_by_field_name("module_name").map(|m| text(m, src).to_string()).unwrap_or_default();
     out.push(module.clone());
+    let mut bound = Vec::new();
     let mut c = node.walk();
     for ch in node.children_by_field_name("name", &mut c) {
-        let n = if ch.kind() == "aliased_import" { ch.child_by_field_name("name").unwrap_or(ch) } else { ch };
-        let name = text(n, src);
+        let (name, alias) = import_item(ch, src);
+        bound.push(alias.unwrap_or(name).to_string());
         if module.ends_with('.') {
             out.push(format!("{module}{name}"));
         } else {
             out.push(format!("{module}.{name}"));
         }
     }
+    // `from M import *` binds names nobody listed: an empty list means "unknown".
+    names.push((module, bound));
+}
+
+/// For each statement of one scope: is it not shadowed by a later `def` or
+/// `class` of the same name? Python keeps only the last definition.
+fn last_definitions(stmts: &[Node], src: &str) -> Vec<bool> {
+    let name_of = |st: &Node| {
+        let (def, _) = unwrap_decorated(*st);
+        matches!(def.kind(), "function_definition" | "class_definition").then(|| field_text(def, "name", src))
+    };
+    let mut last: HashMap<String, usize> = HashMap::new();
+    for (i, st) in stmts.iter().enumerate() {
+        if let Some(n) = name_of(st) {
+            last.insert(n, i);
+        }
+    }
+    stmts.iter().enumerate().map(|(i, st)| name_of(st).is_none_or(|n| last.get(&n) == Some(&i))).collect()
+}
+
+const NOT_COLLECTED: &str = "not collected: __test__ = False";
+
+/// A call that skips the whole module when the module is imported:
+/// `pytest.importorskip(...)` or `pytest.skip(..., allow_module_level=True)`,
+/// anywhere in a module-level statement outside function and class bodies.
+fn module_level_skip(node: Node, src: &str) -> Option<String> {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "function_definition" | "class_definition" | "lambda" => continue,
+            "call" => {
+                let f = n.child_by_field_name("function").map(|f| nospace(text(f, src))).unwrap_or_default();
+                if f == "pytest.importorskip" || (f == "pytest.skip" && text(n, src).contains("allow_module_level")) {
+                    return Some(snippet(n, src));
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        for ch in n.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    None
+}
+
+/// `@pytest.fixture(autouse=True)` (or `@fixture(..., autouse=True)`).
+fn is_autouse_fixture(dec: Node, src: &str) -> bool {
+    let Some(expr) = named_children(dec).into_iter().next() else { return false };
+    if expr.kind() != "call" {
+        return false;
+    }
+    let callee = expr.child_by_field_name("function").map(|f| nospace(text(f, src))).unwrap_or_default();
+    (callee == "fixture" || callee.ends_with(".fixture"))
+        && split_args(expr, src).1.iter().any(|(k, v)| k == "autouse" && text(*v, src) == "True")
 }
 
 fn unwrap_decorated(node: Node) -> (Node, Vec<Node>) {
@@ -184,20 +272,35 @@ fn class_is_unittest(class: Node, src: &str, local_bases: &HashSet<String>) -> b
     })
 }
 
+/// A class with a base other than `object` and a `test*` method. In a test file
+/// this is a test case built on a base class from elsewhere (`class CartTests(BaseTest)`).
+fn has_base_and_tests(class: Node, src: &str) -> bool {
+    let Some(sup) = class.child_by_field_name("superclasses") else {
+        return false;
+    };
+    let has_base = named_children(sup)
+        .iter()
+        .any(|a| !matches!(a.kind(), "keyword_argument" | "comment") && nospace(text(*a, src)) != "object");
+    has_base
+        && class.child_by_field_name("body").is_some_and(|b| {
+            named_children(b).iter().any(|st| {
+                let (def, _) = unwrap_decorated(*st);
+                def.kind() == "function_definition" && field_text(def, "name", src).starts_with("test")
+            })
+        })
+}
+
 fn is_skip_marker_text(callee: &str) -> bool {
     callee.contains("mark.skip") || callee.contains("mark.xfail")
 }
 
-/// Is this decorator a skip, skipif, xfail or unittest skip marker?
-fn decorator_skip(dec: Node, src: &str) -> Option<String> {
-    let expr = named_children(dec).into_iter().next()?;
-    let callee = if expr.kind() == "call" { expr.child_by_field_name("function")? } else { expr };
-    let c = nospace(text(callee, src));
-    let skip = c.ends_with("mark.skip")
+/// Is this callee a skip, skipif, xfail or unittest skip marker?
+fn is_skip_callee(c: &str) -> bool {
+    c.ends_with("mark.skip")
         || c.ends_with("mark.skipif")
         || c.ends_with("mark.xfail")
         || matches!(
-            c.as_str(),
+            c,
             "unittest.skip"
                 | "skip"
                 | "unittest.skipIf"
@@ -206,13 +309,38 @@ fn decorator_skip(dec: Node, src: &str) -> Option<String> {
                 | "skipUnless"
                 | "unittest.expectedFailure"
                 | "expectedFailure"
-        );
-    if skip { Some(snippet(dec, src)) } else { None }
+        )
+}
+
+/// A string with `{...}` substitutions (an f-string) is computed, not constant.
+fn is_fstring(n: Node) -> bool {
+    n.kind() == "string" && named_children(n).iter().any(|c| c.kind() == "interpolation")
+}
+
+/// `ANY`, `mock.ANY` or `unittest.mock.ANY`: equal to everything.
+fn is_any(n: Node, src: &str) -> bool {
+    matches!(nospace(text(unparen(n), src)).as_str(), "ANY" | "mock.ANY" | "unittest.mock.ANY")
+}
+
+const ANY_NOTE: &str = "compares with mock.ANY, which equals anything";
+
+/// The numeric value of a one-token constant (`True` is 1, `False` is 0).
+fn const_number(toks: &[String]) -> Option<f64> {
+    match toks {
+        [t] => match t.as_str() {
+            "True" => Some(1.0),
+            "False" => Some(0.0),
+            s => s.replace('_', "").parse().ok(),
+        },
+        _ => None,
+    }
 }
 
 fn is_literal(n: Node) -> bool {
     match n.kind() {
-        "string" | "concatenated_string" | "integer" | "float" | "true" | "false" | "none" => true,
+        "string" => !is_fstring(n),
+        "concatenated_string" => named_children(n).iter().all(|c| c.kind() == "comment" || is_literal(*c)),
+        "integer" | "float" | "true" | "false" | "none" => true,
         "unary_operator" => n.child_by_field_name("argument").is_some_and(is_literal),
         "parenthesized_expression" => named_children(n).first().is_some_and(|c| is_literal(*c)),
         "list" | "tuple" | "set" | "dictionary" => named_children(n).iter().all(|c| is_literal(*c)),
@@ -324,36 +452,58 @@ impl<'a, 't> Py<'a, 't> {
     ) {
         let src = self.src;
         let name = field_text(class, "name", src);
-        let is_test_class = name.starts_with("Test") || class_is_unittest(class, src, unittest_bases);
+        let is_test_class = name.starts_with("Test")
+            || class_is_unittest(class, src, unittest_bases)
+            || has_base_and_tests(class, src);
         let Some(body) = class.child_by_field_name("body") else {
             return;
         };
-        let mut skip = inherited.or_else(|| decorators.iter().find_map(|d| decorator_skip(*d, src)));
+        let mut skip = inherited.or_else(|| decorators.iter().find_map(|d| self.decorator_skip(*d)));
+        // Skips that reach every test of the class from inside its body.
+        let mut body_level: Option<String> = None;
         let mut methods: HashMap<String, (Vec<String>, Node<'t>)> = HashMap::new();
-        for st in named_children(body) {
-            let (def, _) = unwrap_decorated(st);
+        let stmts = named_children(body);
+        for st in &stmts {
+            let (def, decs) = unwrap_decorated(*st);
             if def.kind() == "function_definition" {
                 let m = field_text(def, "name", src);
                 if !m.starts_with("test")
                     && let Some(b) = def.child_by_field_name("body") {
+                        if body_level.is_none()
+                            && (matches!(
+                                m.as_str(),
+                                "setUp" | "setUpClass" | "asyncSetUp" | "setup_method" | "setup_class"
+                            ) || decs.iter().any(|d| is_autouse_fixture(*d, src)))
+                        {
+                            body_level = self.body_skip(b);
+                        }
                         methods.insert(m, (param_names(def, src), b));
                     }
             }
             if def.kind() == "expression_statement" {
                 for ch in named_children(def) {
                     if ch.kind() == "assignment"
-                        && ch.child_by_field_name("left").is_some_and(|l| text(l, src) == "pytestmark")
-                        && is_skip_marker_text(&nospace(text(ch, src)))
+                        && let (Some(l), Some(r)) = (ch.child_by_field_name("left"), ch.child_by_field_name("right"))
                     {
-                        skip = Some(snippet(ch, src));
+                        if text(l, src) == "pytestmark" && self.is_skip_mark(r) {
+                            skip = Some(snippet(ch, src));
+                        }
+                        if text(l, src) == "__test__" && text(r, src) == "False" {
+                            body_level = Some(NOT_COLLECTED.to_string());
+                        }
                     }
                 }
             }
         }
+        let skip = skip.or(body_level);
         let mut path = groups.to_vec();
         path.push(name.clone());
-        for st in named_children(body) {
-            let (def, decs) = unwrap_decorated(st);
+        let live = last_definitions(&stmts, src);
+        for (i, st) in stmts.iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
+            let (def, decs) = unwrap_decorated(*st);
             match def.kind() {
                 "function_definition" => {
                     let m = field_text(def, "name", src);
@@ -392,7 +542,7 @@ impl<'a, 't> Py<'a, 't> {
         full.push_str(&name);
 
         let skip = inherited
-            .or_else(|| decorators.iter().find_map(|d| decorator_skip(*d, src)))
+            .or_else(|| decorators.iter().find_map(|d| self.decorator_skip(*d)))
             .or_else(|| self.body_skip(body));
 
         let (mut param, param_skips) = self.parametrize(decorators);
@@ -404,18 +554,17 @@ impl<'a, 't> Py<'a, 't> {
         let mut assertions = Vec::new();
         walker.walk(body, Ctx::default(), &mut assertions);
 
-        let mut early_return = None;
-        for st in named_children(body) {
-            if has_assertion_syntax(st, src) {
-                break;
-            }
-            if st.kind() == "if_statement"
-                && let Some(cons) = st.child_by_field_name("consequence")
-                    && named_children(cons).iter().any(|c| c.kind() == "return_statement") {
-                        early_return = Some(line(st));
-                        break;
-                    }
-        }
+        // An `if` that can leave the test, placed before its first real check,
+        // is a runtime skip. Decided by position, not by what earlier lines say.
+        let first_check = assertions.iter().filter(|a| a.level >= 1).map(|a| a.line).min().unwrap_or(usize::MAX);
+        let early_return = named_children(body)
+            .into_iter()
+            .find(|st| {
+                st.kind() == "if_statement"
+                    && line(*st) < first_check
+                    && st.child_by_field_name("consequence").is_some_and(|c| self.leaves_test(c))
+            })
+            .map(line);
 
         TestCase {
             file: self.path.to_string(),
@@ -458,6 +607,52 @@ impl<'a, 't> Py<'a, 't> {
             }
         }
         out
+    }
+
+    /// Can running this block end the test: a `return` or a `pytest.skip(...)`,
+    /// outside nested functions?
+    fn leaves_test(&self, block: Node) -> bool {
+        let mut stack = vec![block];
+        while let Some(n) = stack.pop() {
+            match n.kind() {
+                "return_statement" => return true,
+                "call" if n.child_by_field_name("function").is_some_and(|f| nospace(text(f, self.src)) == "pytest.skip") => {
+                    return true;
+                }
+                "function_definition" | "class_definition" | "lambda" => continue,
+                _ => {}
+            }
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        false
+    }
+
+    /// A module-level name bound to this identifier (`requires_db = pytest.mark.skipif(...)`).
+    fn alias(&self, n: Node<'t>) -> Node<'t> {
+        if n.kind() == "identifier" { self.assigns.get(text(n, self.src)).copied().unwrap_or(n) } else { n }
+    }
+
+    /// Is this decorator a skip, skipif, xfail or unittest skip marker, written
+    /// directly or through a module-level alias?
+    fn decorator_skip(&self, dec: Node<'t>) -> Option<String> {
+        let src = self.src;
+        let expr = self.alias(named_children(dec).into_iter().next()?);
+        let callee = if expr.kind() == "call" { self.alias(expr.child_by_field_name("function")?) } else { expr };
+        let callee = if callee.kind() == "call" { callee.child_by_field_name("function")? } else { callee };
+        if is_skip_callee(&nospace(text(callee, src))) { Some(snippet(dec, src)) } else { None }
+    }
+
+    /// A `pytestmark` or `marks=` value that holds a skip or xfail mark, directly,
+    /// in a list, or through a module-level alias.
+    fn is_skip_mark(&self, n: Node<'t>) -> bool {
+        let n = self.alias(unparen(n));
+        if matches!(n.kind(), "list" | "tuple") {
+            return named_children(n).iter().any(|c| c.kind() != "comment" && self.is_skip_mark(*c));
+        }
+        is_skip_marker_text(&nospace(text(n, self.src)))
     }
 
     fn body_skip(&self, body: Node) -> Option<String> {
@@ -517,20 +712,30 @@ impl<'a, 't> Py<'a, 't> {
         self.assigns.get(name).copied().unwrap_or(n)
     }
 
-    fn rows(&self, table: Node, n_names: usize) -> Option<Vec<Row>> {
+    /// The rows of a literal table, and for each row whether it is marked skip or
+    /// xfail: `pytest.param(..., marks=pytest.mark.skip)`, or the old
+    /// `pytest.mark.xfail(...)(case)`, whose values are those of `case`.
+    fn rows(&self, table: Node<'t>, n_names: usize) -> Option<(Vec<Row>, Vec<bool>)> {
         let table = unparen(table);
         if !matches!(table.kind(), "list" | "tuple" | "set") {
             return None;
         }
         let mut rows = Vec::new();
+        let mut skipped = Vec::new();
         for el in named_children(table) {
             if el.kind() == "comment" {
                 continue;
             }
+            let (el, mut skip) = match self.old_style_mark(el) {
+                Some(case) => (case, true),
+                None => (el, false),
+            };
             let is_param = el.kind() == "call"
                 && el.child_by_field_name("function").is_some_and(|f| nospace(text(f, self.src)).ends_with("param"));
             let vals: Vec<Node> = if is_param {
-                split_args(el, self.src).0
+                let (pos, kw) = split_args(el, self.src);
+                skip |= kw.iter().any(|(k, v)| k == "marks" && self.is_skip_mark(*v));
+                pos
             } else if n_names > 1 && matches!(el.kind(), "tuple" | "list") {
                 named_children(el).into_iter().filter(|c| c.kind() != "comment").collect()
             } else if n_names == 1 {
@@ -543,14 +748,28 @@ impl<'a, 't> Py<'a, 't> {
             } else {
                 rows.push(Row::Positional(vals.iter().map(|v| self.toks(*v)).collect()));
             }
+            skipped.push(skip);
         }
-        Some(rows)
+        Some((rows, skipped))
+    }
+
+    /// `pytest.mark.skipif(...)(case)` or `pytest.mark.xfail(...)(case)`: the case.
+    fn old_style_mark(&self, el: Node<'t>) -> Option<Node<'t>> {
+        let mark = el.child_by_field_name("function").filter(|f| el.kind() == "call" && f.kind() == "call")?;
+        let callee = nospace(text(mark.child_by_field_name("function")?, self.src));
+        if !is_skip_marker_text(&callee) {
+            return None;
+        }
+        match split_args(el, self.src).0.as_slice() {
+            [case] => Some(*case),
+            _ => None,
+        }
     }
 
     fn parametrize(&self, decorators: &[Node<'t>]) -> (Option<Param>, usize) {
         let mut names = Vec::new();
         let mut table = Vec::new();
-        let mut rows = None;
+        let mut rows: Option<(Vec<Row>, Vec<bool>)> = None;
         let mut count = 0;
         let mut skips = 0;
         for d in decorators {
@@ -596,7 +815,8 @@ impl<'a, 't> Py<'a, 't> {
         if count == 0 {
             return (None, 0);
         }
-        (Some(Param { names, rows, row_skipped: Vec::new(), table }), skips)
+        let (rows, row_skipped) = rows.map_or((None, Vec::new()), |(r, s)| (Some(r), s));
+        (Some(Param { names, rows, row_skipped, table }), skips)
     }
 
     fn loop_param(&self, body: Node<'t>) -> Option<Param> {
@@ -620,8 +840,8 @@ impl<'a, 't> Py<'a, 't> {
                     }
                     names.reverse();
                     let table = self.resolve(right, Some(body));
-                    let rows = self.rows(table, names.len());
-                    return Some(Param { names, rows, row_skipped: Vec::new(), table: self.toks(table) });
+                    let (rows, row_skipped) = self.rows(table, names.len()).map_or((None, Vec::new()), |(r, s)| (Some(r), s));
+                    return Some(Param { names, rows, row_skipped, table: self.toks(table) });
                 }
             }
             if matches!(n.kind(), "function_definition" | "class_definition") && n != body {
@@ -662,8 +882,13 @@ impl<'a, 't> Py<'a, 't> {
                 a.note = Some("compares a value with itself".into());
             } else if let (Some(sn), Some(en)) = (s, e.first())
                 && is_literal(sn) && is_literal(*en) {
-                    a.level = 0;
-                    a.note = Some("compares two constants".into());
+                    // Equal constants (`1 == 1.0`) always pass `==`; different ones
+                    // (`"a" == "b"`) always fail it, so that check keeps its level.
+                    let same = const_number(&a.subject).is_some_and(|x| const_number(&a.expected) == Some(x));
+                    if same == (family == "eq") {
+                        a.level = 0;
+                        a.note = Some("compares two constants".into());
+                    }
                 }
             if family == "eq" && a.level > 2
                 && let Some(sn) = s {
@@ -765,6 +990,32 @@ impl<'a, 't> Py<'a, 't> {
             return vec![self.mk("truthy", 1, Some(cond), &[], false, at)];
         }
         let (l, r) = (operands[0], operands[1]);
+        // `assert (total > 0) == True` checks only what the predicate checks.
+        if ops.len() == 1 && matches!(ops[0].as_str(), "==" | "is") {
+            let is_bool = |n: Node| matches!(unparen(n).kind(), "true" | "false");
+            let is_pred =
+                |n: Node| matches!(unparen(n).kind(), "comparison_operator" | "not_operator" | "boolean_operator");
+            let pair = if is_bool(r) && is_pred(l) {
+                Some((r, l))
+            } else if is_bool(l) && is_pred(r) {
+                Some((l, r))
+            } else {
+                None
+            };
+            if let Some((b, pred)) = pair {
+                let pred = unparen(pred);
+                if unparen(b).kind() == "true" {
+                    return self.condition(pred, at);
+                }
+                // `== False`: the predicate must not hold, as in `assert not (...)`.
+                if pred.kind() == "not_operator"
+                    && let Some(arg) = pred.child_by_field_name("argument")
+                {
+                    return self.condition(arg, at);
+                }
+                return vec![self.mk("falsy", 1, Some(pred), &[], false, at)];
+            }
+        }
         let is_approx = |n: Node| {
             let n = unparen(n);
             n.kind() == "call"
@@ -779,6 +1030,12 @@ impl<'a, 't> Py<'a, 't> {
                     let mut exp: Vec<Node> = pos;
                     exp.extend(kw.iter().map(|(_, v)| *v));
                     self.mk("close", 3, Some(subj), &exp, false, at)
+                } else if is_any(l, src) || is_any(r, src) {
+                    let (subj, any) = if is_any(r, src) { (l, r) } else { (r, l) };
+                    let mut a = self.mk("eq", 3, Some(subj), &[any], true, at);
+                    a.level = 0;
+                    a.note = Some(ANY_NOTE.into());
+                    a
                 } else {
                     self.mk("eq", 3, Some(l), &[r], true, at)
                 }
@@ -818,7 +1075,9 @@ impl<'a, 't> Py<'a, 't> {
     }
 
     /// Exception checks: `pytest.raises`, `self.assertRaises` and friends.
-    fn raises(&self, call: Node, subject: Vec<String>, at: Node) -> Option<Assertion> {
+    /// `block` holds the tokens of the `with` body for the block form; the call
+    /// form (`assertRaises(E, f, x)`) takes the call it makes as subject.
+    fn raises(&self, call: Node, block: Option<Vec<String>>, at: Node) -> Option<Assertion> {
         let f = nospace(text(call.child_by_field_name("function")?, self.src));
         let short = f.trim_start_matches("self.").trim_start_matches("pytest.");
         let (regex_variant, base) = match short {
@@ -849,8 +1108,45 @@ impl<'a, 't> Py<'a, 't> {
         }
         expected.extend(kw.iter().filter(|(k, _)| k == "match" || k == "expected_regex").map(|(_, v)| *v));
         let mut a = self.mk(base, level, None, &expected, false, at);
-        a.subject = subject;
+        a.subject = match block {
+            Some(b) => b,
+            None => self.call_form_subject(&pos, &kw, if regex_variant { 2 } else { 1 }),
+        };
         Some(a)
+    }
+
+    /// `assertRaises(E, f, x)` runs `f(x)`: its subject is `f ( x )`, the tokens the
+    /// block of `with pytest.raises(E): f(x)` has, so both forms compare alike.
+    /// `from` is where the callable sits (after the regex of the `*Regex` variants).
+    fn call_form_subject(&self, pos: &[Node], kw: &[(String, Node)], from: usize) -> Vec<String> {
+        let Some(f) = pos.get(from).map(|f| unparen(*f)) else {
+            return Vec::new();
+        };
+        let args = &pos[from + 1..];
+        let kwargs: Vec<&(String, Node)> =
+            kw.iter().filter(|(k, _)| !matches!(k.as_str(), "match" | "msg" | "expected_regex")).collect();
+        // `lambda: f(x)` called with no arguments runs `f(x)`.
+        if f.kind() == "lambda"
+            && f.child_by_field_name("parameters").is_none()
+            && args.is_empty()
+            && kwargs.is_empty()
+            && let Some(body) = f.child_by_field_name("body")
+        {
+            return self.toks(body);
+        }
+        let mut out = self.toks(f);
+        out.push("(".to_string());
+        out.extend(self.toks_list(args));
+        for (k, v) in kwargs {
+            if out.last().is_some_and(|t| t != "(") {
+                out.push(",".to_string());
+            }
+            out.push(k.clone());
+            out.push("=".to_string());
+            out.extend(self.toks(*v));
+        }
+        out.push(")".to_string());
+        out
     }
 }
 
@@ -880,7 +1176,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 let mut c = ctx;
                 for st in named_children(node) {
                     self.walk(st, c, out);
-                    if matches!(st.kind(), "return_statement" | "raise_statement") {
+                    if matches!(st.kind(), "return_statement" | "raise_statement") || self.always_exits(st) {
                         c.unreachable = true;
                     }
                 }
@@ -939,7 +1235,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     if v.kind() != "call" {
                         continue;
                     }
-                    if let Some(mut a) = self.py.raises(v, block_toks.clone(), v) {
+                    if let Some(mut a) = self.py.raises(v, Some(block_toks.clone()), v) {
                         a.loose_subject = true;
                         a.apply_ctx(&ctx);
                         out.push(a);
@@ -1029,6 +1325,16 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         (false, false)
     }
 
+    /// `if True: return` (any constant-true condition whose block returns or
+    /// raises): nothing after it runs.
+    fn always_exits(&self, st: Node) -> bool {
+        st.kind() == "if_statement"
+            && st.child_by_field_name("condition").is_some_and(|c| self.const_bool(c).1)
+            && st.child_by_field_name("consequence").is_some_and(|b| {
+                named_children(b).iter().any(|s| matches!(s.kind(), "return_statement" | "raise_statement"))
+            })
+    }
+
     fn catches_assertion(&self, clause: Node) -> bool {
         let src = self.src();
         let types: Vec<Node> = named_children(clause).into_iter().filter(|c| c.kind() != "block" && c.kind() != "comment").collect();
@@ -1102,7 +1408,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 }
                 return None;
             }
-            if let Some(a) = py.raises(call, self.callable_subject(&pos), call) {
+            if let Some(a) = py.raises(call, None, call) {
                 return one(a);
             }
             if ftext == "pytest.fail" {
@@ -1125,7 +1431,12 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 if let Some((fam, level)) = fam_level {
                     let mut exp = pos.clone();
                     exp.extend(kw.iter().map(|(_, v)| *v));
-                    return one(py.mk(fam, level, Some(obj), &exp, false, call));
+                    let mut a = py.mk(fam, level, Some(obj), &exp, false, call);
+                    if fam == "called_with" && exp.len() == 1 && is_any(exp[0], src) {
+                        a.level = 0;
+                        a.note = Some(ANY_NOTE.into());
+                    }
+                    return one(a);
                 }
                 if attr.contains("equal") && pos.len() >= 2 {
                     return one(py.mk("eq", 3, Some(pos[0]), &pos[1..2], true, call));
@@ -1142,7 +1453,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 }
                 return None;
             }
-            if let Some(a) = py.raises(call, self.callable_subject(&pos), call) {
+            if let Some(a) = py.raises(call, None, call) {
                 return one(a);
             }
             let lower = ftext.to_ascii_lowercase();
@@ -1159,10 +1470,6 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         None
     }
 
-    fn callable_subject(&self, pos: &[Node]) -> Vec<String> {
-        self.py.toks_list(pos.get(1..).unwrap_or(&[]))
-    }
-
     fn unittest(&self, attr: &str, pos: &[Node], kw: &[(String, Node)], call: Node) -> Assertion {
         let py = self.py;
         let a0 = pos.first().copied();
@@ -1170,7 +1477,15 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         match attr {
             "assertEqual" | "assertEquals" | "failUnlessEqual" | "assertListEqual" | "assertTupleEqual"
             | "assertDictEqual" | "assertSetEqual" | "assertSequenceEqual" | "assertMultiLineEqual"
-            | "assertCountEqual" | "assertItemsEqual" | "assertIs" => py.mk("eq", 3, a0, &rest(1), true, call),
+            | "assertCountEqual" | "assertItemsEqual" => {
+                let mut a = py.mk("eq", 3, a0, &rest(1), true, call);
+                if pos.iter().take(2).any(|n| is_any(*n, py.src)) {
+                    a.level = 0;
+                    a.note = Some(ANY_NOTE.into());
+                }
+                a
+            }
+            "assertIs" => py.mk("eq", 3, a0, &rest(1), true, call),
             "assertAlmostEqual" | "assertAlmostEquals" | "failUnlessAlmostEqual" => {
                 let mut exp = rest(1);
                 exp.extend(pos.get(2..).unwrap_or(&[]).iter().copied());
@@ -1206,7 +1521,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             "assertDictContainsSubset" => py.mk("partial", 2, pos.get(1).copied(), &pos[..1.min(pos.len())], false, call),
             "fail" => py.mk("fail", 3, None, pos, false, call),
             _ => {
-                if let Some(a) = py.raises(call, self.callable_subject(pos), call) {
+                if let Some(a) = py.raises(call, None, call) {
                     return a;
                 }
                 py.mk(attr, 2, a0, pos.get(1..).unwrap_or(&[]), false, call)
