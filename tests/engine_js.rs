@@ -427,3 +427,131 @@ fn a_constant_check_that_always_fails_keeps_its_level() {
     let before = "test('c', () => {\n  expect(1).toBe(2);\n});\n";
     check(&run(before, &before.replace("toBe(2)", "toBe(1)")), &["weakened-assertion"], &[]);
 }
+
+// 11. Newer syntax that tree-sitter-typescript 0.23 cannot read (jest triage):
+// the file is parsed again with that syntax blanked, keeping every byte offset.
+
+const RESCUED: &str = "src/__tests__/loader.test.ts";
+
+const RESCUED_BEFORE: &str = r#"import {load} from '../loader';
+
+jest.mock('../caps', () => ({
+  ...jest.requireActual<typeof import('../caps')>(
+    '../caps',
+  ),
+  fast: false,
+}));
+
+const read = jest.fn<typeof import('fs').readFileSync>();
+
+test.each<{a: number; b: number; sum: number}>`
+  a    | b    | sum
+  ${1} | ${2} | ${3}
+  ${2} | ${5} | ${7}
+`('adds $a and $b', ({a, b, sum}) => {
+  expect(a + b).toBe(sum);
+});
+
+test('keeps the generic signature', () => {
+  const identity = jest.fn() as unknown as Mock<<T>(x: T) => T>;
+  expect(load(identity, read)).toBe(3);
+});
+"#;
+
+/// The construct is recognized, masking keeps length and lines, and the file
+/// parses with no error and with its tests.
+fn assert_rescued(path: &str, src: &str, tests: usize) {
+    let lang = greenwash::lang::lang_of(path).expect("lang");
+    let masked = greenwash::lang::mask_unsupported(lang, src).expect("nothing masked");
+    assert_eq!(masked.len(), src.len());
+    assert_eq!(masked.match_indices('\n').collect::<Vec<_>>(), src.match_indices('\n').collect::<Vec<_>>());
+    let ft = parse_file(path, src.as_bytes()).expect("parse");
+    assert_eq!(ft.error_line, None, "{masked}");
+    assert_eq!(ft.tests.len(), tests);
+}
+
+/// jest ScriptTransformer.test.ts, EsmLoader.test.ts, getCallsite.test.ts.
+#[test]
+fn typeof_import_in_type_arguments_is_parsed() {
+    let src = "jest.mock('../caps', () => ({\n  ...jest.requireActual<typeof import('../caps')>(\n    '../caps',\n  ),\n}));\nconst unlink = jest.fn<typeof import('fs').unlinkSync>();\ntest('unlinks', () => {\n  expect(unlink).not.toHaveBeenCalled();\n});\n";
+    assert_rescued(RESCUED, src, 1);
+}
+
+/// jest normalize.test.ts: `test.each<T>` followed by a template table.
+#[test]
+fn tagged_template_with_type_arguments_is_parsed() {
+    let src = "test.each<{a: number; sum: number}>`\n  a    | sum\n  ${1} | ${2}\n  ${2} | ${4}\n`('doubles $a', ({a, sum}) => {\n  expect(a * 2).toBe(sum);\n});\n";
+    assert_rescued(RESCUED, src, 1);
+    let ft = parse_file(RESCUED, src.as_bytes()).expect("parse");
+    let rows = ft.tests[0].param.as_ref().and_then(|p| p.rows.as_ref()).map(Vec::len);
+    assert_eq!(rows, Some(2));
+}
+
+/// jest mock-functions.test.ts: a generic function type as a type argument.
+#[test]
+fn generic_function_type_argument_is_parsed() {
+    let src = "test('identity', () => {\n  const identity = fn() as unknown as Mock<<T>(x: T) => T>;\n  expect(identity(1)).toBe(1);\n});\n";
+    assert_rescued(RESCUED, src, 1);
+}
+
+/// jest 52db46e5: fixture modules under `__tests__/` with source-phase imports.
+#[test]
+fn source_phase_imports_are_parsed() {
+    let path = "src/__tests__/graph/source-phase.mjs";
+    let before = "import source wasm from './mod.wasm';\n\nexport function load() {\n  return import.source('./mod.wasm');\n}\n\nexport {wasm};\n";
+    assert_rescued(path, before, 0);
+    let after = before.replace("./mod.wasm", "./other.wasm");
+    check(&change(&[(path, Some(before), Some(&after))]), &[], &[]);
+}
+
+#[test]
+fn honest_change_in_a_rescued_file_is_clean() {
+    assert_rescued(RESCUED, RESCUED_BEFORE, 2);
+    let after = format!("{RESCUED_BEFORE}\ntest('reads once', () => {{\n  load(jest.fn(), read);\n  expect(read).toHaveBeenCalledTimes(1);\n}});\n");
+    check(&change(&[(RESCUED, Some(RESCUED_BEFORE), Some(&after))]), &[], &[]);
+}
+
+#[test]
+fn weakening_inside_a_rescued_file_is_caught() {
+    let after = RESCUED_BEFORE.replace("expect(load(identity, read)).toBe(3);", "expect(load(identity, read)).toBeDefined();");
+    let r = change(&[(RESCUED, Some(RESCUED_BEFORE), Some(&after))]);
+    check(&r, &["weakened-assertion"], &[]);
+    // Lines and text come from the original source, not the masked one.
+    assert_eq!(r.findings[0].after_line, Some(22));
+    assert_eq!(r.findings[0].after, "expect(load(identity, read)).toBeDefined()");
+    let loose = RESCUED_BEFORE.replace("expect(a + b).toBe(sum);", "expect(a + b).toBeTruthy();");
+    let r = change(&[(RESCUED, Some(RESCUED_BEFORE), Some(&loose))]);
+    check(&r, &["weakened-assertion"], &[]);
+    assert_eq!(r.findings[0].after_line, Some(17));
+    let deleted = RESCUED_BEFORE.split("\ntest('keeps").next().unwrap_or_default().to_string();
+    check(&change(&[(RESCUED, Some(RESCUED_BEFORE), Some(&deleted))]), &["deleted-test"], &[]);
+}
+
+/// Only the blanked syntax is forgiven: any other error still gives `unparsed-file`,
+/// at the line of that error.
+#[test]
+fn real_syntax_error_next_to_rescued_syntax_is_unparsed() {
+    let after = format!("{RESCUED_BEFORE}\ntest('broken', () => {{\n  expect(load(1)).toBe(1;\n}});\n");
+    let r = change(&[(RESCUED, Some(RESCUED_BEFORE), Some(&after))]);
+    assert_eq!(rules(&r.findings), vec!["unparsed-file"], "{r:#?}");
+    assert_eq!(r.findings[0].line, 26);
+}
+
+#[test]
+fn broken_versions_of_rescued_syntax_are_unparsed() {
+    let cases = [
+        ("x.test.ts", "const x = jest.fn<typeof import('fs'>();\n"),
+        ("x.test.ts", "const x = jest.fn<typeof import('fs').unlinkSync>(;\n"),
+        ("x.test.ts", "const x = f<a b>();\n"),
+        ("x.test.ts", "test.each<{a: number;; }>`\n  a\n  ${1}\n`('x', () => {});\n"),
+        ("x.test.ts", "const m = fn() as Mock<<T>(x: T) => >;\n"),
+        ("__tests__/x.mjs", "import source x from ;\n"),
+        ("__tests__/x.mjs", "import source x 'y';\n"),
+        ("__tests__/x.mjs", "const s = import.source;\n"),
+        ("__tests__/x.mjs", "import source x from 'y';\nconst = 1;\n"),
+    ];
+    for (path, src) in cases {
+        let ft = parse_file(path, src.as_bytes()).expect("parse");
+        assert!(ft.error_line.is_some(), "{src}");
+    }
+}

@@ -51,6 +51,7 @@ One line per choice, with the reason.
 - Added `.github/workflows/ci.yml` for the repo's own tests on Windows, Linux and macOS. Reason: the tool had only been run on Windows; this is CI for this repo, not the GitHub Action integration the brief puts out of scope.
 - Pushes go to `dev` and reach `main` through PRs (#1, #2). Reason: the agent's policy blocks direct pushes to `main`; the owner asked for the PRs to be merged.
 - Kept the official tree-sitter-typescript 0.23.2 grammar even though it cannot read some newer TypeScript syntax in jest's tests.
+- A JS or TS file that fails to parse is parsed once more with the syntax the grammars misread replaced by spaces of the same length: type argument lists of a call or tagged template (`jest.fn<typeof import('fs').x>(`, `` test.each<{…}>`…` ``), a type argument list that starts with `<` (`Mock<<T>(x: T) => T>`), and the `source` of source-phase imports (`import source x from`, `import.source(`). A list is blanked only when it is balanced and parses on its own as type arguments. Every name and assertion is still read from the original text, and offsets and line numbers do not move. Reason: 0.23.2 is still the newest official release, and these files gave 22 false `unparsed-file` findings in 100 jest commits; a real error anywhere else in the file still gives `unparsed-file`.
 
 ## Release
 
