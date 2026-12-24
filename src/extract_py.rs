@@ -550,9 +550,24 @@ impl<'a, 't> Py<'a, 't> {
             param = self.loop_param(body);
         }
 
-        let walker = Walker { py: self, methods, test_body: body, exc_vars: Default::default() };
+        let walker = Walker {
+            py: self,
+            methods,
+            test_body: body,
+            exc_vars: Default::default(),
+            helper_locals: Default::default(),
+        };
         let mut assertions = Vec::new();
         walker.walk(body, Ctx::default(), &mut assertions);
+        // The test's own locals come first, so they win over a helper's local of
+        // the same name; a fixture parameter is never replaced by a helper's local.
+        let mut locals = self.locals(body);
+        let test_params = param_names(def, src);
+        for (n, v) in walker.helper_locals.take() {
+            if !test_params.contains(&n) && !locals.iter().any(|(k, _)| *k == n) {
+                locals.push((n, v));
+            }
+        }
 
         // An `if` that can leave the test, placed before its first real check,
         // is a runtime skip. Decided by position, not by what earlier lines say.
@@ -581,7 +596,7 @@ impl<'a, 't> Py<'a, 't> {
             param,
             param_skips,
             early_return,
-            locals: self.locals(body),
+            locals,
             guarded,
         }
     }
@@ -1161,6 +1176,10 @@ struct Walker<'w, 'a, 't> {
     /// Names bound by `with pytest.raises(E) as name`: checks on them are part
     /// of the exception check.
     exc_vars: std::cell::RefCell<Vec<String>>,
+    /// Local assignments of the helpers inlined into this test, with the
+    /// helper's parameters replaced by the call's arguments. Inlined checks
+    /// name these locals, so they resolve the way the test's own locals do.
+    helper_locals: std::cell::RefCell<Vec<(String, Vec<String>)>>,
 }
 
 impl<'w, 'a, 't> Walker<'w, 'a, 't> {
@@ -1461,13 +1480,28 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         }
         let (pos, _) = split_args(call, self.src());
         let mut inner = Vec::new();
-        let sub = Walker { py: self.py, methods: self.methods, test_body: h.body, exc_vars: Default::default() };
+        let sub = Walker {
+            py: self.py,
+            methods: self.methods,
+            test_body: h.body,
+            exc_vars: Default::default(),
+            helper_locals: Default::default(),
+        };
         sub.walk(h.body, Ctx { depth: ctx.depth + 1, ..Ctx::default() }, &mut inner);
         if inner.is_empty() {
             return None;
         }
         let binds: Vec<(String, Vec<String>)> =
             h.params.iter().zip(pos.iter()).map(|(p, a)| (p.clone(), self.py.toks(*a))).collect();
+        {
+            let mut mine = self.helper_locals.borrow_mut();
+            let nested = sub.helper_locals.take();
+            for (n, v) in self.py.locals(h.body).into_iter().chain(nested) {
+                if !h.params.contains(&n) && !mine.iter().any(|(k, _)| *k == n) {
+                    mine.push((n, substitute(&v, &binds)));
+                }
+            }
+        }
         for a in &mut inner {
             a.subject = substitute(&a.subject, &binds);
             a.expected = substitute(&a.expected, &binds);
