@@ -9,12 +9,15 @@ inputs:
   version:
     description: >-
       Release tag to download, for example v0.1.1, or "latest". Default: the release matching the
-      action's own tag when used as Unknown-333/Greenwash@vX.Y.Z, otherwise the latest release.
-      "installed" skips the download and uses the greenwash already on PATH.
+      action's own tag when used as Unknown-333/Greenwash@vX.Y.Z, otherwise the version this copy
+      of the action was released with. "installed" skips the download and uses the greenwash
+      already on PATH.
     required: false
     default: ""
   base:
-    description: Base revision. Default is the merge base with the pull request's target branch, or the parent commit on a push.
+    description: >-
+      Base revision. Default: the merge base with the pull request's target branch; on a push, the
+      commit before the push (or the parent commit).
     required: false
     default: ""
   working-directory:
@@ -28,7 +31,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: 0 clean, 1 findings, 2 tool error. Set only when the action succeeds, so read it with fail-on-findings set to "false".
+    description: 0 clean, 1 findings, 2 tool error.
     value: ${{ steps.check.outputs.exit-code }}
 
 runs:
@@ -44,14 +47,28 @@ runs:
       run: |
         set -eu
         v="$VERSION"
+        guessed=no
         if [ -z "$v" ]; then
-          # Pin the binary to the action's tag (Unknown-333/Greenwash@v0.1.1 -> v0.1.1).
-          ref="${ACTION_REF:-$(basename "$GITHUB_ACTION_PATH")}"
-          case "$ref" in v[0-9]*) v="$ref" ;; *) v=latest ;; esac
+          case "${ACTION_REF:-}" in
+            # Unknown-333/Greenwash@v0.1.1 -> the v0.1.1 binary.
+            v[0-9]*.[0-9]*.[0-9]*) v="$ACTION_REF" ;;
+            # A branch, a commit SHA or a moving tag such as @v0: use the version
+            # this copy of the action was released with.
+            *)
+              v=$(sed -n 's/^version = "\([^"]*\)".*/v\1/p' "$GITHUB_ACTION_PATH/Cargo.toml" | head -n 1)
+              v="${v:-latest}"
+              guessed=yes
+              ;;
+          esac
         fi
         if ! GREENWASH_VERSION="$v" sh "$GITHUB_ACTION_PATH/install.sh"; then
-          echo "::error::could not install greenwash $v"
-          exit 2
+          if [ "$guessed" = yes ] && [ "$v" != latest ]; then
+            echo "::warning::greenwash $v is not released yet; using the latest release"
+            GREENWASH_VERSION=latest sh "$GITHUB_ACTION_PATH/install.sh" || { echo "::error::could not install greenwash"; exit 2; }
+          else
+            echo "::error::could not install greenwash $v"
+            exit 2
+          fi
         fi
         echo "$GREENWASH_INSTALL_DIR" >> "$GITHUB_PATH"
 
@@ -62,25 +79,33 @@ runs:
       env:
         BASE: ${{ inputs.base }}
         PR_BASE: ${{ github.base_ref }}
+        BEFORE: ${{ github.event.before }}
         FAIL: ${{ inputs.fail-on-findings }}
       run: |
-        set -uo pipefail
-        if ! command -v greenwash >/dev/null 2>&1; then
-          echo "::error::greenwash is not on PATH"
-          echo "exit-code=2" >> "$GITHUB_OUTPUT"
-          exit 2
-        fi
+        # GitHub runs bash with -e, so a findings exit is caught below instead of
+        # ending the script before exit-code is written.
+        set -u
+        fail() { echo "::error::$1"; echo "exit-code=2" >> "$GITHUB_OUTPUT"; exit 2; }
+        command -v greenwash >/dev/null 2>&1 || fail "greenwash is not on PATH"
         greenwash --version
         if [ -z "$BASE" ]; then
           if [ -n "$PR_BASE" ]; then
             git fetch --quiet --no-tags origin "$PR_BASE" || true
-            BASE=$(git merge-base "origin/$PR_BASE" HEAD) || { echo "::error::cannot find the merge base with origin/$PR_BASE; use actions/checkout with fetch-depth: 0"; exit 2; }
+            BASE=$(git merge-base "origin/$PR_BASE" HEAD) || fail "cannot find the merge base with origin/$PR_BASE; use actions/checkout with fetch-depth: 0"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            # A push: check every pushed commit, not only the last one.
+            git cat-file -e "$BEFORE^{commit}" 2>/dev/null || git fetch --quiet --no-tags --depth=1 origin "$BEFORE" || true
+            if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              BASE="$BEFORE"
+            else
+              BASE=$(git rev-parse --verify --quiet HEAD~1) || fail "no parent commit; use actions/checkout with fetch-depth: 2 or more"
+            fi
           else
-            BASE=$(git rev-parse HEAD~1) || { echo "::error::no parent commit; use actions/checkout with fetch-depth: 2 or more"; exit 2; }
+            BASE=$(git rev-parse --verify --quiet HEAD~1) || fail "no parent commit; use actions/checkout with fetch-depth: 2 or more"
           fi
         fi
-        greenwash check --base "$BASE" --head HEAD --format github
-        code=$?
+        code=0
+        greenwash check --base "$BASE" --head HEAD --format github || code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         if [ "$code" = 1 ] && [ "$FAIL" = "false" ]; then exit 0; fi
-        exit $code
+        exit "$code"

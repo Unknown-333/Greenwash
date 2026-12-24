@@ -73,13 +73,12 @@ jobs:
           working-directory: ${{ env.SAMPLE }}
           base: HEAD~1
           version: ${{ env.VERSION }}
-      # A composite action that fails returns no outputs, so only the outcome is
-      # checked here; the report-only run below checks exit-code.
       - name: Expect the failure
         shell: bash
         run: |
-          echo "outcome=${{ steps.cheat.outcome }}"
+          echo "outcome=${{ steps.cheat.outcome }} exit=${{ steps.cheat.outputs.exit-code }}"
           test "${{ steps.cheat.outcome }}" = failure
+          test "${{ steps.cheat.outputs.exit-code }}" = 1
       - name: Report-only mode does not fail
         id: soft
         uses: ./
