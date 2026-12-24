@@ -161,6 +161,64 @@ fn removed_check_still_made_on_the_same_value_is_clean() {
     assert!(rules(&change("test/zoom.spec.ts", before, after)).is_empty());
 }
 
+/// date-fns 5068cfb94c: node `assert(...)` converted to `expect(...)`, form by form.
+#[test]
+fn node_assert_to_expect_conversion_is_clean() {
+    let before = "import assert from 'assert'\ndescribe('add', () => {\n  it('works', () => {\n    assert(add(1, 2) === 3)\n    assert(diff(a, b) < 0)\n    assert(diff(b, a) > 0)\n    assert(next(d) !== d)\n    assert(!isValid(bad))\n    assert(isNaN(parse('x')))\n    assert.deepStrictEqual(list(1), [1])\n    assert.doesNotThrow(() => fmt(d), RangeError)\n    assert(typeof fmt(d) === 'string')\n  })\n})\n";
+    let after = "import { expect } from 'vitest'\ndescribe('add', () => {\n  it('works', () => {\n    expect(add(1, 2)).toBe(3)\n    expect(diff(a, b)).toBeLessThan(0)\n    expect(diff(b, a)).toBeGreaterThan(0)\n    expect(next(d)).not.toBe(d)\n    expect(!isValid(bad)).toBe(true)\n    expect(isNaN(parse('x'))).toBe(true)\n    expect(list(1)).toEqual([1])\n    expect(() => fmt(d)).not.toThrow()\n    expect(typeof fmt(d)).toBe('string')\n  })\n})\n";
+    let cs = change("src/add/test.ts", before, after);
+    assert!(rules(&cs).is_empty(), "{:?}", analyze(&cs).findings);
+}
+
+/// date-fns 1690828238: `expect(!x).toBe(true)` -> `expect(x).toBe(false)`.
+#[test]
+fn negation_moved_into_the_expected_value_is_clean() {
+    let before = "it('x', () => {\n  expect(!isOverlapping(a, b)).toBe(true)\n})\n";
+    let after = "it('x', () => {\n  expect(isOverlapping(a, b)).toBe(false)\n})\n";
+    assert!(rules(&change("src/overlap/test.ts", before, after)).is_empty());
+}
+
+/// The conversion done wrong is still caught: `assert(a === b)` -> `expect(a).toBeDefined()`.
+#[test]
+fn node_assert_loosened_is_caught() {
+    let before = "it('x', () => {\n  assert(add(1, 2) === 3)\n})\n";
+    let after = "it('x', () => {\n  expect(add(1, 2)).toBeDefined()\n})\n";
+    assert_eq!(rules(&change("src/add/test.ts", before, after)), vec!["weakened-assertion"]);
+}
+
+/// flask 54e05a28: `try/except/else: raise AssertionError` -> `pytest.raises`.
+#[test]
+fn try_except_else_raise_to_pytest_raises_is_clean() {
+    let before = "def test_g_gone():\n    try:\n        flask.g.value\n    except (AttributeError, RuntimeError):\n        pass\n    else:\n        raise AssertionError('some kind of exception expected')\n";
+    let after = "import pytest\n\n\ndef test_g_gone():\n    with pytest.raises(RuntimeError):\n        flask.g.value\n";
+    let cs = change("tests/test_appctx.py", before, after);
+    assert!(rules(&cs).is_empty(), "{:?}", analyze(&cs).findings);
+}
+
+/// flask 0a00e1b6: a message check on `excinfo` folded into `match=`.
+#[test]
+fn excinfo_message_check_folded_into_match_is_clean() {
+    let before = "import pytest\n\n\ndef test_relative():\n    with pytest.raises(ValueError) as excinfo:\n        flask.Flask(__name__, instance_path='instance')\n    assert 'must be absolute' in str(excinfo.value)\n";
+    let after = "import pytest\n\n\ndef test_relative():\n    with pytest.raises(ValueError, match='.*must be absolute'):\n        flask.Flask(__name__, instance_path='instance')\n";
+    assert!(rules(&change("tests/test_instance.py", before, after)).is_empty());
+}
+
+/// flask f2ef7a55: a type check on `exc_info` replaced by a narrower `pytest.raises`.
+#[test]
+fn excinfo_type_check_replaced_by_narrower_raises_is_clean() {
+    let before = "import pytest\n\n\ndef test_key(client):\n    with pytest.raises(KeyError) as exc_info:\n        client.get('/key')\n    assert exc_info.errisinstance(BadRequest)\n";
+    let after = "import pytest\n\n\ndef test_key(client):\n    with pytest.raises(BadRequestKeyError) as exc_info:\n        client.get('/key')\n";
+    assert!(rules(&change("tests/test_basic.py", before, after)).is_empty());
+}
+
+/// Dropping the message check with nothing stricter left is still caught.
+#[test]
+fn excinfo_message_check_dropped_is_caught() {
+    let before = "import pytest\n\n\ndef test_relative():\n    with pytest.raises(Exception) as excinfo:\n        make()\n    assert 'must be absolute' in str(excinfo.value)\n";
+    let after = "import pytest\n\n\ndef test_relative():\n    with pytest.raises(Exception):\n        make()\n";
+    assert_eq!(rules(&change("tests/test_instance.py", before, after)), vec!["weakened-assertion"]);
+}
+
 /// requests dc75b3ca0b: an existing skip rewritten in the pytest 4 syntax.
 #[test]
 fn skip_mark_rewritten_in_new_syntax_is_clean() {

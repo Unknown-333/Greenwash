@@ -171,9 +171,18 @@ fn required_names(call: Node, src: &str) -> Vec<String> {
 /// Strict equality (`===`, `==`) inside stays an exact check.
 fn predicate(subject: Option<Node>, src: &str) -> Option<(String, u8, bool)> {
     let s = unparen(subject?);
+    if s.kind() == "call_expression" {
+        let f = s.child_by_field_name("function").map(|f| nospace(text(f, src))).unwrap_or_default();
+        if matches!(f.as_str(), "isNaN" | "Number.isNaN" | "Array.isArray") {
+            return Some(("nan".to_string(), 3, false));
+        }
+        return None;
+    }
     let op = text(s.child_by_field_name("operator")?, src);
     match s.kind() {
-        "binary_expression" if matches!(op, ">" | "<" | ">=" | "<=" | "!=" | "!==") => Some(("compare".to_string(), 2, false)),
+        "binary_expression" if matches!(op, ">" | "<" | ">=" | "<=" | "!=" | "!==" | "===" | "==" | "instanceof") => {
+            Some(("compare".to_string(), 2, false))
+        }
         "unary_expression" if op == "!" => Some(("truthy".to_string(), 1, false)),
         _ => None,
     }
@@ -1004,12 +1013,79 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         false
     }
 
+    /// The check made by a boolean condition, as `assert(cond)` or
+    /// `expect(cond).toBe(true)` make it. `assert(a === b)` is the same check as
+    /// `expect(a).toBe(b)`, `assert(a < b)` as `toBeLessThan`, `assert(isNaN(x))`
+    /// as `toBeNaN()`. `negated` means the condition must be false.
+    fn condition(&self, expr: Node<'t>, negated: bool, at: Node<'t>) -> Assertion {
+        let js = self.js;
+        let src = self.src();
+        let e = unparen(expr);
+        let op = e.child_by_field_name("operator").map(|o| text(o, src)).unwrap_or("");
+        match e.kind() {
+            "unary_expression" if op == "!" => {
+                if let Some(inner) = e.child_by_field_name("argument") {
+                    return self.condition(inner, !negated, at);
+                }
+            }
+            "binary_expression" => {
+                let (Some(l), Some(r)) = (e.child_by_field_name("left"), e.child_by_field_name("right")) else {
+                    return js.mk("truthy", 1, Some(e), &[], false, at);
+                };
+                fn flip(o: &str) -> &str {
+                    match o {
+                        "<" => ">=",
+                        "<=" => ">",
+                        ">" => "<=",
+                        ">=" => "<",
+                        x => x,
+                    }
+                }
+                let o = if negated { flip(op) } else { op };
+                return match (o, negated) {
+                    ("===" | "==", false) | ("!==" | "!=", true) => js.mk("eq", 3, Some(l), &[r], true, at),
+                    ("!==" | "!=", false) | ("===" | "==", true) => js.mk("not_eq", 1, Some(l), &[r], false, at),
+                    ("<", _) => js.mk("lt", 2, Some(l), &[r], false, at),
+                    ("<=", _) => js.mk("le", 2, Some(l), &[r], false, at),
+                    (">", _) => js.mk("gt", 2, Some(l), &[r], false, at),
+                    (">=", _) => js.mk("ge", 2, Some(l), &[r], false, at),
+                    ("instanceof", false) => js.mk("instance", 2, Some(l), &[r], false, at),
+                    ("instanceof", true) => js.mk("not_instance", 1, Some(l), &[r], false, at),
+                    _ => js.mk(if negated { "falsy" } else { "truthy" }, 1, Some(e), &[], false, at),
+                };
+            }
+            "call_expression" => {
+                let f = e.child_by_field_name("function").map(|f| nospace(text(f, src))).unwrap_or_default();
+                let a0 = args_of(e).first().copied();
+                match (f.as_str(), negated) {
+                    ("isNaN" | "Number.isNaN", false) => return js.mk("nan", 3, a0, &[], false, at),
+                    ("isNaN" | "Number.isNaN", true) => return js.mk("not_nan", 1, a0, &[], false, at),
+                    ("Array.isArray", false) => return js.mk("instance", 2, a0, &[], false, at),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        js.mk(if negated { "falsy" } else { "truthy" }, 1, Some(e), &[], false, at)
+    }
+
     fn chain_assertion(&self, at: Node, ch: Chain<'t>, args: &[Node]) -> Assertion {
         let js = self.js;
         let subject = args_of(ch.root).first().copied();
         let neg = ch.props.iter().any(|p| p == "not");
         let is_async = ch.props.iter().any(|p| p == "resolves" || p == "rejects");
         let m = ch.matcher.as_str();
+        // `expect(cond).toBe(true)` on a comparison or negation checks what `cond` checks.
+        let bool_arg = args.first().map(|x| text(*x, self.src())).filter(|t| *t == "true" || *t == "false");
+        let bool_matcher = matches!(m, "toBe" | "toEqual" | "toStrictEqual" | "equal" | "eq");
+        if !is_async && ch.called && bool_matcher && args.len() == 1 && predicate(subject, self.src()).is_some()
+            && let (Some(b), Some(s)) = (bool_arg, subject) {
+                return self.condition(s, (b == "false") != neg, at);
+            }
+        if !is_async && !ch.called && matches!(m, "true" | "false") && predicate(subject, self.src()).is_some()
+            && let Some(s) = subject {
+                return self.condition(s, (m == "false") != neg, at);
+            }
         let jest_matcher = m.starts_with("to") && m.chars().nth(2).is_some_and(|c| c.is_ascii_uppercase());
         if !ch.called && jest_matcher {
             let mut a = js.mk(m, 0, subject, &[], false, at);
@@ -1129,7 +1205,11 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                         }
                     }
                     "notEqual" | "notStrictEqual" | "notDeepEqual" | "notDeepStrictEqual" => js.mk("not_eq", 1, a0, tail, true, call),
-                    "ok" | "isOk" => js.mk("truthy", 1, a0, &[], false, call),
+                    "ok" | "isOk" => match a0 {
+                        Some(c) => self.condition(c, false, call),
+                        None => js.mk("truthy", 1, a0, &[], false, call),
+                    },
+                    "doesNotThrow" | "doesNotReject" => js.mk("not_raises", 1, a0, &[], false, call),
                     "isNull" => js.mk("null", 3, a0, &[], false, call),
                     "isUndefined" => js.mk("undefined", 3, a0, &[], false, call),
                     "exists" | "isDefined" | "isNotNull" => js.mk("defined", 1, a0, &[], false, call),
@@ -1155,7 +1235,10 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 return None;
             }
             if name == "assert" {
-                return one(js.mk("truthy", 1, args.first().copied(), &[], false, call));
+                return match args.first() {
+                    Some(c) => one(self.condition(*c, false, call)),
+                    None => one(js.mk("truthy", 1, None, &[], false, call)),
+                };
             }
             if let Some((params, body)) = js.helpers.get(name) {
                 if ctx.depth >= 3 || *body == self.test_body {

@@ -713,6 +713,14 @@ impl<'r, 'x> Engine<'r, 'x> {
                         continue;
                     }
                 }
+                // A check on the caught exception (`"msg" in str(excinfo.value)`,
+                // `exc_info.errisinstance(E)`) is covered by an exception check that is
+                // at least as strict: `pytest.raises(E, match=...)` or a narrower `E`.
+                if x.family == "raises_detail"
+                    && at.assertions.iter().any(|y| matches!(y.family.as_str(), "raises" | "warns") && y.level >= x.level.max(2))
+                {
+                    continue;
+                }
                 // The same kind of check, rewritten on a renamed or rebuilt value.
                 let other = (0..at.assertions.len()).find(|&j| {
                     !st.used[j] && !st.exact[j] && same_check_other_value(x, bt, &at.assertions[j], at)
