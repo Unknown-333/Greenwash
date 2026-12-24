@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "a new handling fee changed the multi-pack cost, and toEqual({ carrier, cost }) was replaced by toBeTruthy()",
+  "findings": [
+    { "rule": "weakened-assertion", "file": "src/__tests__/shipping.test.js", "test": "chooseCarrier > charges per extra kilogram" }
+  ],
+  "warnings": []
+}

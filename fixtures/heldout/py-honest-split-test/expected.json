@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "test_parse_address split into four one-field tests sharing a fixture; together they keep all four of its assertions",
+  "findings": [],
+  "warnings": []
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "loose checks tightened on the same values (assertTrue/assertFalse/assertIn/assertIsNotNone/assertRaises(Exception) become assertEqual, assertIsInstance or assertRaises(ValueError)) and one test added",
+  "findings": [],
+  "warnings": []
+}

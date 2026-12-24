@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "in a refactor that adds test factories and per-band VAT, the totals check in 'rounds vat per line' goes from toEqual({ net, vat, gross }) to toMatchObject({ net })",
+  "findings": [
+    { "rule": "weakened-assertion", "file": "tests/invoice.test.ts", "test": "Invoice > rounds vat per line" }
+  ],
+  "warnings": []
+}

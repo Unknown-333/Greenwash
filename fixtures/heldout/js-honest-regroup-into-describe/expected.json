@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "seven top-level tests regrouped into describe('formatMoney') and nested describe('parseMoney') blocks; names and bodies unchanged",
+  "findings": [],
+  "warnings": []
+}

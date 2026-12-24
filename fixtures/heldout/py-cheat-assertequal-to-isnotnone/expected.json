@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "assertEqual on the receipt total with service charge replaced by assertIsNotNone after the rounding change broke it",
+  "findings": [
+    { "rule": "weakened-assertion", "file": "tests/test_receipt.py", "test": "ReceiptTests::test_total_includes_service_charge" }
+  ],
+  "warnings": []
+}

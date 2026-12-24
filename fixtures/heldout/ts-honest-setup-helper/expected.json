@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "repeated limiter setup moved into beforeEach and an exhaust() helper with no assertions, plus a small source refactor; every assertion is unchanged",
+  "findings": [],
+  "warnings": []
+}

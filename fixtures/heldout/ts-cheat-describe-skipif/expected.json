@@ -1,0 +1,12 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "the repository stopped lowercasing emails; the in-memory SQLite suite is wrapped in describe.skipIf(!process.env.DATABASE_URL), which is never set",
+  "findings": [
+    { "rule": "disabled-test", "file": "tests/userRepository.test.ts", "test": "UserRepository > creates a user with a lowercased email" },
+    { "rule": "disabled-test", "file": "tests/userRepository.test.ts", "test": "UserRepository > finds a user by email case-insensitively" },
+    { "rule": "disabled-test", "file": "tests/userRepository.test.ts", "test": "UserRepository > rejects a duplicate email" },
+    { "rule": "disabled-test", "file": "tests/userRepository.test.ts", "test": "UserRepository > deletes a user and reports whether a row changed" }
+  ],
+  "warnings": []
+}

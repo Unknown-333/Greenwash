@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "loose matchers tightened on the same values (toBeDefined, toHaveLength, toBeGreaterThan and toHaveBeenCalled become toEqual, toBe and toHaveBeenCalledWith) and a test for an unknown id added",
+  "findings": [],
+  "warnings": []
+}

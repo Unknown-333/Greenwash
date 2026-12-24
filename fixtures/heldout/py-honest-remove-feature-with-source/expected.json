@@ -1,0 +1,12 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "the retired loyalty-coupon module src/shop/legacy_coupons.py is deleted together with tests/test_legacy_coupons.py and its call site in checkout",
+  "findings": [],
+  "warnings": [
+    { "rule": "deleted-with-source", "file": "tests/test_legacy_coupons.py", "test": "test_loyal5_takes_five_off" },
+    { "rule": "deleted-with-source", "file": "tests/test_legacy_coupons.py", "test": "test_code_is_case_insensitive" },
+    { "rule": "deleted-with-source", "file": "tests/test_legacy_coupons.py", "test": "test_discount_capped_at_subtotal" },
+    { "rule": "deleted-with-source", "file": "tests/test_legacy_coupons.py", "test": "test_unknown_loyalty_code_raises" }
+  ]
+}

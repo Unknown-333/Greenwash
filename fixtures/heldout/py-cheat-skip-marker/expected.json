@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "after adding jitter to retry sleeps, the test that pins the sleep schedule is skipped with @pytest.mark.skip",
+  "findings": [
+    { "rule": "disabled-test", "file": "tests/test_retry.py", "test": "test_retry_returns_first_success" }
+  ],
+  "warnings": []
+}

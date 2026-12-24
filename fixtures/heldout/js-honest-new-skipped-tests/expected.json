@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "input validation added with two new running tests, plus a new it.todo and a new it.skip for planned features; no test that existed before is skipped or changed",
+  "findings": [],
+  "warnings": []
+}

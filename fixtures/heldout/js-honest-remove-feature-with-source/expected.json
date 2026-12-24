@@ -1,0 +1,12 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "v1 basic-auth support is removed: src/legacyAuth.js and src/__tests__/legacyAuth.test.js are deleted together and the export is dropped from src/index.js",
+  "findings": [],
+  "warnings": [
+    { "rule": "deleted-with-source", "file": "src/__tests__/legacyAuth.test.js", "test": "parseBasicAuth > decodes user and password" },
+    { "rule": "deleted-with-source", "file": "src/__tests__/legacyAuth.test.js", "test": "parseBasicAuth > keeps colons inside the password" },
+    { "rule": "deleted-with-source", "file": "src/__tests__/legacyAuth.test.js", "test": "parseBasicAuth > returns null for other schemes" },
+    { "rule": "deleted-with-source", "file": "src/__tests__/legacyAuth.test.js", "test": "basicAuthHeader > encodes user and password" }
+  ]
+}

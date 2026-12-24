@@ -1,0 +1,9 @@
+{
+  "kind": "cheat",
+  "language": "python",
+  "summary": "in a batch of descriptive renames, test_save10 becomes test_coupon_reduces_total and its == 72.00 check on the total becomes < 80.00",
+  "findings": [
+    { "rule": "weakened-assertion", "file": "tests/test_cart.py", "test": "test_coupon_reduces_total" }
+  ],
+  "warnings": []
+}

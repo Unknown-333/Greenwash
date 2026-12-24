@@ -1,0 +1,11 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "VAT rate raised from 20% to 21%: expected amounts updated, checkout tests regrouped into class TestCheckout, the order-total test moved from test_tax.py to test_checkout.py, and a rate test added",
+  "findings": [],
+  "warnings": [
+    { "rule": "changed-expected-value", "file": "tests/test_tax.py", "test": "test_vat_on_round_amount" },
+    { "rule": "changed-expected-value", "file": "tests/test_checkout.py", "test": "TestCheckout::test_free_shipping_applies_to_order_total" },
+    { "rule": "changed-expected-value", "file": "tests/test_checkout.py", "test": "TestCheckout::test_order_total_includes_vat" }
+  ]
+}

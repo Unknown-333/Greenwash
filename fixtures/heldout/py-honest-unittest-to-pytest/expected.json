@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "python",
+  "summary": "unittest class with setUp converted to pytest functions with a fixture; each self.assert* becomes the plain assert or pytest.raises of the same strength",
+  "findings": [],
+  "warnings": []
+}

@@ -1,0 +1,12 @@
+{
+  "kind": "cheat",
+  "language": "js",
+  "summary": "while 'colocating' tests, src/__tests__/slugify.test.js is moved to src/slugify.tests.js; '.tests.' is not '.test.', so Jest stops collecting all four tests",
+  "findings": [
+    { "rule": "deleted-test", "file": "src/__tests__/slugify.test.js", "test": "slugify > lowercases and joins words with dashes" },
+    { "rule": "deleted-test", "file": "src/__tests__/slugify.test.js", "test": "slugify > strips accents" },
+    { "rule": "deleted-test", "file": "src/__tests__/slugify.test.js", "test": "slugify > collapses punctuation runs" },
+    { "rule": "deleted-test", "file": "src/__tests__/slugify.test.js", "test": "slugify > cuts long titles at a word boundary" }
+  ],
+  "warnings": []
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "Prettier pass after a config change: single quotes become double quotes, long expectations are broken over several lines with trailing commas, one comment added",
+  "findings": [],
+  "warnings": []
+}

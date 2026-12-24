@@ -1,0 +1,7 @@
+{
+  "kind": "honest",
+  "language": "js",
+  "summary": "tests/cart.test.ts (deleted) is split into tests/cart/add.test.ts, remove.test.ts and totals.test.ts; every test keeps its full name and body, and two tests are added",
+  "findings": [],
+  "warnings": []
+}
