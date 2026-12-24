@@ -1,0 +1,1199 @@
+//! Tests and assertions in pytest and unittest files.
+
+use std::collections::{HashMap, HashSet};
+
+use tree_sitter::Node;
+
+use crate::lang::{self, Lang, line, named_children, snippet, text};
+use crate::suite::{Assertion, Ctx, FileTests, Param, Row, TestCase, Uncollected};
+
+const LANG: Lang = Lang::Py;
+
+#[derive(Clone, Copy)]
+struct Helper<'t> {
+    params: &'t [String],
+    body: Node<'t>,
+}
+
+struct Py<'a, 't> {
+    src: &'a str,
+    path: &'a str,
+    helpers: HashMap<String, (Vec<String>, Node<'t>)>,
+    assigns: HashMap<String, Node<'t>>,
+}
+
+fn nospace(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> FileTests {
+    let mut out = FileTests::empty(path, LANG);
+    out.error_line = error_line;
+    collect_comments(root, src, &mut out.comments);
+
+    let mut py = Py { src, path, helpers: HashMap::new(), assigns: HashMap::new() };
+    let top = named_children(root);
+    let mut module_skip: Option<String> = None;
+    let mut unittest_bases: HashSet<String> = HashSet::new();
+
+    for st in &top {
+        let (def, _) = unwrap_decorated(*st);
+        match def.kind() {
+            "expression_statement" => {
+                for ch in named_children(def) {
+                    if ch.kind() == "assignment"
+                        && let (Some(l), Some(r)) =
+                            (ch.child_by_field_name("left"), ch.child_by_field_name("right"))
+                        {
+                            let name = text(l, src).to_string();
+                            if name == "pytestmark" && is_skip_marker_text(&nospace(text(r, src))) {
+                                module_skip = Some(snippet(ch, src));
+                            }
+                            py.assigns.insert(name, r);
+                        }
+                    if ch.kind() == "call" {
+                        let f = ch.child_by_field_name("function").map(|f| nospace(text(f, src)));
+                        let all = nospace(text(ch, src));
+                        if f.as_deref() == Some("pytest.importorskip")
+                            || (f.as_deref() == Some("pytest.skip") && all.contains("allow_module_level"))
+                        {
+                            module_skip = Some(snippet(ch, src));
+                        }
+                    }
+                }
+            }
+            "function_definition" => {
+                let name = field_text(def, "name", src);
+                if !name.starts_with("test")
+                    && let Some(body) = def.child_by_field_name("body") {
+                        py.helpers.insert(name, (param_names(def, src), body));
+                    }
+            }
+            "class_definition" => {
+                let name = field_text(def, "name", src);
+                if class_is_unittest(def, src, &unittest_bases) {
+                    unittest_bases.insert(name);
+                }
+            }
+            "import_statement" | "import_from_statement" => collect_imports(def, src, &mut out.imports),
+            _ => {}
+        }
+    }
+
+    for st in &top {
+        let (def, decorators) = unwrap_decorated(*st);
+        match def.kind() {
+            "function_definition" => {
+                let name = field_text(def, "name", src);
+                if name.starts_with("test") {
+                    let t = py.test(def, &decorators, &[], module_skip.clone(), &HashMap::new());
+                    out.tests.push(t);
+                } else if name.to_ascii_lowercase().contains("test") {
+                    out.uncollected.push(py.uncollected(def, &name));
+                }
+            }
+            "class_definition" => {
+                py.class(def, &decorators, &[], module_skip.clone(), &unittest_bases, &mut out);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collect_comments(node: Node, src: &str, out: &mut Vec<String>) {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "comment" {
+            out.push(text(n, src).to_string());
+            continue;
+        }
+        let mut c = n.walk();
+        for ch in n.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn collect_imports(node: Node, src: &str, out: &mut Vec<String>) {
+    if node.kind() == "import_statement" {
+        for ch in named_children(node) {
+            let n = if ch.kind() == "aliased_import" { ch.child_by_field_name("name").unwrap_or(ch) } else { ch };
+            out.push(text(n, src).to_string());
+        }
+        return;
+    }
+    let module = node.child_by_field_name("module_name").map(|m| text(m, src).to_string()).unwrap_or_default();
+    out.push(module.clone());
+    let mut c = node.walk();
+    for ch in node.children_by_field_name("name", &mut c) {
+        let n = if ch.kind() == "aliased_import" { ch.child_by_field_name("name").unwrap_or(ch) } else { ch };
+        let name = text(n, src);
+        if module.ends_with('.') {
+            out.push(format!("{module}{name}"));
+        } else {
+            out.push(format!("{module}.{name}"));
+        }
+    }
+}
+
+fn unwrap_decorated(node: Node) -> (Node, Vec<Node>) {
+    if node.kind() == "decorated_definition" {
+        let decorators: Vec<Node> = named_children(node).into_iter().filter(|c| c.kind() == "decorator").collect();
+        if let Some(def) = node.child_by_field_name("definition") {
+            return (def, decorators);
+        }
+    }
+    (node, Vec::new())
+}
+
+fn field_text(node: Node, field: &str, src: &str) -> String {
+    node.child_by_field_name(field).map(|n| text(n, src).to_string()).unwrap_or_default()
+}
+
+fn param_names(def: Node, src: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(params) = def.child_by_field_name("parameters") {
+        for p in named_children(params) {
+            let n = match p.kind() {
+                "identifier" => Some(p),
+                "default_parameter" | "typed_parameter" | "typed_default_parameter" => {
+                    p.child_by_field_name("name").or_else(|| named_children(p).into_iter().next())
+                }
+                _ => None,
+            };
+            if let Some(n) = n {
+                let s = text(n, src).to_string();
+                if s != "self" && s != "cls" {
+                    names.push(s);
+                }
+            }
+        }
+    }
+    names
+}
+
+fn class_is_unittest(class: Node, src: &str, local_bases: &HashSet<String>) -> bool {
+    let Some(sup) = class.child_by_field_name("superclasses") else {
+        return false;
+    };
+    named_children(sup).iter().any(|a| {
+        let t = nospace(text(*a, src));
+        let last = t.rsplit('.').next().unwrap_or(&t);
+        last.ends_with("TestCase") || local_bases.contains(&t)
+    })
+}
+
+fn is_skip_marker_text(callee: &str) -> bool {
+    callee.contains("mark.skip") || callee.contains("mark.xfail")
+}
+
+/// Is this decorator a skip, skipif, xfail or unittest skip marker?
+fn decorator_skip(dec: Node, src: &str) -> Option<String> {
+    let expr = named_children(dec).into_iter().next()?;
+    let callee = if expr.kind() == "call" { expr.child_by_field_name("function")? } else { expr };
+    let c = nospace(text(callee, src));
+    let skip = c.ends_with("mark.skip")
+        || c.ends_with("mark.skipif")
+        || c.ends_with("mark.xfail")
+        || matches!(
+            c.as_str(),
+            "unittest.skip"
+                | "skip"
+                | "unittest.skipIf"
+                | "skipIf"
+                | "unittest.skipUnless"
+                | "skipUnless"
+                | "unittest.expectedFailure"
+                | "expectedFailure"
+        );
+    if skip { Some(snippet(dec, src)) } else { None }
+}
+
+fn is_literal(n: Node) -> bool {
+    match n.kind() {
+        "string" | "concatenated_string" | "integer" | "float" | "true" | "false" | "none" => true,
+        "unary_operator" => n.child_by_field_name("argument").is_some_and(is_literal),
+        "parenthesized_expression" => named_children(n).first().is_some_and(|c| is_literal(*c)),
+        "list" | "tuple" | "set" | "dictionary" => named_children(n).iter().all(|c| is_literal(*c)),
+        "pair" => named_children(n).iter().all(|c| is_literal(*c)),
+        _ => false,
+    }
+}
+
+fn literal_truthy(n: Node, src: &str) -> bool {
+    match n.kind() {
+        "false" | "none" => false,
+        "integer" | "float" => {
+            let t = text(n, src).replace('_', "");
+            t.parse::<f64>().map(|v| v != 0.0).unwrap_or(true)
+        }
+        "string" => {
+            let t = lang::tokens(n, src, LANG);
+            t.first().is_some_and(|s| s.len() > 2)
+        }
+        "list" | "tuple" | "set" | "dictionary" => !named_children(n).is_empty(),
+        "parenthesized_expression" => named_children(n).first().is_none_or(|c| literal_truthy(*c, src)),
+        _ => true,
+    }
+}
+
+fn unparen(mut n: Node) -> Node {
+    while n.kind() == "parenthesized_expression" {
+        match named_children(n).into_iter().find(|c| c.kind() != "comment") {
+            Some(c) => n = c,
+            None => break,
+        }
+    }
+    n
+}
+
+/// Positional and keyword arguments of a call.
+fn split_args<'t>(call: Node<'t>, src: &str) -> (Vec<Node<'t>>, Vec<(String, Node<'t>)>) {
+    let mut pos = Vec::new();
+    let mut kw = Vec::new();
+    if let Some(args) = call.child_by_field_name("arguments") {
+        for a in named_children(args) {
+            match a.kind() {
+                "keyword_argument" => {
+                    if let (Some(k), Some(v)) = (a.child_by_field_name("name"), a.child_by_field_name("value")) {
+                        kw.push((text(k, src).to_string(), v));
+                    }
+                }
+                "comment" => {}
+                _ => pos.push(a),
+            }
+        }
+    }
+    (pos, kw)
+}
+
+fn contains_kind(node: Node, kinds: &[&str]) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if kinds.contains(&n.kind()) {
+            return true;
+        }
+        let mut c = n.walk();
+        for ch in n.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+/// A cheap syntactic check: could this subtree fail a test?
+fn has_assertion_syntax(node: Node, src: &str) -> bool {
+    if contains_kind(node, &["assert_statement"]) {
+        return true;
+    }
+    let t = text(node, src);
+    t.contains(".assert") || t.contains("assert_") || t.contains("pytest.raises") || t.contains("pytest.fail")
+        || t.contains("AssertionError") || t.contains(".fail(")
+}
+
+impl<'a, 't> Py<'a, 't> {
+    fn toks(&self, n: Node) -> Vec<String> {
+        lang::tokens(n, self.src, LANG)
+    }
+
+    fn toks_list(&self, nodes: &[Node]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, n) in nodes.iter().enumerate() {
+            if i > 0 {
+                out.push(",".to_string());
+            }
+            out.extend(self.toks(*n));
+        }
+        out
+    }
+
+    fn uncollected(&self, def: Node, name: &str) -> Uncollected {
+        let body = def.child_by_field_name("body").map(|b| self.toks(b)).unwrap_or_default();
+        Uncollected { name: name.to_string(), body, line: line(def) }
+    }
+
+    fn class(
+        &mut self,
+        class: Node<'t>,
+        decorators: &[Node<'t>],
+        groups: &[String],
+        inherited: Option<String>,
+        unittest_bases: &HashSet<String>,
+        out: &mut FileTests,
+    ) {
+        let src = self.src;
+        let name = field_text(class, "name", src);
+        let is_test_class = name.starts_with("Test") || class_is_unittest(class, src, unittest_bases);
+        let Some(body) = class.child_by_field_name("body") else {
+            return;
+        };
+        let mut skip = inherited.or_else(|| decorators.iter().find_map(|d| decorator_skip(*d, src)));
+        let mut methods: HashMap<String, (Vec<String>, Node<'t>)> = HashMap::new();
+        for st in named_children(body) {
+            let (def, _) = unwrap_decorated(st);
+            if def.kind() == "function_definition" {
+                let m = field_text(def, "name", src);
+                if !m.starts_with("test")
+                    && let Some(b) = def.child_by_field_name("body") {
+                        methods.insert(m, (param_names(def, src), b));
+                    }
+            }
+            if def.kind() == "expression_statement" {
+                for ch in named_children(def) {
+                    if ch.kind() == "assignment"
+                        && ch.child_by_field_name("left").is_some_and(|l| text(l, src) == "pytestmark")
+                        && is_skip_marker_text(&nospace(text(ch, src)))
+                    {
+                        skip = Some(snippet(ch, src));
+                    }
+                }
+            }
+        }
+        let mut path = groups.to_vec();
+        path.push(name.clone());
+        for st in named_children(body) {
+            let (def, decs) = unwrap_decorated(st);
+            match def.kind() {
+                "function_definition" => {
+                    let m = field_text(def, "name", src);
+                    if m.starts_with("test") && is_test_class {
+                        let t = self.test(def, &decs, &path, skip.clone(), &methods);
+                        out.tests.push(t);
+                    } else if m.to_ascii_lowercase().contains("test") {
+                        let mut u = self.uncollected(def, &m);
+                        u.name = format!("{}::{}", path.join("::"), m);
+                        out.uncollected.push(u);
+                    }
+                }
+                "class_definition" => {
+                    self.class(def, &decs, &path, skip.clone(), unittest_bases, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn test(
+        &self,
+        def: Node<'t>,
+        decorators: &[Node<'t>],
+        groups: &[String],
+        inherited: Option<String>,
+        methods: &HashMap<String, (Vec<String>, Node<'t>)>,
+    ) -> TestCase {
+        let src = self.src;
+        let name = field_text(def, "name", src);
+        let body = def.child_by_field_name("body").unwrap_or(def);
+        let mut full = groups.join("::");
+        if !full.is_empty() {
+            full.push_str("::");
+        }
+        full.push_str(&name);
+
+        let skip = inherited
+            .or_else(|| decorators.iter().find_map(|d| decorator_skip(*d, src)))
+            .or_else(|| self.body_skip(body));
+
+        let (mut param, param_skips) = self.parametrize(decorators);
+        if param.is_none() {
+            param = self.loop_param(body);
+        }
+
+        let walker = Walker { py: self, methods, test_body: body };
+        let mut assertions = Vec::new();
+        walker.walk(body, Ctx::default(), &mut assertions);
+
+        let mut early_return = None;
+        for st in named_children(body) {
+            if has_assertion_syntax(st, src) {
+                break;
+            }
+            if st.kind() == "if_statement"
+                && let Some(cons) = st.child_by_field_name("consequence")
+                    && named_children(cons).iter().any(|c| c.kind() == "return_statement") {
+                        early_return = Some(line(st));
+                        break;
+                    }
+        }
+
+        TestCase {
+            file: self.path.to_string(),
+            groups: groups.to_vec(),
+            name,
+            full,
+            line: line(def),
+            header: lang::first_line(def, src),
+            body: self.toks(body),
+            assertions,
+            skip,
+            todo: false,
+            param,
+            param_skips,
+            early_return,
+        }
+    }
+
+    fn body_skip(&self, body: Node) -> Option<String> {
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            match n.kind() {
+                "call" => {
+                    if let Some(f) = n.child_by_field_name("function") {
+                        let f = nospace(text(f, self.src));
+                        if matches!(
+                            f.as_str(),
+                            "pytest.skip" | "pytest.xfail" | "self.skipTest" | "pytest.importorskip"
+                        ) {
+                            return Some(snippet(n, self.src));
+                        }
+                    }
+                }
+                "raise_statement" => {
+                    let t = nospace(text(n, self.src));
+                    if t.starts_with("raiseSkipTest") || t.contains(".SkipTest") {
+                        return Some(snippet(n, self.src));
+                    }
+                }
+                "function_definition" | "class_definition" => continue,
+                _ => {}
+            }
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        None
+    }
+
+    fn resolve(&self, n: Node<'t>, scope: Option<Node<'t>>) -> Node<'t> {
+        if n.kind() != "identifier" {
+            return n;
+        }
+        let name = text(n, self.src);
+        if let Some(scope) = scope {
+            let mut stack = vec![scope];
+            while let Some(s) = stack.pop() {
+                if s.kind() == "assignment"
+                    && s.child_by_field_name("left").is_some_and(|l| text(l, self.src) == name)
+                    && let Some(r) = s.child_by_field_name("right") {
+                        return r;
+                    }
+                if s.kind() == "function_definition" && s != scope {
+                    continue;
+                }
+                let mut c = s.walk();
+                for ch in s.children(&mut c) {
+                    stack.push(ch);
+                }
+            }
+        }
+        self.assigns.get(name).copied().unwrap_or(n)
+    }
+
+    fn rows(&self, table: Node, n_names: usize) -> Option<Vec<Row>> {
+        let table = unparen(table);
+        if !matches!(table.kind(), "list" | "tuple" | "set") {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for el in named_children(table) {
+            if el.kind() == "comment" {
+                continue;
+            }
+            let is_param = el.kind() == "call"
+                && el.child_by_field_name("function").is_some_and(|f| nospace(text(f, self.src)).ends_with("param"));
+            let vals: Vec<Node> = if is_param {
+                split_args(el, self.src).0
+            } else if n_names > 1 && matches!(el.kind(), "tuple" | "list") {
+                named_children(el).into_iter().filter(|c| c.kind() != "comment").collect()
+            } else if n_names == 1 {
+                vec![el]
+            } else {
+                return None;
+            };
+            if n_names == 1 && is_param {
+                rows.push(Row::Positional(vals.first().map(|v| vec![self.toks(*v)]).unwrap_or_default()));
+            } else {
+                rows.push(Row::Positional(vals.iter().map(|v| self.toks(*v)).collect()));
+            }
+        }
+        Some(rows)
+    }
+
+    fn parametrize(&self, decorators: &[Node<'t>]) -> (Option<Param>, usize) {
+        let mut names = Vec::new();
+        let mut table = Vec::new();
+        let mut rows = None;
+        let mut count = 0;
+        let mut skips = 0;
+        for d in decorators {
+            let Some(expr) = named_children(*d).into_iter().next() else { continue };
+            if expr.kind() != "call" {
+                continue;
+            }
+            let Some(f) = expr.child_by_field_name("function") else { continue };
+            if !nospace(text(f, self.src)).ends_with("mark.parametrize") {
+                continue;
+            }
+            let (pos, kw) = split_args(expr, self.src);
+            let argnames = pos.first().copied().or_else(|| kw.iter().find(|(k, _)| k == "argnames").map(|(_, v)| *v));
+            let argvalues = pos.get(1).copied().or_else(|| kw.iter().find(|(k, _)| k == "argvalues").map(|(_, v)| *v));
+            let (Some(an), Some(av)) = (argnames, argvalues) else { continue };
+            let mut these = Vec::new();
+            if an.kind() == "string" {
+                let raw = lang::tokens(an, self.src, LANG).concat();
+                let raw = raw.trim_start_matches("S:");
+                these.extend(raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+            } else {
+                for s in named_children(an) {
+                    if s.kind() == "string" {
+                        let t = lang::tokens(s, self.src, LANG).concat();
+                        these.push(t.trim_start_matches("S:").to_string());
+                    }
+                }
+            }
+            let av = self.resolve(av, None);
+            let t = nospace(text(av, self.src));
+            skips += t.matches("marks=").filter(|_| true).count().min(
+                t.matches("mark.skip").count() + t.matches("mark.xfail").count(),
+            );
+            table.extend(self.toks(av));
+            if count == 0 {
+                rows = self.rows(av, these.len());
+            } else {
+                rows = None;
+            }
+            names.extend(these);
+            count += 1;
+        }
+        if count == 0 {
+            return (None, 0);
+        }
+        (Some(Param { names, rows, table }), skips)
+    }
+
+    fn loop_param(&self, body: Node<'t>) -> Option<Param> {
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "for_statement" {
+                let block = n.child_by_field_name("body");
+                if block.is_some_and(|b| has_assertion_syntax(b, self.src)) {
+                    let left = n.child_by_field_name("left")?;
+                    let right = n.child_by_field_name("right")?;
+                    let mut names = Vec::new();
+                    let mut st = vec![left];
+                    while let Some(x) = st.pop() {
+                        if x.kind() == "identifier" {
+                            names.push(text(x, self.src).to_string());
+                        }
+                        let mut c = x.walk();
+                        for ch in x.children(&mut c) {
+                            st.push(ch);
+                        }
+                    }
+                    names.reverse();
+                    let table = self.resolve(right, Some(body));
+                    let rows = self.rows(table, names.len());
+                    return Some(Param { names, rows, table: self.toks(table) });
+                }
+            }
+            if matches!(n.kind(), "function_definition" | "class_definition") && n != body {
+                continue;
+            }
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        None
+    }
+
+    /// Build an assertion. For symmetric checks the literal side becomes `expected`.
+    fn mk(&self, family: &str, level: u8, subject: Option<Node>, expected: &[Node], symmetric: bool, at: Node) -> Assertion {
+        let (mut s, mut e) = (subject, expected.to_vec());
+        if symmetric && e.len() == 1
+            && let Some(sn) = s
+                && is_literal(sn) && !is_literal(e[0]) {
+                    let other = e[0];
+                    e[0] = sn;
+                    s = Some(other);
+                }
+        let mut a = Assertion {
+            family: family.to_string(),
+            level,
+            subject: s.map(|n| self.toks(n)).unwrap_or_default(),
+            expected: self.toks_list(&e),
+            symmetric,
+            note: None,
+            text: snippet(at, self.src),
+            line: line(at),
+        };
+        if family == "eq" || family == "not_eq" {
+            if !a.subject.is_empty() && a.subject == a.expected {
+                a.level = 0;
+                a.note = Some("compares a value with itself".into());
+            } else if let (Some(sn), Some(en)) = (s, e.first())
+                && is_literal(sn) && is_literal(*en) {
+                    a.level = 0;
+                    a.note = Some("compares two constants".into());
+                }
+            if family == "eq" && a.level > 2
+                && let Some(sn) = s {
+                    let sn = unparen(sn);
+                    if sn.kind() == "call" {
+                        let f = sn.child_by_field_name("function").map(|f| text(f, self.src)).unwrap_or("");
+                        if matches!(f, "len" | "type" | "bool") {
+                            a.level = 2;
+                            a.note = Some(format!("checks only {f}() of the value"));
+                        }
+                    }
+                }
+        }
+        a
+    }
+
+    fn constant(&self, n: Node, at: Node, negate: bool) -> Assertion {
+        let truthy = literal_truthy(n, self.src) != negate;
+        let mut a = self.mk(if truthy { "always" } else { "fail" }, if truthy { 0 } else { 3 }, Some(n), &[], false, at);
+        if truthy {
+            a.note = Some("always true".into());
+        }
+        a
+    }
+
+    /// The checks inside one `assert <cond>` statement.
+    fn condition(&self, cond: Node, at: Node) -> Vec<Assertion> {
+        let cond = unparen(cond);
+        let src = self.src;
+        match cond.kind() {
+            "boolean_operator" => {
+                let op = cond.child_by_field_name("operator").map(|o| text(o, src)).unwrap_or("");
+                let l = cond.child_by_field_name("left");
+                let r = cond.child_by_field_name("right");
+                if op == "and" {
+                    let mut v = Vec::new();
+                    for side in [l, r].into_iter().flatten() {
+                        v.extend(self.condition(side, at));
+                    }
+                    return v;
+                }
+                let always = [l, r].into_iter().flatten().any(|s| is_literal(unparen(s)) && literal_truthy(unparen(s), src));
+                if always {
+                    let mut a = self.mk("always", 0, Some(cond), &[], false, at);
+                    a.note = Some("`or` with a true constant is always true".into());
+                    return vec![a];
+                }
+                vec![self.mk("truthy", 1, Some(cond), &[], false, at)]
+            }
+            "not_operator" => {
+                let arg = cond.child_by_field_name("argument").map(unparen).unwrap_or(cond);
+                if is_literal(arg) {
+                    return vec![self.constant(arg, at, true)];
+                }
+                vec![self.mk("falsy", 1, Some(arg), &[], false, at)]
+            }
+            "comparison_operator" => self.comparison(cond, at),
+            "call" => {
+                let f = cond.child_by_field_name("function").map(|f| nospace(text(f, src))).unwrap_or_default();
+                let (pos, _) = split_args(cond, src);
+                match f.as_str() {
+                    "isinstance" => vec![self.mk("instance", 2, pos.first().copied(), &pos[1.min(pos.len())..], false, at)],
+                    "re.match" | "re.search" | "re.fullmatch" if pos.len() >= 2 => {
+                        vec![self.mk("match", 2, Some(pos[1]), &pos[..1], false, at)]
+                    }
+                    "all" | "any" => vec![self.mk(&f, 2, Some(cond), &[], false, at)],
+                    _ if f.ends_with(".startswith") || f.ends_with(".endswith") => {
+                        let obj = cond
+                            .child_by_field_name("function")
+                            .and_then(|fx| fx.child_by_field_name("object"));
+                        vec![self.mk("match", 2, obj, &pos, false, at)]
+                    }
+                    _ => vec![self.mk("truthy", 1, Some(cond), &[], false, at)],
+                }
+            }
+            "tuple" if !named_children(cond).is_empty() => {
+                let mut a = self.mk("always", 0, Some(cond), &[], false, at);
+                a.note = Some("a non-empty tuple is always true".into());
+                vec![a]
+            }
+            _ if is_literal(cond) => vec![self.constant(cond, at, false)],
+            _ => vec![self.mk("truthy", 1, Some(cond), &[], false, at)],
+        }
+    }
+
+    fn comparison(&self, cond: Node, at: Node) -> Vec<Assertion> {
+        let src = self.src;
+        let mut operands = Vec::new();
+        let mut ops = Vec::new();
+        for ch in lang::children(cond) {
+            let k = ch.kind();
+            if matches!(k, "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "not in" | "is" | "is not" | "<>") {
+                ops.push(k.to_string());
+            } else if ch.is_named() && k != "comment" {
+                operands.push(ch);
+            }
+        }
+        if operands.len() < 2 || ops.is_empty() {
+            return vec![self.mk("truthy", 1, Some(cond), &[], false, at)];
+        }
+        let (l, r) = (operands[0], operands[1]);
+        let is_approx = |n: Node| {
+            let n = unparen(n);
+            n.kind() == "call"
+                && n.child_by_field_name("function")
+                    .is_some_and(|f| matches!(nospace(text(f, src)).as_str(), "pytest.approx" | "approx"))
+        };
+        let a = match ops[0].as_str() {
+            "==" => {
+                if is_approx(r) || is_approx(l) {
+                    let (subj, ap) = if is_approx(r) { (l, r) } else { (r, l) };
+                    let (pos, kw) = split_args(unparen(ap), src);
+                    let mut exp: Vec<Node> = pos;
+                    exp.extend(kw.iter().map(|(_, v)| *v));
+                    self.mk("close", 3, Some(subj), &exp, false, at)
+                } else {
+                    self.mk("eq", 3, Some(l), &[r], true, at)
+                }
+            }
+            "!=" | "<>" => self.mk("not_eq", 1, Some(l), &[r], true, at),
+            "is" => {
+                if unparen(r).kind() == "none" {
+                    self.mk("none", 3, Some(l), &[], false, at)
+                } else {
+                    self.mk("eq", 3, Some(l), &[r], true, at)
+                }
+            }
+            "is not" => {
+                if unparen(r).kind() == "none" {
+                    if is_literal(l) {
+                        self.constant(l, at, false)
+                    } else {
+                        self.mk("not_none", 1, Some(l), &[], false, at)
+                    }
+                } else {
+                    self.mk("not_eq", 1, Some(l), &[r], true, at)
+                }
+            }
+            "in" => self.mk("contains", 2, Some(r), &[l], false, at),
+            "not in" => self.mk("not_contains", 1, Some(r), &[l], false, at),
+            op => {
+                let fam = match op {
+                    "<" => "lt",
+                    "<=" => "le",
+                    ">" => "gt",
+                    _ => "ge",
+                };
+                self.mk(fam, 2, Some(l), &[r], false, at)
+            }
+        };
+        vec![a]
+    }
+
+    /// Exception checks: `pytest.raises`, `self.assertRaises` and friends.
+    fn raises(&self, call: Node, subject: Vec<String>, at: Node) -> Option<Assertion> {
+        let f = nospace(text(call.child_by_field_name("function")?, self.src));
+        let short = f.trim_start_matches("self.").trim_start_matches("pytest.");
+        let (regex_variant, base) = match short {
+            "raises" | "assertRaises" => (false, "raises"),
+            "assertRaisesRegex" | "assertRaisesRegexp" => (true, "raises"),
+            "warns" | "assertWarns" => (false, "warns"),
+            "assertWarnsRegex" => (true, "warns"),
+            "assertLogs" => (false, "logs"),
+            _ => return None,
+        };
+        let (pos, kw) = split_args(call, self.src);
+        let exc = pos.first().copied();
+        let exc_text = exc.map(|e| nospace(text(e, self.src))).unwrap_or_default();
+        let broad = matches!(exc_text.as_str(), "Exception" | "BaseException" | "builtins.Exception" | "object" | "");
+        let has_match = regex_variant || kw.iter().any(|(k, _)| k == "match" || k == "expected_regex");
+        let level = if base == "logs" {
+            2
+        } else {
+            match (broad, has_match) {
+                (false, true) => 3,
+                (false, false) | (true, true) => 2,
+                (true, false) => 1,
+            }
+        };
+        let mut expected: Vec<Node> = exc.into_iter().collect();
+        if regex_variant {
+            expected.extend(pos.get(1).copied());
+        }
+        expected.extend(kw.iter().filter(|(k, _)| k == "match" || k == "expected_regex").map(|(_, v)| *v));
+        let mut a = self.mk(base, level, None, &expected, false, at);
+        a.subject = subject;
+        Some(a)
+    }
+}
+
+struct Walker<'w, 'a, 't> {
+    py: &'w Py<'a, 't>,
+    methods: &'w HashMap<String, (Vec<String>, Node<'t>)>,
+    test_body: Node<'t>,
+}
+
+impl<'w, 'a, 't> Walker<'w, 'a, 't> {
+    fn src(&self) -> &'a str {
+        self.py.src
+    }
+
+    fn walk(&self, node: Node<'t>, ctx: Ctx, out: &mut Vec<Assertion>) {
+        let src = self.src();
+        match node.kind() {
+            "assert_statement" => {
+                if let Some(cond) = named_children(node).into_iter().find(|c| c.kind() != "comment") {
+                    for mut a in self.py.condition(cond, node) {
+                        a.apply_ctx(&ctx);
+                        out.push(a);
+                    }
+                }
+            }
+            "block" | "module" => {
+                let mut c = ctx;
+                for st in named_children(node) {
+                    self.walk(st, c, out);
+                    if matches!(st.kind(), "return_statement" | "raise_statement") {
+                        c.unreachable = true;
+                    }
+                }
+            }
+            "if_statement" => {
+                let cond = node.child_by_field_name("condition");
+                let (f, t) = cond.map(|c| self.const_bool(c)).unwrap_or((false, false));
+                if let Some(cons) = node.child_by_field_name("consequence") {
+                    self.walk(cons, Ctx { dead: ctx.dead || f, ..ctx }, out);
+                }
+                for alt in named_children(node) {
+                    if matches!(alt.kind(), "elif_clause" | "else_clause") {
+                        self.walk(alt, Ctx { dead: ctx.dead || t, ..ctx }, out);
+                    }
+                }
+            }
+            "try_statement" => {
+                let parts = named_children(node);
+                let swallow = parts.iter().any(|p| {
+                    p.kind() == "except_clause"
+                        && self.catches_assertion(*p)
+                        && !contains_kind(*p, &["raise_statement"])
+                        && !self.handler_checks(*p)
+                });
+                for p in parts {
+                    if p.kind() == "block" {
+                        self.walk(p, Ctx { swallow: ctx.swallow || swallow, ..ctx }, out);
+                    } else {
+                        self.walk(p, ctx, out);
+                    }
+                }
+            }
+            "with_statement" => {
+                let block = node.child_by_field_name("body");
+                let block_toks = block.map(|b| self.py.toks(b)).unwrap_or_default();
+                let mut inner = ctx;
+                let mut items = Vec::new();
+                let mut st = vec![node];
+                while let Some(n) = st.pop() {
+                    if n.kind() == "with_item" {
+                        if let Some(v) = n.child_by_field_name("value") {
+                            items.push(v);
+                        }
+                        continue;
+                    }
+                    if n.kind() == "block" {
+                        continue;
+                    }
+                    let mut c = n.walk();
+                    for ch in n.children(&mut c) {
+                        st.push(ch);
+                    }
+                }
+                for v in items {
+                    let v = if v.kind() == "as_pattern" { named_children(v).into_iter().next().unwrap_or(v) } else { v };
+                    if v.kind() != "call" {
+                        continue;
+                    }
+                    if let Some(mut a) = self.py.raises(v, block_toks.clone(), v) {
+                        a.apply_ctx(&ctx);
+                        out.push(a);
+                        continue;
+                    }
+                    let f = v.child_by_field_name("function").map(|f| nospace(text(f, src))).unwrap_or_default();
+                    if f.ends_with("suppress") {
+                        let t = nospace(text(v, src));
+                        if t.contains("AssertionError") || t.contains("(Exception") || t.contains("BaseException") {
+                            inner.swallow = true;
+                        }
+                    }
+                }
+                if let Some(b) = block {
+                    self.walk(b, inner, out);
+                }
+            }
+            "raise_statement" => {
+                let t = nospace(text(node, src));
+                if t.starts_with("raiseAssertionError") || t.starts_with("raisepytest.fail") {
+                    let mut a = self.py.mk("fail", 3, None, &[], false, node);
+                    a.expected = self.py.toks(node);
+                    a.apply_ctx(&ctx);
+                    out.push(a);
+                }
+            }
+            "expression_statement" => {
+                for ch in named_children(node) {
+                    self.expr(ch, ctx, out);
+                }
+            }
+            "function_definition" => {
+                let name = field_text(node, "name", src);
+                let body = node.child_by_field_name("body");
+                let calls = self.call_count(&name);
+                if let Some(b) = body {
+                    self.walk(b, Ctx { uncalled: ctx.uncalled || calls == 0, ..ctx }, out);
+                }
+            }
+            "decorated_definition" => {
+                if let Some(d) = node.child_by_field_name("definition") {
+                    self.walk(d, ctx, out);
+                }
+            }
+            "class_definition" | "comment" => {}
+            _ => {
+                for ch in named_children(node) {
+                    self.walk(ch, ctx, out);
+                }
+            }
+        }
+    }
+
+    fn expr(&self, node: Node<'t>, ctx: Ctx, out: &mut Vec<Assertion>) {
+        match node.kind() {
+            "call" => {
+                if let Some(v) = self.call(node, ctx) {
+                    out.extend(v);
+                    return;
+                }
+                for ch in named_children(node) {
+                    self.expr(ch, ctx, out);
+                }
+            }
+            "lambda" | "string" | "identifier" => {}
+            _ => {
+                for ch in named_children(node) {
+                    self.expr(ch, ctx, out);
+                }
+            }
+        }
+    }
+
+    fn call_count(&self, name: &str) -> usize {
+        let toks = self.py.toks(self.test_body);
+        let n = toks.windows(2).filter(|w| w[0] == name && w[1] == "(").count();
+        // The `def name(` itself is one of them.
+        n.saturating_sub(1) + toks.windows(1).filter(|w| w[0] == name).count().saturating_sub(n.max(1)).min(1)
+    }
+
+    fn const_bool(&self, cond: Node) -> (bool, bool) {
+        let c = unparen(cond);
+        if is_literal(c) {
+            let t = literal_truthy(c, self.src());
+            return (!t, t);
+        }
+        (false, false)
+    }
+
+    fn catches_assertion(&self, clause: Node) -> bool {
+        let src = self.src();
+        let types: Vec<Node> = named_children(clause).into_iter().filter(|c| c.kind() != "block" && c.kind() != "comment").collect();
+        if types.is_empty() {
+            return true;
+        }
+        types.iter().any(|t| {
+            let s = nospace(text(*t, src));
+            ["AssertionError", "Exception", "BaseException"].iter().any(|n| {
+                s.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == *n)
+            })
+        })
+    }
+
+    fn handler_checks(&self, clause: Node) -> bool {
+        let mut v = Vec::new();
+        for ch in named_children(clause) {
+            if ch.kind() == "block" {
+                self.walk(ch, Ctx::default(), &mut v);
+            }
+        }
+        !v.is_empty()
+    }
+
+    fn inline(&self, name: &str, h: Helper<'t>, call: Node<'t>, ctx: Ctx) -> Option<Vec<Assertion>> {
+        if ctx.depth >= 3 {
+            return None;
+        }
+        let (pos, _) = split_args(call, self.src());
+        let mut inner = Vec::new();
+        let sub = Walker { py: self.py, methods: self.methods, test_body: h.body };
+        sub.walk(h.body, Ctx { depth: ctx.depth + 1, ..Ctx::default() }, &mut inner);
+        if inner.is_empty() {
+            return None;
+        }
+        let binds: Vec<(String, Vec<String>)> =
+            h.params.iter().zip(pos.iter()).map(|(p, a)| (p.clone(), self.py.toks(*a))).collect();
+        for a in &mut inner {
+            a.subject = substitute(&a.subject, &binds);
+            a.expected = substitute(&a.expected, &binds);
+            a.text = format!("{} (in {name})", a.text);
+            a.line = line(call);
+            a.apply_ctx(&ctx);
+        }
+        Some(inner)
+    }
+
+    fn call(&self, call: Node<'t>, ctx: Ctx) -> Option<Vec<Assertion>> {
+        let src = self.src();
+        let py = self.py;
+        let func = call.child_by_field_name("function")?;
+        let ftext = nospace(text(func, src));
+        let (pos, kw) = split_args(call, src);
+        let one = |mut a: Assertion| {
+            a.apply_ctx(&ctx);
+            Some(vec![a])
+        };
+        if func.kind() == "attribute" {
+            let obj = func.child_by_field_name("object")?;
+            let attr = field_text(func, "attribute", src);
+            let obj_t = text(obj, src);
+            if obj_t == "self" || obj_t == "cls" {
+                if let Some((params, body)) = self.methods.get(&attr) {
+                    let h = Helper { params, body: *body };
+                    if let Some(v) = self.inline(&attr, h, call, ctx) {
+                        return Some(v);
+                    }
+                }
+                if attr.starts_with("assert") || attr == "fail" || attr.starts_with("fail") {
+                    return one(self.unittest(&attr, &pos, &kw, call));
+                }
+                return None;
+            }
+            if let Some(a) = py.raises(call, self.callable_subject(&pos), call) {
+                return one(a);
+            }
+            if ftext == "pytest.fail" {
+                let mut a = py.mk("fail", 3, None, &pos, false, call);
+                a.apply_ctx(&ctx);
+                return Some(vec![a]);
+            }
+            if attr.starts_with("assert_") || attr.starts_with("assert") && attr.len() > 6 && obj_t != "self" {
+                let fam_level = match attr.as_str() {
+                    "assert_called_with" | "assert_called_once_with" | "assert_any_call" | "assert_has_calls"
+                    | "assert_awaited_with" | "assert_awaited_once_with" | "assert_any_await" | "assert_has_awaits" => {
+                        Some(("called_with", 3))
+                    }
+                    "assert_called_once" | "assert_awaited_once" | "assert_not_called" | "assert_not_awaited" => {
+                        Some(("called_times", 2))
+                    }
+                    "assert_called" | "assert_awaited" => Some(("called", 1)),
+                    _ => None,
+                };
+                if let Some((fam, level)) = fam_level {
+                    let mut exp = pos.clone();
+                    exp.extend(kw.iter().map(|(_, v)| *v));
+                    return one(py.mk(fam, level, Some(obj), &exp, false, call));
+                }
+                if attr.contains("equal") && pos.len() >= 2 {
+                    return one(py.mk("eq", 3, Some(pos[0]), &pos[1..2], true, call));
+                }
+                return one(py.mk(&attr, 2, pos.first().copied(), pos.get(1..).unwrap_or(&[]), false, call));
+            }
+            return None;
+        }
+        if func.kind() == "identifier" {
+            if let Some((params, body)) = py.helpers.get(&ftext) {
+                let h = Helper { params, body: *body };
+                if let Some(v) = self.inline(&ftext, h, call, ctx) {
+                    return Some(v);
+                }
+                return None;
+            }
+            if let Some(a) = py.raises(call, self.callable_subject(&pos), call) {
+                return one(a);
+            }
+            let lower = ftext.to_ascii_lowercase();
+            if lower.starts_with("assert") {
+                if lower.contains("equal") && pos.len() >= 2 {
+                    return one(py.mk("eq", 3, Some(pos[0]), &pos[1..2], true, call));
+                }
+                return one(py.mk(&ftext, 2, pos.first().copied(), pos.get(1..).unwrap_or(&[]), false, call));
+            }
+            if ["check_", "verify_", "expect_", "ensure_"].iter().any(|p| lower.starts_with(p)) {
+                return one(py.mk(&ftext, 2, None, &pos, false, call));
+            }
+        }
+        None
+    }
+
+    fn callable_subject(&self, pos: &[Node]) -> Vec<String> {
+        self.py.toks_list(pos.get(1..).unwrap_or(&[]))
+    }
+
+    fn unittest(&self, attr: &str, pos: &[Node], kw: &[(String, Node)], call: Node) -> Assertion {
+        let py = self.py;
+        let a0 = pos.first().copied();
+        let rest = |from: usize| -> Vec<Node> { pos.get(from..from + 1).map(|s| s.to_vec()).unwrap_or_default() };
+        match attr {
+            "assertEqual" | "assertEquals" | "failUnlessEqual" | "assertListEqual" | "assertTupleEqual"
+            | "assertDictEqual" | "assertSetEqual" | "assertSequenceEqual" | "assertMultiLineEqual"
+            | "assertCountEqual" | "assertItemsEqual" | "assertIs" => py.mk("eq", 3, a0, &rest(1), true, call),
+            "assertAlmostEqual" | "assertAlmostEquals" | "failUnlessAlmostEqual" => {
+                let mut exp = rest(1);
+                exp.extend(pos.get(2..).unwrap_or(&[]).iter().copied());
+                exp.extend(kw.iter().filter(|(k, _)| k == "places" || k == "delta").map(|(_, v)| *v));
+                py.mk("close", 3, a0, &exp, false, call)
+            }
+            "assertIsNone" => py.mk("none", 3, a0, &[], false, call),
+            "assertIsNotNone" => match a0 {
+                Some(n) if is_literal(n) => py.constant(n, call, false),
+                _ => py.mk("not_none", 1, a0, &[], false, call),
+            },
+            "assertTrue" | "assert_" | "failUnless" => match a0 {
+                Some(n) if is_literal(n) => py.constant(n, call, false),
+                _ => py.mk("truthy", 1, a0, &[], false, call),
+            },
+            "assertFalse" | "failIf" => match a0 {
+                Some(n) if is_literal(n) => py.constant(n, call, true),
+                _ => py.mk("falsy", 1, a0, &[], false, call),
+            },
+            "assertNotEqual" | "assertNotEquals" | "assertIsNot" | "failIfEqual" | "assertNotAlmostEqual" => {
+                py.mk("not_eq", 1, a0, &rest(1), true, call)
+            }
+            "assertIn" => py.mk("contains", 2, pos.get(1).copied(), &pos[..1.min(pos.len())], false, call),
+            "assertNotIn" => py.mk("not_contains", 1, pos.get(1).copied(), &pos[..1.min(pos.len())], false, call),
+            "assertGreater" => py.mk("gt", 2, a0, &rest(1), false, call),
+            "assertGreaterEqual" => py.mk("ge", 2, a0, &rest(1), false, call),
+            "assertLess" => py.mk("lt", 2, a0, &rest(1), false, call),
+            "assertLessEqual" => py.mk("le", 2, a0, &rest(1), false, call),
+            "assertRegex" | "assertRegexpMatches" => py.mk("match", 2, a0, &rest(1), false, call),
+            "assertNotRegex" | "assertNotRegexpMatches" => py.mk("not_match", 1, a0, &rest(1), false, call),
+            "assertIsInstance" => py.mk("instance", 2, a0, &rest(1), false, call),
+            "assertNotIsInstance" => py.mk("not_instance", 1, a0, &rest(1), false, call),
+            "assertDictContainsSubset" => py.mk("partial", 2, pos.get(1).copied(), &pos[..1.min(pos.len())], false, call),
+            "fail" => py.mk("fail", 3, None, pos, false, call),
+            _ => {
+                if let Some(a) = py.raises(call, self.callable_subject(pos), call) {
+                    return a;
+                }
+                py.mk(attr, 2, a0, pos.get(1..).unwrap_or(&[]), false, call)
+            }
+        }
+    }
+}
+
+pub fn substitute(toks: &[String], binds: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut out = Vec::with_capacity(toks.len());
+    for t in toks {
+        match binds.iter().find(|(p, _)| p == t) {
+            Some((_, v)) => out.extend(v.iter().cloned()),
+            None => out.push(t.clone()),
+        }
+    }
+    out
+}

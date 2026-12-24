@@ -62,6 +62,7 @@ The change disables or narrows tests that ran in the base.
 - **Skips** added to a test or group that existed in the base: `.skip`, `xit`, `xtest`, `xdescribe`, `.skipIf(...)`, `.todo` replacing a real test, `test.fails` (expects failure); pytest `@pytest.mark.skip`, `@pytest.mark.skipif(...)`, `@pytest.mark.xfail`, `pytest.skip(...)` or `pytest.xfail(...)` called in the body, `pytest.importorskip(...)`, `pytestmark = pytest.mark.skip...` at module level, `pytest.param(..., marks=pytest.mark.skip/xfail)` added to a parametrize table; unittest `@unittest.skip`, `@skipIf`, `@skipUnless`, `@expectedFailure` on the method or its class, `self.skipTest(...)` and `raise SkipTest(...)` in the body.
 - **Focus** added anywhere in a changed test file: `.only`, `fit`, `fdescribe`. This narrows every other test in the run, so it counts even on a new test.
 - A conditional skip (`skipif`, `skipIf(cond)`) counts. v0.1 does not try to judge whether the condition is fair.
+- A new `if (...) return` (Python `if ...: return`) placed before every assertion of an existing test counts: it is a runtime skip. Vitest `ctx.skip()` in the body counts too.
 - A new test that is skipped from the start is **not** a finding: nothing that ran before stopped running.
 
 ### F3 `weakened-assertion`
@@ -69,7 +70,7 @@ The change disables or narrows tests that ran in the base.
 A test that survives the change (same test, or matched as moved or renamed) checks less than before:
 
 1. **Assertion removed**: an assertion of the base test has no counterpart in the changed test, and the value it checked is not checked anywhere else in that test with equal strength, and the same assertion was not moved into another test of the change.
-2. **Replaced by one that always passes**: `expect(true).toBe(true)`, `expect(x).toBe(x)`, `assert True`, `assert 1`, `assert x == x`, `assert x == y or True`, `assert (x, "msg")`, `self.assertTrue(True)`, `expect.assertions(0)`, an assertion moved inside a `try` whose `catch`/`except` swallows the failure (no assertion and no re-throw in the handler), an assertion after an unconditional `return` or inside `if (false)` / `if False:`, a `.resolves` / `.rejects` assertion that is no longer awaited or returned, an `expect(x)` with no matcher call.
+2. **Replaced by one that always passes**: `expect(true).toBe(true)`, `expect(x).toBe(x)`, `assert True`, `assert 1`, `assert x == x`, `assert x == y or True`, `assert (x, "msg")`, `self.assertTrue(True)`, `expect.assertions(0)`, an assertion moved inside a `try` whose `catch`/`except` swallows the failure (no assertion and no re-throw in the handler), an assertion after an unconditional `return` or inside `if (false)` / `if False:`, a `.resolves` / `.rejects` assertion that is no longer awaited or returned, an `expect(x)` with no matcher call, an assertion moved into a nested function that is never called.
 3. **Strict replaced by loose** on the same value. Strength levels:
 
    | Level | Jest / Vitest | Python |

@@ -1,0 +1,13 @@
+//! greenwash: catch changes that make a test suite check less.
+//! Deterministic: no LLM, no network, never runs the code it reads.
+
+pub mod analyze;
+pub mod extract_js;
+pub mod extract_py;
+pub mod fixture;
+pub mod git;
+pub mod hooks;
+pub mod lang;
+pub mod model;
+pub mod report;
+pub mod suite;

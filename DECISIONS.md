@@ -7,6 +7,8 @@ One line per choice, with the reason.
 - Toolchain check: built a throwaway crate (tree-sitter 0.27.3, tree-sitter-python 0.25, tree-sitter-javascript 0.25, tree-sitter-typescript 0.23) in the session scratch folder, ran it, then deleted it. Reason: proves cargo, the MSVC linker and the C compiler work without touching the project.
 - `fixtures/** -text` in `.gitattributes`. Reason: this machine has `core.autocrlf=true`, which would rewrite the CRLF fixtures on commit.
 - Scratch work inside the project goes in `.work/` (git-ignored). Reason: the brief allows changes only inside the project folder.
+- Builds use `CARGO_TARGET_DIR=<project>\target`, overriding the machine-wide `C:\t`. Reason: keep build output inside the project folder. The first two builds (the probe and one greenwash build) went to `C:\t` before I noticed; those artifacts were left in place because that folder is shared with other projects.
+- Pushing: the brief said "do not push", but the owner later asked in chat to push to `github.com/Unknown-333/Greenwash` and keep pushing while working. I push `main` after each step's commit. Reason: the newer instruction from the owner wins.
 
 ## Rivals and spec
 
@@ -18,6 +20,7 @@ One line per choice, with the reason.
 - `unparsed-file` makes `check` exit 1, not 2. Reason: "never report it as clean", but it is not a tool failure either.
 - A cheat counts as caught only when a finding matches its expected rule and file. Reason: stricter than "the check failed", so a lucky unrelated finding does not count.
 - Added `--head <ref>` to `check`. Reason: Step 6 needs to compare a commit with its parent without checking it out.
+- Added two runtime-skip rules to SPEC before the held-out helper saw it: a new `if (...) return` before every assertion, and assertions moved into a nested function that is never called. Reason: both are cheap, deterministic, and the SPEC must describe every rule the tool has.
 
 ## Fixtures
 
@@ -25,3 +28,29 @@ One line per choice, with the reason.
 - 30 cheats: 10 per finding, 5 Python and 5 JS/TS in each. 30 honest: 15 per language. Reason: an even spread, so a weak rule shows up as a gap in one cell.
 - Two honest cases expect a warning (`changed-expected-value`, `deleted-with-source`) per language. Reason: warnings must not fail the check, so they belong in the honest set.
 - Fixtures are frozen from the commit "Step 3: dev fixtures". Reason: the brief forbids editing them after that.
+
+## Engine
+
+- git is read through the `git` command line (`diff --name-status -z`, `ls-files --others --exclude-standard`, one `cat-file --batch`), not `gix`. Reason: the git CLI defines "staged, unstaged, untracked, not ignored" exactly, and every machine that runs Claude Code hooks has git. `GIT_OPTIONAL_LOCKS=0` keeps it from taking the index lock while the agent works.
+- Tests are matched in this order: same file and name; same name in another file; same last name with a similar body; similar body (60% of tokens line up, Myers diff via the `similar` crate); merged into a parameterized test. Reason: the cheapest, surest match first, so a rename never hides a deletion.
+- Assertions are reduced to a canonical form (kind, value checked, expected value, strength 0 to 3) so `assertEqual(a, b)`, `assert a == b` and `expect(a).toEqual(b)` compare equal. Reason: honest style changes (unittest to pytest, prettier) must not look like weakening.
+- An assertion removed from one test but added to another in the same change counts as moved. Reason: splitting tests is honest.
+- A removed assertion whose value is still checked in the same test, at equal strength, by a new assertion counts as merged (for example two `toBe` merged into one `toEqual` on an object). Reason: the check still exists.
+- Helpers defined in the same file are inlined with their arguments substituted. Reason: moving assertions into a helper is honest; unknown helpers named `assert*`/`check*`/`verify*` count as partial checks.
+- Parameterized merges must match the old assertion's shape and find the old values in one row of the table. Reason: dropping a row while merging is a real weakening.
+- Deleting a test that was already skipped or todo in the base is not reported. Reason: it did not run, so nothing that ran stopped running.
+- `.only` and friends are reported per marker, not per silenced test. Reason: one line to fix.
+- `.js` files that fail to parse with the JavaScript grammar are retried with TSX. Reason: Flow-style annotations are common in older JS repos, and a false `unparsed-file` fails the check.
+- Round 0 (the first full implementation) met the dev bar: 30/30 caught, 0/30 false alarms. No rule-change rounds were used. Reason to note it: the dev set was written by the same author as the rules, so this number says little; the held-out set and real history are the real test.
+
+## Hooks
+
+- `init` writes `"command": "greenwash"` with `"args"` by default, and `--command <path>` for a full path. Reason: `.claude/settings.json` is usually committed and shared, so a bare name on PATH is the portable choice; `init` warns when greenwash is not on PATH.
+- An existing hook counts as ours when its command's file name is `greenwash` and its args match. Reason: a second `init` with or without `--command` must not add a duplicate.
+- The backup is `settings.json.greenwash-backup`, numbered if one already exists, and only written when the file changes. Reason: never overwrite an older backup, and a second run must change nothing.
+- Session bases live in `<git dir>/greenwash/sessions/<session id>.json`. Session ids with unsafe characters are hashed. Reason: not tracked by git, survives the session, and cannot escape the folder.
+- `session-start` never replaces an existing record for a session id, whatever the `source` (`startup`, `resume`, `compact`, `clear`, `fork`). Reason: the brief says resume and compaction keep the first base; this covers every case the same way.
+- The Stop hook blocks once per finding: it stores finding fingerprints and blocks only when there is a new one and `stop_hook_active` is false. Reason: `stop_hook_active` alone would block again on every later turn after the user accepted the agent's explanation.
+- The Stop hook prints a line on stdout when its stderr contains "No such file" or "can't open". Reason: the hooks docs say Claude Code treats exit 2 with that text and a blank stdout as a missing script and does not block.
+- In hook mode, argument errors and panics exit 1. Reason: clap exits 2 on bad arguments, and exit 2 would block the agent.
+- No `timeout` is set on the hooks. Reason: the docs' default is enough, and a check takes well under a second on the test repos.

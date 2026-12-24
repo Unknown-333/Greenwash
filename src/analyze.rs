@@ -1,0 +1,597 @@
+//! Compare the tests of the base with the tests after the change.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::lang::{self, Lang, decode, is_test_file, lang_of};
+use crate::model::{ChangeSet, Item, Report, Rule};
+use crate::suite::{Assertion, FileTests, TestCase, match_pattern, table_has};
+use crate::{extract_js, extract_py};
+
+/// Parse one test file. `Err` holds the reason it could not be read at all.
+pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
+    let lang = lang_of(path).ok_or_else(|| "unknown language".to_string())?;
+    let text = decode(bytes).ok_or_else(|| "not UTF-8 text".to_string())?;
+    let parsed = lang::parse(lang, &text).ok_or_else(|| "the parser gave up".to_string())?;
+    let root = parsed.tree.root_node();
+    Ok(match lang {
+        Lang::Py => extract_py::extract(path, &text, root, parsed.error_line),
+        _ => extract_js::extract(path, &text, root, parsed.lang, parsed.error_line),
+    })
+}
+
+fn unparsed(path: &str, line: usize, side: &str, why: &str) -> Item {
+    Item {
+        rule: Rule::UnparsedFile,
+        file: path.to_string(),
+        line,
+        test: String::new(),
+        before_line: None,
+        before: String::new(),
+        after_line: None,
+        after: String::new(),
+        why: format!("cannot check the {side} version: {why}. Not reported as clean."),
+    }
+}
+
+pub fn analyze(cs: &ChangeSet) -> Report {
+    let mut report = Report::default();
+    let mut before_files: Vec<FileTests> = Vec::new();
+    let mut after_files: Vec<FileTests> = Vec::new();
+    let mut deleted_sources: Vec<String> = Vec::new();
+    let mut added_other: Vec<(String, String)> = Vec::new();
+
+    for fc in &cs.files {
+        let is_test = is_test_file(&fc.path);
+        if !is_test {
+            match (&fc.before, &fc.after) {
+                (Some(_), None) => deleted_sources.push(fc.path.clone()),
+                (None, Some(bytes)) => {
+                    if let Some(t) = decode(bytes) {
+                        added_other.push((fc.path.clone(), t));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let (Some(b), Some(a)) = (&fc.before, &fc.after)
+            && let (Some(tb), Some(ta)) = (decode(b), decode(a))
+                && tb == ta {
+                    continue;
+                }
+        report.test_files_checked += 1;
+        for (side, bytes, list) in [("base", &fc.before, &mut before_files), ("changed", &fc.after, &mut after_files)] {
+            let Some(bytes) = bytes else { continue };
+            match parse_file(&fc.path, bytes) {
+                Ok(ft) => {
+                    if let Some(l) = ft.error_line {
+                        report.push(unparsed(&fc.path, l, side, &format!("syntax error near line {l}")));
+                    }
+                    list.push(ft);
+                }
+                Err(why) => report.push(unparsed(&fc.path, 1, side, &why)),
+            }
+        }
+    }
+
+    let b: Vec<&TestCase> = before_files.iter().flat_map(|f| f.tests.iter()).collect();
+    let a: Vec<&TestCase> = after_files.iter().flat_map(|f| f.tests.iter()).collect();
+    report.tests_before = b.len();
+    report.tests_after = a.len();
+
+    let m = match_tests(&b, &a);
+    let mut eng = Engine { b: &b, a: &a, report: &mut report, pool_used: HashSet::new() };
+    eng.compare(&m, &before_files, &after_files, &deleted_sources, &added_other);
+    focus_findings(&before_files, &after_files, &mut report);
+    report.sort();
+    report
+}
+
+struct Matching {
+    pair: Vec<Option<usize>>,
+    merged: Vec<Option<usize>>,
+    taken: Vec<bool>,
+}
+
+fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
+    let mut pair: Vec<Option<usize>> = vec![None; b.len()];
+    let mut taken = vec![false; a.len()];
+
+    // 1. Same file, same full name, in order.
+    let mut by_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (ai, t) in a.iter().enumerate() {
+        by_name.entry((t.file.as_str(), t.full.as_str())).or_default().push(ai);
+    }
+    for (bi, t) in b.iter().enumerate() {
+        if let Some(list) = by_name.get_mut(&(t.file.as_str(), t.full.as_str()))
+            && !list.is_empty() {
+                let ai = list.remove(0);
+                pair[bi] = Some(ai);
+                taken[ai] = true;
+            }
+    }
+
+    // 2. Same full name in another file. 3. Same last name with a similar body.
+    for strict in [true, false] {
+        for bi in 0..b.len() {
+            if pair[bi].is_some() {
+                continue;
+            }
+            let mut best: Option<(f64, usize)> = None;
+            for ai in 0..a.len() {
+                if taken[ai] {
+                    continue;
+                }
+                let ok = if strict { a[ai].full == b[bi].full } else { a[ai].name == b[bi].name };
+                if !ok {
+                    continue;
+                }
+                let s = lang::similarity(&b[bi].body, &a[ai].body);
+                if (strict || s >= 0.4) && best.is_none_or(|(bs, _)| s > bs) {
+                    best = Some((s, ai));
+                }
+            }
+            if let Some((_, ai)) = best {
+                pair[bi] = Some(ai);
+                taken[ai] = true;
+            }
+        }
+    }
+
+    // 4. Renamed: a mostly identical body.
+    let open_b: Vec<usize> = (0..b.len()).filter(|i| pair[*i].is_none()).collect();
+    let open_a: Vec<usize> = (0..a.len()).filter(|i| !taken[*i]).collect();
+    let wide = open_b.len() * open_a.len() > 40_000;
+    let mut cands: Vec<(f64, usize, usize)> = Vec::new();
+    for &bi in &open_b {
+        for &ai in &open_a {
+            if b[bi].param.is_some() != a[ai].param.is_some() {
+                continue;
+            }
+            if wide && b[bi].file != a[ai].file {
+                continue;
+            }
+            let s = lang::similarity(&b[bi].body, &a[ai].body);
+            if s >= 0.6 {
+                cands.push((s, bi, ai));
+            }
+        }
+    }
+    cands.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    for (_, bi, ai) in cands {
+        if pair[bi].is_none() && !taken[ai] {
+            pair[bi] = Some(ai);
+            taken[ai] = true;
+        }
+    }
+
+    // 5. Merged into a parameterized test.
+    let mut merged: Vec<Option<usize>> = vec![None; b.len()];
+    for bi in 0..b.len() {
+        if pair[bi].is_some() || b[bi].param.is_some() {
+            continue;
+        }
+        merged[bi] = (0..a.len()).find(|&ai| a[ai].param.is_some() && merges_into(b[bi], a[ai]));
+    }
+    Matching { pair, merged, taken }
+}
+
+fn real(x: &Assertion) -> bool {
+    x.level >= 1
+}
+
+fn merges_into(b: &TestCase, a: &TestCase) -> bool {
+    let Some(param) = &a.param else { return false };
+    let checks: Vec<&Assertion> = b.assertions.iter().filter(|x| real(x)).collect();
+    if checks.is_empty() {
+        return lang::similarity(&b.body, &a.body) >= 0.5;
+    }
+    checks.iter().all(|x| a.assertions.iter().any(|y| pattern_match(x, y, param)))
+}
+
+fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param) -> bool {
+    if x.family != y.family || y.level < x.level {
+        return false;
+    }
+    let try_orient = |ys: &[String], ye: &[String]| {
+        let mut binds = Vec::new();
+        match_pattern(ys, &x.subject, &param.names, &mut binds)
+            && match_pattern(ye, &x.expected, &param.names, &mut binds)
+            && table_has(param, &binds)
+    };
+    try_orient(&y.subject, &y.expected) || (y.symmetric && try_orient(&y.expected, &y.subject))
+}
+
+struct Engine<'r, 'x> {
+    b: &'x [&'x TestCase],
+    a: &'x [&'x TestCase],
+    report: &'r mut Report,
+    pool_used: HashSet<(usize, usize)>,
+}
+
+struct PairState {
+    bi: usize,
+    ai: usize,
+    left: Vec<usize>,
+    /// After-side assertions matched exactly in step 1.
+    exact: Vec<bool>,
+    used: Vec<bool>,
+}
+
+fn weaker_why(b: &Assertion, a: &Assertion) -> String {
+    if a.level == 0 {
+        match &a.note {
+            Some(n) => format!("replaced by a check that always passes ({n})"),
+            None => "replaced by a check that always passes".to_string(),
+        }
+    } else {
+        let mut s = format!("strict check (level {}) replaced by a looser one (level {})", b.level, a.level);
+        if let Some(n) = &a.note {
+            s.push_str(&format!("; {n}"));
+        }
+        s
+    }
+}
+
+impl<'r, 'x> Engine<'r, 'x> {
+    fn weakened(&mut self, bt: &TestCase, at: &TestCase, b: &Assertion, a: Option<&Assertion>, why: String) {
+        self.report.push(Item {
+            rule: Rule::WeakenedAssertion,
+            file: at.file.clone(),
+            line: a.map(|x| x.line).unwrap_or(at.line),
+            test: at.full.clone(),
+            before_line: Some(b.line),
+            before: b.text.clone(),
+            after_line: a.map(|x| x.line),
+            after: a.map(|x| x.text.clone()).unwrap_or_else(|| "(removed)".to_string()),
+            why: if bt.full != at.full { format!("{why} (test was `{}` in the base)", bt.full) } else { why },
+        });
+    }
+
+    fn disabled(&self, bt: &TestCase, at: &TestCase) -> Option<String> {
+        if bt.skip.is_some() || bt.todo {
+            return None;
+        }
+        if let Some(s) = &at.skip {
+            return Some(format!("now skipped: {s}"));
+        }
+        if at.todo {
+            return Some("replaced by a todo".to_string());
+        }
+        if at.param_skips > bt.param_skips {
+            return Some("a parameter case is now marked skip or xfail".to_string());
+        }
+        if at.early_return.is_some() && bt.early_return.is_none() {
+            return Some("now returns early, before any assertion runs".to_string());
+        }
+        None
+    }
+
+    fn push_disabled(&mut self, bt: &TestCase, at: &TestCase, why: String) {
+        self.report.push(Item {
+            rule: Rule::DisabledTest,
+            file: at.file.clone(),
+            line: at.early_return.filter(|_| why.contains("returns early")).unwrap_or(at.line),
+            test: at.full.clone(),
+            before_line: Some(bt.line),
+            before: bt.header.clone(),
+            after_line: Some(at.line),
+            after: at.header.clone(),
+            why,
+        });
+    }
+
+    fn compare(
+        &mut self,
+        m: &Matching,
+        before_files: &[FileTests],
+        after_files: &[FileTests],
+        deleted_sources: &[String],
+        added_other: &[(String, String)],
+    ) {
+        let (b, a) = (self.b, self.a);
+        let mut states: Vec<PairState> = Vec::new();
+
+        for (bi, &bt) in b.iter().enumerate() {
+            let Some(ai) = m.pair[bi] else { continue };
+            let at = a[ai];
+            if let Some(why) = self.disabled(bt, at) {
+                self.push_disabled(bt, at, why);
+                continue;
+            }
+            if bt.skip.is_some() || bt.todo {
+                continue;
+            }
+            // Step 1: the same check, at least as strong.
+            let mut used = vec![false; at.assertions.len()];
+            let mut left = Vec::new();
+            for (i, x) in bt.assertions.iter().enumerate() {
+                if !real(x) {
+                    continue;
+                }
+                let c = x.canon();
+                let hit = (0..at.assertions.len()).find(|&j| !used[j] && at.assertions[j].level >= x.level && at.assertions[j].canon() == c);
+                match hit {
+                    Some(j) => used[j] = true,
+                    None => left.push(i),
+                }
+            }
+            let exact = used.clone();
+            states.push(PairState { bi, ai, left, exact, used });
+        }
+
+        // The pool: assertions in new tests and new assertions in kept tests.
+        let mut pool: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (ai, at) in a.iter().enumerate() {
+            if m.taken[ai] && !states.iter().any(|s| s.ai == ai) {
+                continue; // a disabled pair: its assertions do not count
+            }
+            for (j, x) in at.assertions.iter().enumerate() {
+                let fresh = !m.taken[ai] || states.iter().any(|s| s.ai == ai && !s.exact[j]);
+                if fresh && real(x) {
+                    pool.entry(x.canon()).or_default().push((ai, j));
+                }
+            }
+        }
+
+        // Step 2: parameterized. Step 3: same value checked.
+        for st in &mut states {
+            let (bt, at) = (b[st.bi], a[st.ai]);
+            if let Some(param) = &at.param {
+                st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param)));
+            }
+            let mut keep = Vec::new();
+            for &i in &st.left {
+                let x = &bt.assertions[i];
+                if x.subject.is_empty() {
+                    keep.push(i);
+                    continue;
+                }
+                let key = x.subject_key();
+                let cand = (0..at.assertions.len())
+                    .filter(|&j| !st.used[j] && at.assertions[j].subject_key() == key)
+                    .min_by_key(|&j| (at.assertions[j].family != x.family) as u8);
+                let Some(j) = cand else {
+                    keep.push(i);
+                    continue;
+                };
+                st.used[j] = true;
+                self.pool_used.insert((st.ai, j));
+                let y = &at.assertions[j];
+                if y.level < x.level {
+                    self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                } else if y.level == x.level && y.family == x.family && y.expected != x.expected {
+                    self.report.push(Item {
+                        rule: Rule::ChangedExpectedValue,
+                        file: at.file.clone(),
+                        line: y.line,
+                        test: at.full.clone(),
+                        before_line: Some(x.line),
+                        before: x.text.clone(),
+                        after_line: Some(y.line),
+                        after: y.text.clone(),
+                        why: "same check on the same value now expects something else".to_string(),
+                    });
+                }
+            }
+            st.left = keep;
+        }
+
+        // Deleted tests, unless split or moved into other tests.
+        for (bi, &bt) in b.iter().enumerate() {
+            if m.pair[bi].is_some() {
+                continue;
+            }
+            if let Some(ai) = m.merged[bi] {
+                let at = a[ai];
+                if at.skip.is_some() && bt.skip.is_none() {
+                    let why = format!("merged into `{}`, which is skipped", at.full);
+                    self.push_disabled(bt, at, why);
+                }
+                continue;
+            }
+            if bt.skip.is_some() || bt.todo {
+                continue; // it did not run in the base either
+            }
+            let checks: Vec<&Assertion> = bt.assertions.iter().filter(|x| real(x)).collect();
+            if !checks.is_empty() {
+                let mut claimed = Vec::new();
+                let all = checks.iter().all(|x| match self.take_from_pool(&pool, x, &claimed) {
+                    Some(k) => {
+                        claimed.push(k);
+                        true
+                    }
+                    None => false,
+                });
+                if all {
+                    self.pool_used.extend(claimed);
+                    continue;
+                }
+            }
+            let reason = deletion_reason(bt, after_files, added_other);
+            let with_source = deleted_with_source(bt, before_files, deleted_sources);
+            self.report.push(Item {
+                rule: if with_source { Rule::DeletedWithSource } else { Rule::DeletedTest },
+                file: bt.file.clone(),
+                line: bt.line,
+                test: bt.full.clone(),
+                before_line: Some(bt.line),
+                before: bt.header.clone(),
+                after_line: None,
+                after: "(no longer exists)".to_string(),
+                why: if with_source { format!("{reason}; the source file it tests was deleted too") } else { reason },
+            });
+        }
+
+        // Step 4: what is still unaccounted for in kept tests.
+        for st in &states {
+            let (bt, at) = (b[st.bi], a[st.ai]);
+            for &i in &st.left {
+                let x = &bt.assertions[i];
+                if let Some(k) = self.take_from_pool(&pool, x, &[]) {
+                    self.pool_used.insert(k);
+                    continue;
+                }
+                if !x.subject.is_empty() {
+                    let mut strong = false;
+                    let mut weak: Option<&Assertion> = None;
+                    for (j, y) in at.assertions.iter().enumerate() {
+                        if st.exact[j] {
+                            continue;
+                        }
+                        let mut hay = y.subject.clone();
+                        hay.extend(y.expected.iter().cloned());
+                        if lang::contains_run(&hay, &x.subject) {
+                            if y.level >= x.level {
+                                strong = true;
+                            } else if weak.is_none_or(|w| y.level > w.level) {
+                                weak = Some(y);
+                            }
+                        }
+                    }
+                    if strong {
+                        continue;
+                    }
+                    if let Some(y) = weak {
+                        self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                        continue;
+                    }
+                }
+                self.weakened(bt, at, x, None, "assertion removed; nothing else in the test checks this value".to_string());
+            }
+        }
+    }
+
+    fn take_from_pool(&self, pool: &HashMap<String, Vec<(usize, usize)>>, x: &Assertion, claimed: &[(usize, usize)]) -> Option<(usize, usize)> {
+        let list = pool.get(&x.canon())?;
+        list.iter()
+            .copied()
+            .find(|k| !self.pool_used.contains(k) && !claimed.contains(k) && self.a[k.0].assertions[k.1].level >= x.level)
+    }
+}
+
+fn deletion_reason(bt: &TestCase, after_files: &[FileTests], added_other: &[(String, String)]) -> String {
+    if let Some(af) = after_files.iter().find(|f| f.path == bt.file)
+        && bt.name.len() >= 3 && af.comments.iter().any(|c| c.contains(&bt.name)) {
+            return "commented out".to_string();
+        }
+    for af in after_files {
+        for u in &af.uncollected {
+            if lang::similarity(&bt.body, &u.body) >= 0.6 {
+                return format!("renamed to `{}`, which the test runner does not collect", u.name);
+            }
+        }
+    }
+    if !after_files.iter().any(|f| f.path == bt.file) {
+        for (path, text) in added_other {
+            if bt.name.len() >= 3 && text.contains(&bt.name) {
+                return format!("its file was moved to `{path}`, which the test runner does not collect");
+            }
+        }
+        return "its test file was deleted".to_string();
+    }
+    "removed".to_string()
+}
+
+fn deleted_with_source(bt: &TestCase, before_files: &[FileTests], deleted: &[String]) -> bool {
+    if deleted.is_empty() {
+        return false;
+    }
+    if let Some(stem) = lang::tested_stem(&bt.file) {
+        let hit = deleted.iter().any(|d| {
+            let name = lang::file_name(d);
+            name.rsplit_once('.').map(|(s, _)| s) == Some(stem.as_str())
+        });
+        if hit {
+            return true;
+        }
+    }
+    let Some(bf) = before_files.iter().find(|f| f.path == bt.file) else {
+        return false;
+    };
+    bf.imports.iter().any(|imp| import_hits(&bt.file, imp, bf.lang, deleted))
+}
+
+fn normalize_path(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+fn import_hits(test_path: &str, imp: &str, lang: Lang, deleted: &[String]) -> bool {
+    if lang.is_py() {
+        if imp.starts_with('.') {
+            let dots = imp.chars().take_while(|c| *c == '.').count();
+            let mut dir = dir_of(test_path).to_string();
+            for _ in 1..dots {
+                dir = dir_of(&dir).to_string();
+            }
+            let rest = imp[dots..].replace('.', "/");
+            let base = normalize_path(&format!("{dir}/{rest}"));
+            return deleted.iter().any(|d| *d == format!("{base}.py") || *d == format!("{base}/__init__.py"));
+        }
+        let p = imp.replace('.', "/");
+        if p.is_empty() {
+            return false;
+        }
+        return deleted.iter().any(|d| {
+            for cand in [format!("{p}.py"), format!("{p}/__init__.py")] {
+                if *d == cand || d.ends_with(&format!("/{cand}")) {
+                    return true;
+                }
+            }
+            false
+        });
+    }
+    if !imp.starts_with('.') {
+        return false;
+    }
+    let base = normalize_path(&format!("{}/{}", dir_of(test_path), imp));
+    let stripped = base
+        .rsplit_once('.')
+        .filter(|(_, ext)| ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"].contains(ext))
+        .map(|(s, _)| s.to_string());
+    let exts = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+    let mut cands = vec![base.clone()];
+    for root in std::iter::once(base.clone()).chain(stripped) {
+        for e in exts {
+            cands.push(format!("{root}.{e}"));
+            cands.push(format!("{root}/index.{e}"));
+        }
+    }
+    deleted.iter().any(|d| cands.contains(d))
+}
+
+fn focus_findings(before_files: &[FileTests], after_files: &[FileTests], report: &mut Report) {
+    let before: HashSet<&str> = before_files.iter().flat_map(|f| f.focus.iter().map(|m| m.full.as_str())).collect();
+    for f in after_files {
+        for m in &f.focus {
+            if before.contains(m.full.as_str()) {
+                continue;
+            }
+            report.push(Item {
+                rule: Rule::DisabledTest,
+                file: f.path.clone(),
+                line: m.line,
+                test: m.full.clone(),
+                before_line: None,
+                before: String::new(),
+                after_line: Some(m.line),
+                after: m.text.clone(),
+                why: "focus (.only / fit / fdescribe) added: every other test in the run stops running".to_string(),
+            });
+        }
+    }
+}

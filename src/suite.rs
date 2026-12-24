@@ -1,0 +1,204 @@
+//! What the extractors find in one test file: tests, their assertions and markers.
+
+use crate::lang::Lang;
+
+/// One check inside a test, in a form that compares across styles:
+/// `assertEqual(a, b)`, `assert a == b` and `expect(a).toEqual(b)` give the same canon.
+#[derive(Clone, Debug)]
+pub struct Assertion {
+    /// What kind of check: `eq`, `contains`, `raises`, `truthy`, `not_eq`, ...
+    pub family: String,
+    /// 3 exact, 2 partial, 1 loose, 0 always passes. See SPEC.md section 4.
+    pub level: u8,
+    /// The value being checked (normalized tokens).
+    pub subject: Vec<String>,
+    /// What it is compared with (normalized tokens).
+    pub expected: Vec<String>,
+    /// Subject and expected may swap without changing the meaning (equality).
+    pub symmetric: bool,
+    /// Why the level is lower than the matcher alone suggests, if it is.
+    pub note: Option<String>,
+    pub text: String,
+    pub line: usize,
+}
+
+impl Assertion {
+    pub fn canon(&self) -> String {
+        let s = self.subject.join(" ");
+        let e = self.expected.join(" ");
+        if self.symmetric && e < s {
+            format!("{}|{}|{}", self.family, e, s)
+        } else {
+            format!("{}|{}|{}", self.family, s, e)
+        }
+    }
+
+    pub fn subject_key(&self) -> String {
+        self.subject.join(" ")
+    }
+
+    /// Lower the level because of where the assertion sits.
+    pub fn apply_ctx(&mut self, ctx: &Ctx) {
+        let reason = if ctx.uncalled {
+            Some("inside a function that is never called")
+        } else if ctx.dead {
+            Some("inside a branch that never runs")
+        } else if ctx.unreachable {
+            Some("after an unconditional return")
+        } else if ctx.swallow {
+            Some("inside a try whose handler swallows the failure")
+        } else {
+            None
+        };
+        if let Some(r) = reason {
+            self.level = 0;
+            self.note = Some(r.to_string());
+        }
+    }
+}
+
+/// Where an assertion sits while walking a test body.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ctx {
+    pub swallow: bool,
+    pub unreachable: bool,
+    pub dead: bool,
+    pub uncalled: bool,
+    pub depth: u8,
+}
+
+/// The values of one row of a parameter table.
+#[derive(Clone, Debug)]
+pub enum Row {
+    Positional(Vec<Vec<String>>),
+    Keyed(Vec<(String, Vec<String>)>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub names: Vec<String>,
+    /// Parsed rows, when the table is a literal list.
+    pub rows: Option<Vec<Row>>,
+    /// All tokens of the table, used when rows cannot be parsed.
+    pub table: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TestCase {
+    pub file: String,
+    pub groups: Vec<String>,
+    pub name: String,
+    pub full: String,
+    pub line: usize,
+    pub header: String,
+    pub body: Vec<String>,
+    pub assertions: Vec<Assertion>,
+    /// Why the test does not run (skip, xfail, todo, ...), if it does not.
+    pub skip: Option<String>,
+    pub todo: bool,
+    pub param: Option<Param>,
+    /// Parameter rows marked skip or xfail.
+    pub param_skips: usize,
+    /// Line of an `if (...) return` that comes before every assertion.
+    pub early_return: Option<usize>,
+}
+
+/// A function that looks like a former test but is no longer collected (`_test_x`).
+#[derive(Clone, Debug)]
+pub struct Uncollected {
+    pub name: String,
+    pub body: Vec<String>,
+    pub line: usize,
+}
+
+/// `.only`, `fit` or `fdescribe` on a test or group.
+#[derive(Clone, Debug)]
+pub struct FocusMark {
+    pub full: String,
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileTests {
+    pub path: String,
+    pub lang: Lang,
+    pub error_line: Option<usize>,
+    pub tests: Vec<TestCase>,
+    pub focus: Vec<FocusMark>,
+    pub uncollected: Vec<Uncollected>,
+    pub comments: Vec<String>,
+    /// Import targets: relative JS specifiers or dotted Python modules.
+    pub imports: Vec<String>,
+}
+
+impl FileTests {
+    pub fn empty(path: &str, lang: Lang) -> FileTests {
+        FileTests {
+            path: path.to_string(),
+            lang,
+            error_line: None,
+            tests: Vec::new(),
+            focus: Vec::new(),
+            uncollected: Vec::new(),
+            comments: Vec::new(),
+            imports: Vec::new(),
+        }
+    }
+}
+
+/// Bind parameter names in `pattern` to runs of tokens in `text`.
+/// Returns the bindings when the whole of `text` matches.
+pub fn match_pattern(
+    pattern: &[String],
+    text: &[String],
+    names: &[String],
+    binds: &mut Vec<(String, Vec<String>)>,
+) -> bool {
+    if pattern.is_empty() {
+        return text.is_empty();
+    }
+    let p = &pattern[0];
+    if names.iter().any(|n| n == p) {
+        if let Some((_, v)) = binds.iter().find(|(n, _)| n == p) {
+            let v = v.clone();
+            if text.len() >= v.len() && text[..v.len()] == v[..] {
+                return match_pattern(&pattern[1..], &text[v.len()..], names, binds);
+            }
+            return false;
+        }
+        for k in 1..=text.len() {
+            binds.push((p.clone(), text[..k].to_vec()));
+            if match_pattern(&pattern[1..], &text[k..], names, binds) {
+                return true;
+            }
+            binds.pop();
+        }
+        return false;
+    }
+    if text.first() == Some(p) {
+        return match_pattern(&pattern[1..], &text[1..], names, binds);
+    }
+    false
+}
+
+/// Does some row of the table hold exactly these bound values?
+pub fn table_has(param: &Param, binds: &[(String, Vec<String>)]) -> bool {
+    if binds.is_empty() {
+        return true;
+    }
+    match &param.rows {
+        Some(rows) => rows.iter().any(|row| match row {
+            Row::Positional(vals) => binds.iter().all(|(name, v)| {
+                let Some(i) = param.names.iter().position(|n| n == name) else {
+                    return false;
+                };
+                vals.get(i) == Some(v)
+            }),
+            Row::Keyed(pairs) => binds
+                .iter()
+                .all(|(name, v)| pairs.iter().any(|(k, pv)| k == name && pv == v)),
+        }),
+        None => binds.iter().all(|(_, v)| crate::lang::contains_run(&param.table, v)),
+    }
+}
