@@ -129,20 +129,6 @@ fn canon_inl(x: &Assertion, t: &TestCase) -> String {
     y.canon()
 }
 
-/// The level of an assertion once local variables are inlined: an equality whose
-/// two sides become the same value (`const expected = total; expect(total).toBe(expected)`)
-/// always passes.
-fn eff_level(x: &Assertion, t: &TestCase) -> u8 {
-    if x.symmetric && !t.locals.is_empty() && !x.subject.is_empty() {
-        let s = t.inline_locals(&x.subject);
-        let e = t.inline_locals(&x.expected);
-        if s == e {
-            return 0;
-        }
-    }
-    x.level
-}
-
 /// `needle` appears in `hay` as the whole value, not as the start of a property,
 /// index, call or comparison on it (`total` is not "checked" by `total > 0`).
 fn contains_value(hay: &[String], needle: &[String]) -> bool {
@@ -425,7 +411,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                 }
                 let c = x.canon();
                 let hit = (0..at.assertions.len()).find(|&j| {
-                    !used[j] && eff_level(&at.assertions[j], at) >= x.level && at.assertions[j].canon() == c
+                    !used[j] && at.assertions[j].level >= x.level && at.assertions[j].canon() == c
                 });
                 match hit {
                     Some(j) => used[j] = true,
@@ -436,7 +422,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                 let x = &bt.assertions[i];
                 let c = canon_inl(x, bt);
                 let hit = (0..at.assertions.len()).find(|&j| {
-                    !used[j] && eff_level(&at.assertions[j], at) >= x.level && canon_inl(&at.assertions[j], at) == c
+                    !used[j] && at.assertions[j].level >= x.level && canon_inl(&at.assertions[j], at) == c
                 });
                 match hit {
                     Some(j) => {
@@ -464,7 +450,7 @@ impl<'r, 'x> Engine<'r, 'x> {
             }
             for (j, x) in at.assertions.iter().enumerate() {
                 let fresh = st.is_none_or(|s| !s.exact[j]);
-                if fresh && real(x) && eff_level(x, at) > 0 {
+                if fresh && real(x) && x.level > 0 {
                     pool.entry(x.canon()).or_default().push((ai, j));
                     let ci = canon_inl(x, at);
                     if ci != x.canon() {
@@ -498,14 +484,8 @@ impl<'r, 'x> Engine<'r, 'x> {
                 st.used[j] = true;
                 self.pool_used.insert((st.ai, j));
                 let y = &at.assertions[j];
-                let y_level = eff_level(y, at);
-                if y_level < x.level {
-                    let mut y2 = y.clone();
-                    if y_level == 0 && y.level > 0 {
-                        y2.level = 0;
-                        y2.note = Some("both sides are the same value once local variables are filled in".to_string());
-                    }
-                    self.weakened(bt, at, x, Some(&y2), weaker_why(x, &y2));
+                if y.level < x.level {
+                    self.weakened(bt, at, x, Some(y), weaker_why(x, y));
                 } else if y.level == x.level && y.family == x.family && y.expected != x.expected {
                     self.report.push(Item {
                         rule: Rule::ChangedExpectedValue,
@@ -593,7 +573,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                         let mut hay = y.subject.clone();
                         hay.extend(y.expected.iter().cloned());
                         if contains_value(&hay, &x.subject) {
-                            if eff_level(y, at) >= x.level {
+                            if y.level >= x.level {
                                 strong = true;
                             } else if weak.is_none_or(|w| y.level > w.level) {
                                 weak = Some(y);
