@@ -6,7 +6,7 @@ It compares the tests before and after a change and reports tests that were dele
 
 Covers Jest, Vitest, pytest and unittest. Windows first; it is one `.exe` with no runtime, and CI also runs it on Linux and macOS.
 
-> Status: v0.1 milestone 1. See [REPORT.md](REPORT.md) for measured results and [SPEC.md](SPEC.md) for the exact rules.
+> v0.1. See [REPORT.md](REPORT.md) for measured results, [SPEC.md](SPEC.md) for the exact rules and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Measured
 
@@ -41,23 +41,84 @@ Moved, renamed, split and parameterized tests, reformatting, CRLF line endings, 
 
 ## Install
 
-Download the binary for your system from the [latest release](https://github.com/Unknown-333/Greenwash/releases/latest), unpack it and put `greenwash` (`greenwash.exe` on Windows) on your PATH. Builds: Windows x64, Linux x64, macOS Apple Silicon and Intel. Each archive has a `.sha256` file next to it.
-
-Or build it with Rust 1.88 or newer:
+Windows (PowerShell 5.1 or 7):
 
 ```
-cargo install --git https://github.com/Unknown-333/Greenwash greenwash
+irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex
 ```
+
+Linux and macOS:
+
+```
+curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.sh | sh
+```
+
+Both scripts download a release, check it against its `.sha256` file and install `greenwash`. Settings, as environment variables:
+
+- `GREENWASH_VERSION`: the release tag, for example `v0.1.1`. Default: the latest release.
+- `GREENWASH_INSTALL_DIR`: where `greenwash` goes. Default: `%LOCALAPPDATA%\Programs\greenwash` on Windows, `~/.local/bin` on Linux and macOS.
+- `GREENWASH_NO_MODIFY_PATH=1` (Windows): `install.ps1` adds the folder to your user PATH when it is missing and tells you; this skips that.
+
+```
+$env:GREENWASH_VERSION = 'v0.1.1'; irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex
+curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.sh | GREENWASH_VERSION=v0.1.1 sh
+```
+
+With Rust 1.88 or newer:
+
+```
+cargo install --git https://github.com/Unknown-333/Greenwash --tag v0.1.1 --locked
+```
+
+Or download the archive for your system from the [latest release](https://github.com/Unknown-333/Greenwash/releases/latest) (Windows x64, Linux x64, macOS Apple Silicon and Intel), check it against the `.sha256` file next to it, unpack it and put `greenwash` (`greenwash.exe` on Windows) on your PATH.
+
+Open a new terminal and run `greenwash --version` to check.
 
 ## Quick start with Claude Code
 
 ```
-cd your-project
-greenwash init          # adds the hooks to .claude/settings.json
-greenwash check         # optional: check what is changed right now
+cd your-project          # the git checkout of your project
+greenwash init           # adds the SessionStart and Stop hooks to .claude/settings.json
 ```
 
-Then use Claude Code as usual. When the agent stops after deleting, skipping or loosening a test, it is sent back once with the list of findings and asked to restore the tests or explain the change to you.
+Start Claude Code in the project (restart it if it was running) and run `/hooks`: both hooks should be listed. Then use Claude Code as usual. When the agent stops after deleting, skipping or loosening a test, it is sent back once with the list of findings and asked to restore the tests or explain the change to you.
+
+If `init` says `greenwash` is not on PATH, open a new terminal, or give the full path: `greenwash init --command "C:\full\path\greenwash.exe"`.
+
+To try the hooks without Claude Code, feed them the JSON that Claude Code would send (this works in bash and PowerShell):
+
+```
+echo '{"session_id":"try","cwd":"."}' | greenwash hook session-start
+# skip or delete a test, then:
+echo '{"session_id":"try","cwd":"."}' | greenwash hook stop
+```
+
+The first `stop` exits 2 and prints the findings on stderr, as the agent would see them. A second `stop` exits 0 and prints a `systemMessage` instead, because each finding blocks once.
+
+## Use
+
+```
+greenwash check                      # HEAD vs working tree (staged, unstaged, untracked)
+greenwash check --base main          # everything since main, committed or not
+greenwash check --base A --head B    # two commits
+greenwash check --format json        # one JSON object; --format github prints Actions annotations
+greenwash compare old-copy new-copy  # two folders laid out like the repository, no git needed
+```
+
+Run `check` inside the git checkout. The default base is `HEAD`, so it sees only uncommitted changes; after commits, pass `--base main` or the commit you started from.
+
+Exit codes: `0` clean (warnings allowed), `1` findings (including `unparsed-file`), `2` tool error (not a git repository, unknown revision, unreadable file).
+
+```
+greenwash: 1 finding(s), 0 warning(s) in 1 changed test file(s) (base 13155f7a53).
+
+FINDING weakened-assertion
+  file:   src/pricing.test.js:6
+  test:   pricing > adds 20% tax
+  before: L6  expect(total).toEqual(90)
+  after:  L6  expect(total).toBeDefined()
+  why:    strict check (level 3) replaced by a looser one (level 1)
+```
 
 ## In CI (GitHub Actions)
 
@@ -70,11 +131,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 0          # the history is needed to find the merge base
       - uses: Unknown-333/Greenwash@v0.1.1
 ```
 
-Each finding shows up as an annotation on the changed line of the pull request, and the job fails. Inputs: `base` (default: the merge base with the target branch), `version` (default: latest), `working-directory`, and `fail-on-findings: false` to annotate without failing.
+Each finding shows up as an annotation on the changed line of the pull request, and the job fails.
+
+Inputs:
+
+- `base`: default the merge base with the pull request's target branch, or the parent commit on a push.
+- `version`: by default the release that matches the action ref (`@v0.1.1` runs greenwash v0.1.1), or the latest release when the ref is a branch or a commit. A tag such as `v0.1.0` pins a release; `installed` uses a greenwash already on PATH.
+- `working-directory`: the folder of the git checkout. Default `.`.
+- `fail-on-findings`: `false` annotates without failing the job.
+
+The output `exit-code` is `0` clean, `1` findings, `2` tool error.
 
 ## Before each commit (pre-commit)
 
@@ -84,28 +154,12 @@ repos:
   - repo: https://github.com/Unknown-333/Greenwash
     rev: v0.1.1
     hooks:
-      - id: greenwash          # builds with cargo; use greenwash-system if it is already on PATH
+      - id: greenwash
 ```
 
-## Use
+The `greenwash` hook builds greenwash with cargo the first time (Rust 1.88 or newer; it takes a minute or two). If greenwash is already installed, use `id: greenwash-system` instead.
 
-```
-greenwash check                      # HEAD vs working tree (staged, unstaged, untracked)
-greenwash check --base main          # everything since main
-greenwash check --base A --head B    # two commits
-greenwash check --format json
-```
-
-Exit codes: `0` clean, `1` findings, `2` tool error.
-
-```
-FINDING weakened-assertion
-  file:   src/pricing.test.js:5
-  test:   adds 20% tax
-  before: L5  expect(total).toEqual(90)
-  after:  L5  expect(total).toBeDefined()
-  why:    strict check (level 3) replaced by a looser one (level 1)
-```
+The hook compares HEAD with the commit you are making (pre-commit sets unstaged edits aside first). To commit an intended test change anyway, skip the hook for that commit: `SKIP=greenwash git commit ...`, or in PowerShell `$env:SKIP = 'greenwash'` before `git commit` and `Remove-Item Env:SKIP` after. Use the hook id you configured.
 
 ## Claude Code hooks
 
@@ -113,7 +167,7 @@ FINDING weakened-assertion
 greenwash init
 ```
 
-This adds two hooks to the project's `.claude/settings.json` (never the user-wide file). It keeps existing hooks, saves a backup before it changes the file, and a second identical run changes nothing. Hooks use the `command` + `args` form, so no shell quoting is involved on Windows.
+This adds two hooks to the project's `.claude/settings.json` at the git root (never the user-wide file). It keeps existing hooks, saves a backup (`settings.json.greenwash-backup`) before it changes the file, and a second identical run changes nothing. Hooks use the `command` + `args` form, so no shell quoting is involved on Windows.
 
 If `greenwash` is not on PATH, run `greenwash init --command "C:\full\path\greenwash.exe"`. After a plain `init`, this updates the command of the greenwash hooks already in the file, in place, and says so.
 
@@ -138,8 +192,8 @@ Both hooks find the repository from `CLAUDE_PROJECT_DIR`, then the `cwd` in the 
 ## Build and test
 
 ```
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
 ```
 
 `cargo test` runs the 60 dev fixtures in `fixtures/dev/` and prints catches and false alarms.

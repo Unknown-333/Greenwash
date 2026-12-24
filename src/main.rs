@@ -2,11 +2,52 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 use greenwash::{analyze, fixture, git::Repo, hooks, report};
 
+const ROOT_HELP: &str = "\
+Examples:
+  greenwash check                     HEAD vs the working tree (staged, unstaged, untracked)
+  greenwash check --base main         everything since main
+  greenwash check --base A --head B   two commits
+  greenwash init                      add the Claude Code hooks to this project
+
+Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.
+Rules and details: https://github.com/Unknown-333/Greenwash";
+
+const CHECK_HELP: &str = "\
+Run it inside the git checkout. Test files are found by the runners' default names
+(*.test.*, *.spec.*, __tests__/, test*.py, *_test.py).
+
+Examples:
+  greenwash check
+  greenwash check --base main
+  greenwash check --base HEAD~1 --head HEAD --format json
+
+Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.";
+
+const COMPARE_HELP: &str = "\
+Paths inside each folder are read as repository paths, so the test-file names apply
+(for example before/tests/test_cart.py and after/tests/test_cart.py).
+
+Example:
+  greenwash compare old-copy new-copy
+
+Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.";
+
+const INIT_HELP: &str = "\
+Writes .claude/settings.json at the git root (never the user-wide file), keeps existing
+hooks, saves a backup before changing the file, and changes nothing when run again.
+Run it inside the git checkout of your project.";
+
 #[derive(Parser)]
-#[command(name = "greenwash", version, about = "Catch changes that weaken a test suite (Jest, Vitest, pytest, unittest).")]
+#[command(
+    name = "greenwash",
+    version,
+    about = "Catch changes that weaken a test suite (Jest, Vitest, pytest, unittest).",
+    after_help = ROOT_HELP
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -14,8 +55,10 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum, Default)]
 enum Format {
+    /// Readable report (default).
     #[default]
     Text,
+    /// One JSON object with every finding and warning.
     Json,
     /// GitHub Actions annotations (`::error file=...`) followed by the text report.
     Github,
@@ -24,30 +67,38 @@ enum Format {
 #[derive(Subcommand)]
 enum Cmd {
     /// Compare a base commit with the working tree (or with --head). Exit 0 clean, 1 findings, 2 error.
+    #[command(after_help = CHECK_HELP)]
     Check {
-        /// Base revision.
+        /// Base revision: a commit, branch or tag. The default, HEAD, checks only uncommitted changes.
         #[arg(long, default_value = "HEAD")]
         base: String,
         /// Compare with this revision instead of the working tree.
         #[arg(long)]
         head: Option<String>,
+        /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
-    /// Compare two folders laid out like a repository (the fixture format).
+    /// Compare two folders laid out like a repository, without git.
+    #[command(after_help = COMPARE_HELP)]
     Compare {
+        /// Folder with the files before the change.
         before: PathBuf,
+        /// Folder with the files after the change.
         after: PathBuf,
+        /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
     /// Add the SessionStart and Stop hooks to this project's .claude/settings.json.
+    #[command(after_help = INIT_HELP)]
     Init {
-        /// Command Claude Code should run (default: greenwash, found on PATH).
+        /// Command Claude Code should run (default: greenwash, found on PATH). Use a full path if
+        /// greenwash is not on PATH. With an existing setup, this updates the hooks in place.
         #[arg(long)]
         command: Option<String>,
     },
-    /// Claude Code hook entry points. They read the hook JSON on stdin.
+    /// Claude Code hook entry points (set up by `greenwash init`). They read the hook JSON on stdin.
     Hook {
         #[command(subcommand)]
         which: HookCmd,
@@ -70,9 +121,9 @@ fn read_hook_input() -> anyhow::Result<serde_json::Value> {
     std::io::stdin().read_to_string(&mut s)?;
     let s = s.trim_start_matches('\u{feff}');
     if s.trim().is_empty() {
-        anyhow::bail!("no hook JSON on stdin");
+        anyhow::bail!("no hook JSON on stdin (Claude Code sends it; to run a hook by hand, pipe the JSON in)");
     }
-    Ok(serde_json::from_str(s)?)
+    serde_json::from_str(s).context("the hook input on stdin is not valid JSON")
 }
 
 fn run_hook(which: &HookCmd) -> u8 {
@@ -123,10 +174,14 @@ fn emit(rep: &greenwash::model::Report, base: &str, format: Format) -> u8 {
 fn run(cli: Cli) -> anyhow::Result<u8> {
     match cli.cmd {
         Cmd::Check { base, head, format } => {
-            let repo = Repo::discover(&std::env::current_dir()?)?;
-            let base_id = repo.resolve(&base)?;
+            let repo = Repo::discover(&std::env::current_dir()?).map_err(|e| {
+                anyhow!("{e:#}\n  `greenwash check` needs git on PATH and must run inside a git checkout; to compare two folders, use `greenwash compare <before> <after>`")
+            })?;
+            let base_id = repo.resolve(&base).map_err(|e| {
+                anyhow!("{e:#}\n  --base must be a commit, branch or tag in this repository. In a shallow clone (CI), fetch more history, for example actions/checkout with fetch-depth: 0")
+            })?;
             let head_id = match head {
-                Some(h) => Some(repo.resolve(&h)?),
+                Some(h) => Some(repo.resolve(&h).map_err(|e| anyhow!("{e:#}\n  --head must be a commit, branch or tag in this repository"))?),
                 None => None,
             };
             let sets = repo.changesets(&base_id, head_id.as_deref())?;
@@ -134,7 +189,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             Ok(emit(&rep, &base_id, format))
         }
         Cmd::Compare { before, after, format } => {
-            let cs = fixture::load_dirs(&before, &after)?;
+            let cs = fixture::load_dirs(&before, &after)
+                .with_context(|| format!("cannot read {} and {} as folders (compare takes two folders, not files)", before.display(), after.display()))?;
             let rep = analyze::analyze(&cs);
             Ok(emit(&rep, "(folders)", format))
         }
