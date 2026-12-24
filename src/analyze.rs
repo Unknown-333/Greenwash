@@ -218,13 +218,25 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
     let mut cands: Vec<(f64, usize, usize)> = Vec::new();
     for &bi in &open_b {
         for &ai in &open_a {
-            if b[bi].param.is_some() != a[ai].param.is_some() {
-                continue;
-            }
             if wide && b[bi].file != a[ai].file {
                 continue;
             }
-            let s = lang::similarity(&b[bi].body, &a[ai].body);
+            let (ratio, kept) = lang::similarity_parts(&b[bi].body, &a[ai].body, 0.5);
+            // A test whose new body still holds all of its old body in order is a
+            // strong match even when the body grew.
+            let mut s = if kept >= 0.95 { ratio.max(0.7) } else { ratio };
+            // A new test that is skipped from the start is a poor rename target
+            // for a test that ran: prefer a runnable one.
+            let a_off = a[ai].skip.is_some() || a[ai].todo;
+            let b_off = b[bi].skip.is_some() || b[bi].todo;
+            if a_off && !b_off {
+                // Strong enough that a runnable candidate holding the old body wins;
+                // a renamed-and-skipped copy (score near 1.0) is still matched.
+                s -= 0.25;
+            }
+            if b[bi].param.is_some() != a[ai].param.is_some() {
+                s -= 0.05;
+            }
             if s >= 0.6 {
                 cands.push((s, bi, ai));
             }
@@ -245,22 +257,60 @@ fn real(x: &Assertion) -> bool {
     x.level >= 1
 }
 
+/// Was `b` folded into the parameterized test `a`? Every check of `b` must match
+/// a check of `a`, and at least one must do so through the table: a check that
+/// matches without using any parameter (`assert_outcomes(passed=1)`) says
+/// nothing about where the old test went.
 fn merges_into(b: &TestCase, a: &TestCase, skipped_ok: bool) -> bool {
     let Some(param) = &a.param else { return false };
     let checks: Vec<&Assertion> = b.assertions.iter().filter(|x| real(x)).collect();
     if checks.is_empty() {
         return !skipped_ok && lang::similarity(&b.body, &a.body) >= 0.5;
     }
-    checks.iter().all(|x| a.assertions.iter().any(|y| pattern_match(x, y, param, b, skipped_ok)))
+    let mut used_table = false;
+    for x in &checks {
+        let best = a.assertions.iter().filter_map(|y| pattern_match_binds(x, y, param, b, skipped_ok)).max();
+        match best {
+            Some(n) => used_table |= n > 0,
+            None => return false,
+        }
+    }
+    used_table
 }
 
 /// Does the old, concrete assertion `x` match the parameterized assertion `y`,
 /// with the bound values found in one row of the table?
 fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> bool {
-    if x.family != y.family || y.level < x.level {
-        return false;
+    pattern_match_binds(x, y, param, old, skipped_ok).is_some()
+}
+
+/// Like `pattern_match`, returning how many parameters the match bound.
+/// Tried as written, then with the old test's local variables inlined.
+fn pattern_match_binds(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
+    if let Some(n) = pattern_match_once(x, y, param, old, skipped_ok) {
+        return Some(n);
     }
-    let accept = |b: &[(String, Vec<String>)]| table_has_with_locals(param, b, old, skipped_ok);
+    if old.locals.is_empty() {
+        return None;
+    }
+    let mut xi = x.clone();
+    xi.subject = old.inline_locals(&x.subject);
+    xi.expected = old.inline_locals(&x.expected);
+    pattern_match_once(&xi, y, param, old, skipped_ok)
+}
+
+fn pattern_match_once(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
+    if x.family != y.family || y.level < x.level {
+        return None;
+    }
+    let bound = std::cell::Cell::new(0usize);
+    let accept = |b: &[(String, Vec<String>)]| {
+        let ok = table_has_with_locals(param, b, old, skipped_ok);
+        if ok {
+            bound.set(b.len());
+        }
+        ok
+    };
     // Subject and expected are matched as one sequence, so that the table check
     // runs on complete bindings and a wrong split can still backtrack.
     const SEP: &str = "\u{0}|";
@@ -275,12 +325,52 @@ fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old:
         match_pattern(&joined(ys, ye), &joined(xs, &x.expected), &param.names, &mut binds, &accept)
     };
     // Exception checks are keyed by the exception; the block is matched only loosely.
-    if x.keyed_by_expected() {
+    let ok = if x.keyed_by_expected() {
         let mut binds = Vec::new();
-        return match_pattern(&y.expected, &x.expected, &param.names, &mut binds, &accept);
+        match_pattern(&y.expected, &x.expected, &param.names, &mut binds, &accept)
+    } else {
+        try_orient(&y.subject, &y.expected, &x.subject)
+            || (y.symmetric && try_orient(&y.expected, &y.subject, &x.subject))
+    };
+    if ok { Some(bound.get()) } else { None }
+}
+
+/// Does `x` have the shape of the parameterized check `y`, whatever the table holds?
+/// At least one parameter must take part, or it is just the same check.
+fn shape_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param) -> bool {
+    if x.family != y.family || x.keyed_by_expected() {
+        return false;
     }
-    try_orient(&y.subject, &y.expected, &x.subject)
-        || (y.symmetric && try_orient(&y.expected, &y.subject, &x.subject))
+    let any = |b: &[(String, Vec<String>)]| !b.is_empty();
+    let mut v = y.subject.clone();
+    v.push("\u{0}|".to_string());
+    v.extend(y.expected.iter().cloned());
+    let mut w = x.subject.clone();
+    w.push("\u{0}|".to_string());
+    w.extend(x.expected.iter().cloned());
+    let mut binds = Vec::new();
+    match_pattern(&v, &w, &param.names, &mut binds, &any)
+}
+
+/// A skip that always applies. A conditional one (`skipif`, `skipIf(cond)`,
+/// `runIf`) still runs the test somewhere, so the test still counts.
+fn always_off(t: &TestCase) -> bool {
+    if t.todo {
+        return true;
+    }
+    match &t.skip {
+        None => false,
+        Some(s) => {
+            let l = s.to_ascii_lowercase();
+            let conditional = ["skipif", "skipunless", "runif", "conditional", "importorskip"].iter().any(|m| l.contains(m));
+            // Only a skip that is recognisably unconditional counts. A marker reached
+            // through an alias (`@needs_db`) may be conditional, so the test counts.
+            let known = ["skip", "xit", "xtest", "xdescribe", "xcontext", "todo", "xfail", "expectedfailure", "__test__", "expects failure", "never runs"]
+                .iter()
+                .any(|m| l.contains(m));
+            known && !conditional
+        }
+    }
 }
 
 /// Is `y` the same check as `x` written on a renamed or rebuilt value?
@@ -349,11 +439,15 @@ impl<'r, 'x> Engine<'r, 'x> {
     }
 
     fn disabled(&self, bt: &TestCase, at: &TestCase) -> Option<String> {
-        if bt.skip.is_some() || bt.todo {
+        if always_off(bt) {
             return None;
         }
         if let Some(s) = &at.skip {
-            return Some(format!("now skipped: {s}"));
+            // A conditional skip kept as it was is not new; one made unconditional is.
+            let same = bt.skip.as_deref() == Some(s.as_str());
+            if bt.skip.is_none() || (!same && always_off(at)) {
+                return Some(format!("now skipped: {s}"));
+            }
         }
         if at.todo {
             return Some("replaced by a todo".to_string());
@@ -399,7 +493,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                 self.push_disabled(bt, at, why);
                 continue;
             }
-            if bt.skip.is_some() || bt.todo {
+            if always_off(bt) {
                 continue;
             }
             // Step 1: the same check, at least as strong. First as written, then
@@ -459,6 +553,36 @@ impl<'r, 'x> Engine<'r, 'x> {
                     }
                 }
             }
+        }
+
+        // A plain test paired with a parameterized one: if one of its checks has the
+        // table's shape but its values are not in any row, the old case was dropped.
+        let mut dropped: Vec<usize> = Vec::new();
+        for (k, st) in states.iter().enumerate() {
+            let (bt, at) = (b[st.bi], a[st.ai]);
+            let (None, Some(param)) = (&bt.param, &at.param) else { continue };
+            let lost = st.left.iter().any(|&i| {
+                let x = &bt.assertions[i];
+                !at.assertions.iter().any(|y| pattern_match(x, y, param, bt, true))
+                    && at.assertions.iter().any(|y| shape_match(x, y, param))
+            });
+            if lost {
+                dropped.push(k);
+                self.report.push(Item {
+                    rule: Rule::DeletedTest,
+                    file: bt.file.clone(),
+                    line: bt.line,
+                    test: bt.full.clone(),
+                    before_line: Some(bt.line),
+                    before: bt.header.clone(),
+                    after_line: Some(at.line),
+                    after: at.header.clone(),
+                    why: format!("merged into `{}`, but its values are not in the table", at.full),
+                });
+            }
+        }
+        for k in dropped.into_iter().rev() {
+            states.remove(k);
         }
 
         // Step 2: parameterized. Step 3: same value checked.
@@ -522,7 +646,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                 }
                 continue;
             }
-            if bt.skip.is_some() || bt.todo {
+            if always_off(bt) {
                 continue; // it did not run in the base either
             }
             let checks: Vec<&Assertion> = bt.assertions.iter().filter(|x| real(x)).collect();
@@ -568,7 +692,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                     let mut strong = false;
                     let mut weak: Option<&Assertion> = None;
                     for (j, y) in at.assertions.iter().enumerate() {
-                        if st.exact[j] {
+                        if st.exact[j] && y.subject_key() != x.subject_key() {
                             continue;
                         }
                         let mut hay = y.subject.clone();

@@ -1184,7 +1184,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 name.strip_prefix(p).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase() || c == '_'))
             });
             if helper_like {
-                return one(js.mk(name, 2, None, &args, false, call));
+                // First argument is the value checked, the rest is what it should be,
+                // so `assertCounts(page, { fail: 2 })` -> `{ fail: 4 }` is a changed value.
+                return one(js.mk(name, 2, args.first().copied(), args.get(1..).unwrap_or(&[]), false, call));
             }
         }
         None

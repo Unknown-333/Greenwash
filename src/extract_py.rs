@@ -1084,16 +1084,18 @@ impl<'a, 't> Py<'a, 't> {
         let short = f.trim_start_matches("self.").trim_start_matches("pytest.");
         let (regex_variant, base) = match short {
             "raises" | "assertRaises" => (false, "raises"),
-            "assertRaisesRegex" | "assertRaisesRegexp" => (true, "raises"),
+            "assertRaisesRegex" | "assertRaisesRegexp" | "assertRaisesMessage" => (true, "raises"),
             "warns" | "assertWarns" => (false, "warns"),
-            "assertWarnsRegex" => (true, "warns"),
+            "assertWarnsRegex" | "assertWarnsMessage" => (true, "warns"),
             "assertLogs" => (false, "logs"),
             _ => return None,
         };
         let (pos, kw) = split_args(call, self.src);
         let exc = pos.first().copied();
         let exc_text = exc.map(|e| nospace(text(e, self.src))).unwrap_or_default();
-        let broad = matches!(exc_text.as_str(), "Exception" | "BaseException" | "builtins.Exception" | "object" | "");
+        // `pytest.warns(None)` was the old spelling of "any warning" (pytest 8 removed
+        // it in favour of `pytest.warns()`), so it is as broad as no argument.
+        let broad = matches!(exc_text.as_str(), "Exception" | "BaseException" | "builtins.Exception" | "object" | "" | "None" | "Warning");
         let has_match = regex_variant || kw.iter().any(|(k, _)| k == "match" || k == "expected_regex");
         let level = if base == "logs" {
             2

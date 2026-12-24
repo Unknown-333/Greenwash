@@ -228,6 +228,28 @@ fn push_tokens(node: Node, src: &str, lang: Lang, out: &mut Vec<String>) {
             return;
         }
     } else {
+        // `{ times }` is `{ times: times }`: spell it out so both forms compare equal.
+        // Object keys get their own token (`K:times`), so a key never looks like the
+        // variable of the same name.
+        if kind == "shorthand_property_identifier" {
+            let t = text(node, src).to_string();
+            out.push(format!("K:{t}"));
+            out.push(":".to_string());
+            out.push(t);
+            return;
+        }
+        if kind == "pair"
+            && let Some(key) = node.child_by_field_name("key")
+                && key.kind() == "property_identifier" {
+                    out.push(format!("K:{}", text(key, src)));
+                    let mut c = node.walk();
+                    for ch in node.children(&mut c) {
+                        if ch.id() != key.id() {
+                            push_tokens(ch, src, lang, out);
+                        }
+                    }
+                    return;
+                }
         // TypeScript-only syntax does not change what a test checks:
         // `user!.name`, `x as T`, `x satisfies T`, type arguments and annotations.
         match kind {
@@ -294,25 +316,36 @@ fn py_string_token(raw: &str) -> String {
 
 /// Share of tokens that line up in order (0.0 to 1.0), from a Myers diff.
 pub fn similarity(a: &[String], b: &[String]) -> f64 {
+    similarity_parts(a, b, 0.4).0
+}
+
+/// `(ratio, kept)`: `ratio` is the share of tokens of both sides that line up in
+/// order; `kept` is the share of `a` found in `b` in order (1.0 when `b` holds
+/// all of `a`, for example a test whose body grew). Pairs whose sizes make a
+/// ratio of `floor` and a `kept` of 0.95 both impossible are skipped.
+pub fn similarity_parts(a: &[String], b: &[String], floor: f64) -> (f64, f64) {
     if a.is_empty() && b.is_empty() {
-        return 1.0;
+        return (1.0, 1.0);
     }
     if a.is_empty() || b.is_empty() {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let (short, long) = if a.len() < b.len() { (a.len(), b.len()) } else { (b.len(), a.len()) };
-    // The best possible ratio is 2*short/(short+long); skip pairs that cannot reach 0.4.
-    if (2 * short) as f64 / ((short + long) as f64) < 0.4 {
-        return 0.0;
+    let best_ratio = (2 * short) as f64 / ((short + long) as f64);
+    let best_kept = (b.len().min(a.len())) as f64 / a.len() as f64;
+    if best_ratio < floor && best_kept < 0.95 {
+        return (0.0, 0.0);
     }
-    let ops = similar::capture_diff_slices(similar::Algorithm::Myers, a, b);
+    // Very long bodies are compared with a time limit; the diff is then approximate.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let ops = similar::capture_diff_slices_deadline(similar::Algorithm::Myers, a, b, Some(deadline));
     let mut same = 0usize;
     for op in ops {
         if let similar::DiffOp::Equal { len, .. } = op {
             same += len;
         }
     }
-    (2 * same) as f64 / ((a.len() + b.len()) as f64)
+    ((2 * same) as f64 / ((a.len() + b.len()) as f64), same as f64 / a.len() as f64)
 }
 
 /// Does `needle` appear as a contiguous run inside `hay`?
