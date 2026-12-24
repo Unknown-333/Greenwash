@@ -70,7 +70,18 @@ impl TempRepo {
 }
 
 pub fn run_in(cwd: &Path, args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(bin())
+    run_in_env(cwd, args, stdin, &[])
+}
+
+/// Run greenwash with extra environment variables. `CLAUDE_PROJECT_DIR` from the shell that
+/// runs the tests is never passed on, so a test sets it only on purpose.
+pub fn run_in_env(cwd: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &Path)]) -> Output {
+    let mut cmd = Command::new(bin());
+    cmd.env_remove("CLAUDE_PROJECT_DIR");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .current_dir(cwd)
         .args(args)
         .stdin(Stdio::piped())

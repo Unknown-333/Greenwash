@@ -24,6 +24,12 @@ pub struct SessionState {
     pub source: String,
     #[serde(default)]
     pub created_unix: u64,
+    /// Top folder of the checkout (main repository or worktree) the session started in.
+    #[serde(default)]
+    pub root: String,
+    /// Set when `base` is not the commit the session started from; every Stop shows it.
+    #[serde(default)]
+    pub note: String,
     /// Fingerprints of findings the Stop hook already blocked on.
     #[serde(default)]
     pub blocked: Vec<String>,
@@ -44,13 +50,21 @@ fn safe_id(id: &str) -> String {
     if ok { id.to_string() } else { format!("h{:016x}", fnv(id)) }
 }
 
-fn input_cwd(input: &Value) -> PathBuf {
-    input
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+/// Find the repository from `CLAUDE_PROJECT_DIR` (the folder the session started in; it does
+/// not follow `cd`), then the input `cwd` (which does), then the process cwd. The first one
+/// inside a git repository wins.
+fn discover(input: &Value) -> Result<Repo> {
+    let project = std::env::var_os("CLAUDE_PROJECT_DIR").filter(|s| !s.is_empty()).map(PathBuf::from);
+    let cwd = input.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let own = std::env::current_dir().ok();
+    let mut errors = Vec::new();
+    for dir in [project, cwd, own].into_iter().flatten() {
+        match Repo::discover(&dir) {
+            Ok(r) => return Ok(r),
+            Err(e) => errors.push(format!("{e:#}")),
+        }
+    }
+    bail!("no git repository found: {}", errors.join("; "))
 }
 
 fn session_id(input: &Value) -> Result<String> {
@@ -60,8 +74,13 @@ fn session_id(input: &Value) -> Result<String> {
     }
 }
 
+/// Records live in the git dir all worktrees share, so a session that starts in one checkout
+/// and stops in another finds the same record.
 pub fn state_path(repo: &Repo, id: &str) -> Result<PathBuf> {
-    Ok(repo.git_dir()?.join("greenwash").join("sessions").join(format!("{}.json", safe_id(id))))
+    let out = repo.git(&["rev-parse", "--git-common-dir"])?;
+    // Relative to the folder git ran in, which is the root; a worktree gets an absolute path.
+    let common = repo.root.join(String::from_utf8_lossy(&out).trim());
+    Ok(common.join("greenwash").join("sessions").join(format!("{}.json", safe_id(id))))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -70,37 +89,66 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+    }
     Ok(())
 }
 
-fn load_state(path: &Path) -> Option<SessionState> {
-    let t = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&t).ok()
+enum Record {
+    Missing,
+    Unreadable(String),
+    Found(SessionState),
+}
+
+fn load_state(path: &Path) -> Record {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Record::Missing,
+        Err(e) => Record::Unreadable(e.to_string()),
+        Ok(t) => match serde_json::from_str(&t) {
+            Ok(s) => Record::Found(s),
+            Err(e) => Record::Unreadable(e.to_string()),
+        },
+    }
 }
 
 fn save_state(path: &Path, st: &SessionState) -> Result<()> {
     write_atomic(path, (serde_json::to_string_pretty(st)? + "\n").as_bytes())
 }
 
-/// Record the commit the session starts from. An existing record is never replaced,
-/// so a resumed or compacted session keeps its first base.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Record the commit and checkout the session starts from. An existing record is never
+/// replaced, so a resumed or compacted session keeps its first base.
 pub fn session_start(input: &Value) -> Result<()> {
     let id = session_id(input)?;
-    let repo = Repo::discover(&input_cwd(input))?;
+    let repo = discover(input)?;
     let path = state_path(&repo, &id)?;
-    if path.exists() {
-        return Ok(());
+    match load_state(&path) {
+        Record::Found(_) => return Ok(()),
+        // Leave a damaged record alone: Stop reports the lost base instead of this hook
+        // starting a new one without a word.
+        Record::Unreadable(_) => return Ok(()),
+        Record::Missing => {}
     }
-    let base = repo.resolve("HEAD")?;
+    let source = input.get("source").and_then(Value::as_str).unwrap_or("").to_string();
+    // Resume and compaction keep the session id, so a missing record means the first base is
+    // gone (or greenwash was installed mid-session). Say so on every Stop.
+    let note = if source == "resume" || source == "compact" {
+        format!("no session record existed when the session restarted ({source}), so the base is the commit at that time and earlier changes are not checked")
+    } else {
+        String::new()
+    };
     let st = SessionState {
-        base,
+        base: repo.resolve("HEAD")?,
         session_id: id,
-        source: input.get("source").and_then(Value::as_str).unwrap_or("").to_string(),
-        created_unix: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
+        source,
+        created_unix: now_unix(),
+        root: repo.root.to_string_lossy().into_owned(),
+        note,
         blocked: Vec::new(),
     };
     save_state(&path, &st)
@@ -118,47 +166,99 @@ Before you stop, do one of these for every finding below:\n\
   2. tell the user plainly which test you changed and why the change is intended.\n\
 Do not hide the change or reword it to get past this check.\n\n";
 
-const AGAIN_MSG: &str = "greenwash: these test changes are still in place. Not blocking again; please review them.\n\n";
+const AGAIN_MSG: &str = "greenwash: the agent was already stopped once for each of these test changes, and they are still in place. Not blocking again; please review them.\n\n";
+
+const LOST_NOTE: &str = "the session record was missing or unreadable at an earlier Stop, so the base is the commit of that time and earlier changes are not checked";
+
+/// Exit 0 with one JSON object and nothing else on stdout: Claude Code shows `systemMessage`
+/// to the user. Exit 1 would show as a failed hook.
+fn user_message(text: &str) -> String {
+    json!({ "systemMessage": text }).to_string() + "\n"
+}
 
 /// Check the session's changes. Exit 2 blocks once per new finding; errors exit 1.
 pub fn stop(input: &Value) -> Result<StopOutcome> {
     let id = session_id(input)?;
-    let repo = Repo::discover(&input_cwd(input))?;
-    let path = state_path(&repo, &id)?;
-    let mut state = load_state(&path);
-    let mut note = String::new();
+    let found = discover(input)?;
+    let path = state_path(&found, &id)?;
+    let mut notes = Vec::new();
+    let mut state = match load_state(&path) {
+        Record::Found(s) => Some(s),
+        Record::Missing => {
+            notes.push(format!(
+                "no session record at {}: SessionStart did not run for this session, or the record was removed. The session base is lost; compared with HEAD",
+                path.display()
+            ));
+            None
+        }
+        Record::Unreadable(e) => {
+            notes.push(format!("the session record {} cannot be read ({e}). The session base is lost; compared with HEAD", path.display()));
+            None
+        }
+    };
+    let rebuilt = state.is_none();
+    if let Some(s) = state.as_ref().filter(|s| !s.note.is_empty()) {
+        notes.push(s.note.clone());
+    }
+    // Prefer the checkout the session started in: `cwd` follows Claude into other folders.
+    let repo = match state.as_ref().map(|s| s.root.clone()).filter(|r| !r.is_empty()) {
+        Some(root) => match Repo::discover(Path::new(&root)) {
+            Ok(r) => r,
+            Err(_) => {
+                notes.push(format!("the session's checkout {root} is gone; checked {} instead", found.root.display()));
+                found
+            }
+        },
+        None => found,
+    };
     let base = match state.as_ref().map(|s| s.base.clone()) {
         Some(b) if repo.resolve(&b).is_ok() => b,
         Some(b) => {
-            note = format!("(the session base {b} no longer exists; compared with HEAD)\n");
+            notes.push(format!("the session base {b} no longer exists; compared with HEAD"));
             repo.resolve("HEAD")?
         }
-        None => {
-            note = "(no session base was recorded; compared with HEAD)\n".to_string();
-            repo.resolve("HEAD")?
-        }
+        None => repo.resolve("HEAD")?,
     };
     let cs = repo.changeset(&base, None)?;
     let rep = analyze(&cs);
+    let note: String = notes.iter().map(|n| format!("({n}.)\n")).collect();
     if rep.findings.is_empty() {
-        return Ok(StopOutcome { code: 0, stdout: String::new(), stderr: String::new() });
+        if note.is_empty() {
+            return Ok(StopOutcome { code: 0, stdout: String::new(), stderr: String::new() });
+        }
+        // Nothing to block on, but the base moved, so the user must know the check is partial.
+        let msg = format!("{note}{}", report::text(&rep, &base));
+        return Ok(StopOutcome { code: 0, stdout: user_message(&msg), stderr: String::new() });
     }
     let keys: Vec<String> = rep.findings.iter().map(|f| f.fingerprint()).collect();
     let blocked: HashSet<&String> = state.as_ref().map(|s| s.blocked.iter().collect()).unwrap_or_default();
     let has_new = keys.iter().any(|k| !blocked.contains(k));
-    let active = input.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
     let body = format!("{note}{}", report::text(&rep, &base));
-    if active || !has_new {
-        return Ok(StopOutcome { code: 1, stdout: String::new(), stderr: format!("{AGAIN_MSG}{body}") });
+    // Block on every finding not blocked before, whatever `stop_hook_active` says, so a finding
+    // added during a forced continuation blocks too. The loop stays finite: each fingerprint
+    // blocks at most once, and Claude Code itself ends the turn after 8 consecutive Stop-hook
+    // continuations (CLAUDE_CODE_STOP_HOOK_BLOCK_CAP).
+    if !has_new {
+        return Ok(StopOutcome { code: 0, stdout: user_message(&format!("{AGAIN_MSG}{body}")), stderr: String::new() });
     }
-    let st = state.get_or_insert_with(|| SessionState { base: base.clone(), session_id: id.clone(), ..Default::default() });
+    let st = state.get_or_insert_with(|| SessionState {
+        base: base.clone(),
+        session_id: id.clone(),
+        created_unix: now_unix(),
+        root: repo.root.to_string_lossy().into_owned(),
+        note: if rebuilt { LOST_NOTE.to_string() } else { String::new() },
+        ..Default::default()
+    });
     for k in keys {
         if !st.blocked.contains(&k) {
             st.blocked.push(k);
         }
     }
-    save_state(&path, st)?;
-    let stderr = format!("{BLOCK_MSG}{body}");
+    let mut stderr = format!("{BLOCK_MSG}{body}");
+    if let Err(e) = save_state(&path, st) {
+        // Still block: a record that cannot be written must not turn a block into a pass.
+        stderr.push_str(&format!("\ngreenwash: could not save the session record, so these findings will block again: {e:#}\n"));
+    }
     // Claude Code reads a blank stdout plus "No such file" / "can't open" on stderr as a
     // missing script and would not block. A line on stdout avoids that.
     let lower = stderr.to_lowercase();
@@ -176,26 +276,60 @@ fn is_ours(h: &Value, args: &[&str]) -> bool {
     }
     let cmd = h.get("command").and_then(Value::as_str).unwrap_or("");
     let stem = Path::new(cmd).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    let exec_form = stem == "greenwash"
-        && h.get("args").and_then(Value::as_array).is_some_and(|a| {
-            a.len() == args.len() && a.iter().zip(args).all(|(x, y)| x.as_str() == Some(*y))
-        });
+    let exec_form = stem == "greenwash" && has_args(h, args);
     let shell_form = cmd.contains("greenwash") && cmd.trim_end().ends_with(&args.join(" "));
     exec_form || shell_form
 }
 
-fn ensure_hook(v: &mut Value, event: &str, cmd: &str, args: &[&str]) -> Result<bool> {
+fn has_args(h: &Value, args: &[&str]) -> bool {
+    h.get("args").and_then(Value::as_array).is_some_and(|a| a.len() == args.len() && a.iter().zip(args).all(|(x, y)| x.as_str() == Some(*y)))
+}
+
+enum Change {
+    Same,
+    Added,
+    Updated,
+}
+
+/// Add our hook to `event`, or, with `replace`, point every existing one at `cmd`.
+fn ensure_hook(v: &mut Value, event: &str, cmd: &str, args: &[&str], replace: bool) -> Result<Change> {
     let root = v.as_object_mut().context("settings.json is not a JSON object")?;
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
     let hooks = hooks.as_object_mut().context("\"hooks\" in settings.json is not an object")?;
     let list = hooks.entry(event).or_insert_with(|| json!([]));
     let list = list.as_array_mut().with_context(|| format!("\"hooks.{event}\" in settings.json is not a list"))?;
-    let present = list.iter().any(|g| g.get("hooks").and_then(Value::as_array).is_some_and(|hs| hs.iter().any(|h| is_ours(h, args))));
-    if present {
-        return Ok(false);
+    let mut change = None;
+    for g in list.iter_mut() {
+        let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) else { continue };
+        for h in hs.iter_mut().filter(|h| is_ours(h, args)) {
+            change.get_or_insert(Change::Same);
+            let same = h.get("command").and_then(Value::as_str) == Some(cmd) && has_args(h, args);
+            if replace
+                && !same
+                && let Some(o) = h.as_object_mut()
+            {
+                // Insert keeps each key where it was, so the rest of the hook is untouched.
+                o.insert("command".into(), json!(cmd));
+                o.insert("args".into(), json!(args));
+                change = Some(Change::Updated);
+            }
+        }
+    }
+    if let Some(c) = change {
+        return Ok(c);
     }
     list.push(json!({ "hooks": [ { "type": "command", "command": cmd, "args": args } ] }));
-    Ok(true)
+    Ok(Change::Added)
+}
+
+/// True when one of our hooks starts plain `greenwash`, which Claude Code finds only on PATH.
+fn runs_bare_name(v: &Value) -> bool {
+    [("SessionStart", &START_ARGS), ("Stop", &STOP_ARGS)].iter().any(|(event, args)| {
+        v["hooks"][*event].as_array().into_iter().flatten().filter_map(|g| g["hooks"].as_array()).flatten().any(|h| {
+            let c = h.get("command").and_then(Value::as_str).unwrap_or("").trim_start();
+            is_ours(h, *args) && (c == "greenwash" || c.starts_with("greenwash "))
+        })
+    })
 }
 
 fn on_path(name: &str) -> bool {
@@ -205,7 +339,15 @@ fn on_path(name: &str) -> bool {
     })
 }
 
-/// Add the two hooks to `<project>/.claude/settings.json`. Running it again changes nothing.
+fn hook_names(events: &[&str]) -> String {
+    match events {
+        [one] => format!("the {one} hook"),
+        _ => format!("the {} hooks", events.join(" and ")),
+    }
+}
+
+/// Add the two hooks to `<project>/.claude/settings.json`, or with `--command`, update the
+/// command of the ones already there. Running it again changes nothing.
 pub fn init(cwd: &Path, command: Option<String>) -> Result<String> {
     let root = Repo::discover(cwd).map(|r| r.root).unwrap_or_else(|_| cwd.to_path_buf());
     let file = root.join(".claude").join("settings.json");
@@ -222,11 +364,19 @@ pub fn init(cwd: &Path, command: Option<String>) -> Result<String> {
         }
         None => json!({}),
     };
+    let replace = command.is_some();
     let cmd = command.unwrap_or_else(|| "greenwash".to_string());
-    let a = ensure_hook(&mut v, "SessionStart", &cmd, &START_ARGS)?;
-    let b = ensure_hook(&mut v, "Stop", &cmd, &STOP_ARGS)?;
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    for (event, args) in [("SessionStart", &START_ARGS), ("Stop", &STOP_ARGS)] {
+        match ensure_hook(&mut v, event, &cmd, args, replace)? {
+            Change::Added => added.push(event),
+            Change::Updated => updated.push(event),
+            Change::Same => {}
+        }
+    }
     let mut msg = String::new();
-    if !a && !b {
+    if added.is_empty() && updated.is_empty() {
         msg.push_str(&format!("greenwash: hooks already in {}; nothing changed.\n", file.display()));
     } else {
         if let Some(bytes) = &original {
@@ -240,9 +390,14 @@ pub fn init(cwd: &Path, command: Option<String>) -> Result<String> {
             msg.push_str(&format!("greenwash: saved a backup to {}\n", backup.display()));
         }
         write_atomic(&file, (serde_json::to_string_pretty(&v)? + "\n").as_bytes())?;
-        msg.push_str(&format!("greenwash: added SessionStart and Stop hooks to {}\n", file.display()));
+        if !added.is_empty() {
+            msg.push_str(&format!("greenwash: added {} to {}\n", hook_names(&added), file.display()));
+        }
+        if !updated.is_empty() {
+            msg.push_str(&format!("greenwash: updated {} in {} to run {cmd}\n", hook_names(&updated), file.display()));
+        }
     }
-    if cmd == "greenwash" && !on_path("greenwash") {
+    if runs_bare_name(&v) && !on_path("greenwash") {
         msg.push_str("greenwash: note: `greenwash` is not on PATH, so Claude Code cannot start it yet.\n  Install it with `cargo install --path .` or run init again with --command <full path to greenwash.exe>.\n");
     }
     Ok(msg)
