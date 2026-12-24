@@ -440,16 +440,14 @@ impl<'a, 't> Py<'a, 't> {
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
-            if n.kind() == "assignment" {
-                if let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) {
-                    if l.kind() == "identifier" {
+            if n.kind() == "assignment"
+                && let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+                    && l.kind() == "identifier" {
                         let name = text(l, self.src).to_string();
                         if !out.iter().any(|(k, _)| *k == name) {
                             out.push((name, self.toks(r)));
                         }
                     }
-                }
-            }
             if matches!(n.kind(), "function_definition" | "class_definition" | "lambda") && n != body {
                 continue;
             }

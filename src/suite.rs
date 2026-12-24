@@ -228,11 +228,10 @@ pub fn table_has_with_locals(param: &Param, binds: &[(String, Vec<String>)], old
     let resolved: Vec<(String, Vec<String>)> = binds
         .iter()
         .map(|(n, v)| {
-            if v.len() == 1 {
-                if let Some((_, val)) = old.locals.iter().find(|(ln, _)| *ln == v[0]) {
+            if v.len() == 1
+                && let Some((_, val)) = old.locals.iter().find(|(ln, _)| *ln == v[0]) {
                     return (n.clone(), val.clone());
                 }
-            }
             (n.clone(), v.clone())
         })
         .collect();

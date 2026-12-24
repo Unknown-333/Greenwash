@@ -405,16 +405,14 @@ impl<'a, 't> Js<'a, 't> {
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
-            if n.kind() == "variable_declarator" {
-                if let (Some(name), Some(value)) = (n.child_by_field_name("name"), n.child_by_field_name("value")) {
-                    if name.kind() == "identifier" && !is_fn(value) {
+            if n.kind() == "variable_declarator"
+                && let (Some(name), Some(value)) = (n.child_by_field_name("name"), n.child_by_field_name("value"))
+                    && name.kind() == "identifier" && !is_fn(value) {
                         let k = text(name, self.src).to_string();
                         if !out.iter().any(|(x, _)| *x == k) {
                             out.push((k, self.toks(value)));
                         }
                     }
-                }
-            }
             if is_fn(n) && n != body {
                 continue;
             }
