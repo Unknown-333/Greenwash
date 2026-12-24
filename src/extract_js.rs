@@ -10,6 +10,11 @@ use crate::suite::{Assertion, Ctx, FileTests, FocusMark, Param, Row, TestCase};
 
 const TEST_BASES: &[&str] = &["test", "it", "xit", "xtest", "fit", "ftest", "specify", "xspecify"];
 const GROUP_BASES: &[&str] = &["describe", "suite", "context", "xdescribe", "fdescribe", "xcontext", "xsuite"];
+/// First parameter names of a callback-style test, which ends when it calls them.
+const DONE_NAMES: &[&str] = &["done", "cb", "callback", "next"];
+/// Calls that hand a caught error on to the test runner.
+const ERROR_SINKS: &[&str] = &["done", "reject", "fail", "next", "cb", "callback"];
+const NEVER_RUNS: &str = "registered in code that never runs";
 
 struct Js<'a, 't> {
     src: &'a str,
@@ -17,6 +22,8 @@ struct Js<'a, 't> {
     lang: Lang,
     helpers: HashMap<String, (Vec<String>, Node<'t>)>,
     consts: HashMap<String, Node<'t>>,
+    /// How often each name is used in the file, not counting its declaration.
+    refs: HashMap<String, usize>,
 }
 
 #[derive(Clone, Default)]
@@ -31,16 +38,161 @@ struct Call<'t> {
     base: String,
     mods: Vec<String>,
     table: Option<Node<'t>>,
-    args: Node<'t>,
 }
+
+/// A callee read as `base.mod1.mod2`, with the table of `.each(table)` if any.
+type Flat<'t> = (String, Vec<String>, Option<Node<'t>>);
 
 pub fn extract(path: &str, src: &str, root: Node, lang: Lang, error_line: Option<usize>) -> FileTests {
     let mut out = FileTests::empty(path, lang);
     out.error_line = error_line;
-    let mut js = Js { src, path, lang, helpers: HashMap::new(), consts: HashMap::new() };
+    let mut refs: HashMap<String, usize> = HashMap::new();
+    let toks = lang::tokens(root, src, lang);
+    for (i, t) in toks.iter().enumerate() {
+        if !declared_at(&toks, i) {
+            *refs.entry(t.clone()).or_default() += 1;
+        }
+    }
+    let mut js = Js { src, path, lang, helpers: HashMap::new(), consts: HashMap::new(), refs };
     js.scan(root, &mut out);
     js.visit(root, &Group::default(), &mut out);
     out
+}
+
+/// Is `toks[i]` the name in its own declaration (`function f`, `const f`)?
+fn declared_at(toks: &[String], i: usize) -> bool {
+    i > 0 && matches!(toks[i - 1].as_str(), "function" | "const" | "let" | "var")
+}
+
+/// How often `name` is used in `toks`, not counting where it is declared.
+fn references(toks: &[String], name: &str) -> usize {
+    (0..toks.len()).filter(|&i| toks[i] == name && !declared_at(toks, i)).count()
+}
+
+fn unparen(mut n: Node) -> Node {
+    while n.kind() == "parenthesized_expression" {
+        match named_children(n).into_iter().find(|c| c.kind() != "comment") {
+            Some(x) => n = x,
+            None => break,
+        }
+    }
+    n
+}
+
+/// `(always false, always true)` for a condition that is a constant.
+fn const_bool(cond: Node, src: &str) -> (bool, bool) {
+    let c = unparen(cond);
+    if is_literal(c, src) {
+        let t = literal_truthy(c, src);
+        return (!t, t);
+    }
+    (false, false)
+}
+
+/// The branch is a `return`, or a block that holds one.
+fn returns(branch: Node) -> bool {
+    branch.kind() == "return_statement" || named_children(branch).iter().any(|x| x.kind() == "return_statement")
+}
+
+/// The first parameter of a function, without a TypeScript annotation wrapper.
+fn first_param(f: Node) -> Option<Node> {
+    if let Some(p) = f.child_by_field_name("parameter") {
+        return Some(p);
+    }
+    let p = named_children(f.child_by_field_name("parameters")?).into_iter().find(|c| c.kind() != "comment")?;
+    match p.kind() {
+        "required_parameter" | "optional_parameter" => p.child_by_field_name("pattern"),
+        "assignment_pattern" => p.child_by_field_name("left"),
+        _ => Some(p),
+    }
+}
+
+/// The local name `skip` gets in a destructured test context: `{ skip }` or `{ skip: s }`.
+fn skip_binding(c: Node, src: &str) -> Option<String> {
+    match c.kind() {
+        "shorthand_property_identifier_pattern" if text(c, src) == "skip" => Some("skip".to_string()),
+        "object_assignment_pattern" => c.child_by_field_name("left").and_then(|l| skip_binding(l, src)),
+        "pair_pattern" => {
+            let k = c.child_by_field_name("key")?;
+            let v = c.child_by_field_name("value")?;
+            (text(k, src) == "skip" && v.kind() == "identifier").then(|| text(v, src).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Local names an `import` statement binds: `import d, { a, b as c } from './x'` gives `[d, a, c]`.
+fn import_bindings(stmt: Node, src: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for clause in named_children(stmt).into_iter().filter(|c| c.kind() == "import_clause") {
+        for c in named_children(clause) {
+            match c.kind() {
+                "identifier" => names.push(text(c, src).to_string()),
+                "namespace_import" => names.extend(
+                    named_children(c).into_iter().filter(|x| x.kind() == "identifier").map(|x| text(x, src).to_string()),
+                ),
+                "named_imports" => {
+                    for s in named_children(c).into_iter().filter(|x| x.kind() == "import_specifier") {
+                        if let Some(id) = s.child_by_field_name("alias").or_else(|| s.child_by_field_name("name")) {
+                            names.push(text(id, src).to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
+/// The local names a `require(...)` or `import(...)` result is bound to:
+/// `const { a, b } = require('./x')` gives `[a, b]`; a bare call gives none.
+fn required_names(call: Node, src: &str) -> Vec<String> {
+    let mut cur = call;
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            "member_expression" | "await_expression" | "parenthesized_expression" | "as_expression" | "non_null_expression" => cur = p,
+            "variable_declarator" => {
+                let mut names = Vec::new();
+                if p.child_by_field_name("value") == Some(cur)
+                    && let Some(n) = p.child_by_field_name("name") {
+                        collect_binding_names(n, src, &mut names);
+                    }
+                return names;
+            }
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
+/// A comparison or a negation checked against `true` / `false` is only as strict
+/// as the comparison: `expect(total > 0).toBe(true)` checks what `toBeGreaterThan(0)` does.
+/// Strict equality (`===`, `==`) inside stays an exact check.
+fn predicate(subject: Option<Node>, src: &str) -> Option<(String, u8, bool)> {
+    let s = unparen(subject?);
+    let op = text(s.child_by_field_name("operator")?, src);
+    match s.kind() {
+        "binary_expression" if matches!(op, ">" | "<" | ">=" | "<=" | "!=" | "!==") => Some(("compare".to_string(), 2, false)),
+        "unary_expression" if op == "!" => Some(("truthy".to_string(), 1, false)),
+        _ => None,
+    }
+}
+
+/// One callee for `cond ? describe.skip : describe`: the branch that runs, with
+/// a conditional skip when the other branch skips and a focus when it focuses.
+fn either<'t>(x: Flat<'t>, y: Flat<'t>) -> Flat<'t> {
+    let skips = |f: &Flat| f.0.starts_with('x') || f.1.iter().any(|m| m == "skip");
+    let focus = |f: &Flat| f.0.starts_with('f') || f.1.iter().any(|m| m == "only");
+    let (mut run, other) = if skips(&x) { (y, x) } else { (x, y) };
+    if skips(&other) && !skips(&run) {
+        run.1.push("skipIf".to_string());
+    }
+    if focus(&other) && !focus(&run) {
+        run.1.push("only".to_string());
+    }
+    run.2 = run.2.or(other.2);
+    run
 }
 
 fn nospace(s: &str) -> String {
@@ -121,7 +273,7 @@ fn collect_binding_names(p: Node, src: &str, out: &mut Vec<String>) {
                 collect_binding_names(pat, src, out);
             }
         }
-        "assignment_pattern" => {
+        "assignment_pattern" | "object_assignment_pattern" => {
             if let Some(l) = p.child_by_field_name("left") {
                 collect_binding_names(l, src, out);
             }
@@ -178,15 +330,35 @@ impl<'a, 't> Js<'a, 't> {
                 }
                 "import_statement" | "export_statement" => {
                     if let Some(s) = n.child_by_field_name("source") {
-                        out.imports.push(string_value(s, src, self.lang));
-                    }
+                        let spec = string_value(s, src, self.lang);
+                        if n.kind() == "import_statement" {
+                            out.import_names.push((spec.clone(), import_bindings(n, src)));
+                        }
+                        out.imports.push(spec);
+                    } else if let Some(r) = named_children(n).into_iter().find(|c| c.kind() == "import_require_clause")
+                        && let Some(s) = r.child_by_field_name("source") {
+                            // TypeScript `import x = require('./x')`.
+                            let spec = string_value(s, src, self.lang);
+                            let names = named_children(r)
+                                .into_iter()
+                                .filter(|c| c.kind() == "identifier")
+                                .map(|c| text(c, src).to_string())
+                                .collect();
+                            out.import_names.push((spec.clone(), names));
+                            out.imports.push(spec);
+                        }
                 }
                 "call_expression" => {
                     let f = n.child_by_field_name("function").map(|f| text(f, src)).unwrap_or("");
                     if (f == "require" || f == "import" || f.ends_with(".mock"))
                         && let Some(a) = args_of(n).first()
                             && a.kind() == "string" {
-                                out.imports.push(string_value(*a, src, self.lang));
+                                let spec = string_value(*a, src, self.lang);
+                                // `jest.mock('./x')` binds no name and comes with an import of its own.
+                                if !f.ends_with(".mock") {
+                                    out.import_names.push((spec.clone(), required_names(n, src)));
+                                }
+                                out.imports.push(spec);
                             }
                 }
                 "function_declaration" => {
@@ -215,16 +387,39 @@ impl<'a, 't> Js<'a, 't> {
         }
     }
 
-    fn flatten(&self, f: Node<'t>) -> Option<(String, Vec<String>, Option<Node<'t>>)> {
+    fn flatten(&self, f: Node<'t>) -> Option<Flat<'t>> {
+        self.flatten_at(f, 0)
+    }
+
+    /// `hops` counts aliases followed, so `const a = b; const b = a;` cannot loop.
+    fn flatten_at(&self, f: Node<'t>, hops: u8) -> Option<Flat<'t>> {
         match f.kind() {
-            "identifier" => Some((text(f, self.src).to_string(), Vec::new(), None)),
+            "identifier" => {
+                let name = text(f, self.src);
+                let base = TEST_BASES.contains(&name) || GROUP_BASES.contains(&name);
+                if !base && hops < 4
+                    && let Some(v) = self.consts.get(name) {
+                        // An alias such as `const maybe = process.env.CI ? describe.skip : describe`.
+                        return self.flatten_at(*v, hops + 1);
+                    }
+                Some((name.to_string(), Vec::new(), None))
+            }
+            "parenthesized_expression" => {
+                let inner = named_children(f).into_iter().find(|c| c.kind() != "comment")?;
+                self.flatten_at(inner, hops)
+            }
+            "ternary_expression" => {
+                let x = self.flatten_at(f.child_by_field_name("consequence")?, hops)?;
+                let y = self.flatten_at(f.child_by_field_name("alternative")?, hops)?;
+                Some(either(x, y))
+            }
             "member_expression" => {
-                let (b, mut m, t) = self.flatten(f.child_by_field_name("object")?)?;
+                let (b, mut m, t) = self.flatten_at(f.child_by_field_name("object")?, hops)?;
                 m.push(text(f.child_by_field_name("property")?, self.src).to_string());
                 Some((b, m, t))
             }
             "call_expression" => {
-                let (b, m, mut t) = self.flatten(f.child_by_field_name("function")?)?;
+                let (b, m, mut t) = self.flatten_at(f.child_by_field_name("function")?, hops)?;
                 let last = m.last().map(String::as_str).unwrap_or("");
                 if last == "each" || last == "for" {
                     let a = f.child_by_field_name("arguments")?;
@@ -253,19 +448,51 @@ impl<'a, 't> Js<'a, 't> {
         if is_fn(first) {
             return None;
         }
-        Some(Call { base, mods, table, args })
+        Some(Call { base, mods, table })
     }
 
-    fn param(&self, table: Option<Node<'t>>, func: Option<Node<'t>>) -> Option<Param> {
+    fn param(&self, table: Option<Node<'t>>, params: &[String]) -> Option<Param> {
         let table = table?;
         let table = if table.kind() == "identifier" {
             self.consts.get(text(table, self.src)).copied().unwrap_or(table)
         } else {
             table
         };
-        let names = func.map(|f| fn_params(f, self.src)).unwrap_or_default();
-        let rows = self.rows(table, names.len());
+        let (names, rows) = match self.template_rows(table) {
+            Some((names, rows)) => (names, Some(rows)),
+            None => (params.to_vec(), self.rows(table, params.len())),
+        };
         Some(Param { names, rows, row_skipped: Vec::new(), table: self.toks(table) })
+    }
+
+    /// A tagged-template table:
+    ///
+    /// ```text
+    /// a    | b    | expected
+    /// ${1} | ${2} | ${3}
+    /// ```
+    ///
+    /// The header names the columns and the substitutions fill them row by row.
+    /// `None` when the template does not have that shape.
+    fn template_rows(&self, table: Node) -> Option<(Vec<String>, Vec<Row>)> {
+        if table.kind() != "template_string" {
+            return None;
+        }
+        let subs: Vec<Node> = named_children(table).into_iter().filter(|c| c.kind() == "template_substitution").collect();
+        let header = self.src.get(table.start_byte() + 1..subs.first()?.start_byte())?;
+        let names: Vec<String> = header.split('|').map(|s| s.trim().to_string()).collect();
+        if names.iter().any(|n| n.is_empty() || n.contains(char::is_whitespace)) || !subs.len().is_multiple_of(names.len()) {
+            return None;
+        }
+        let values: Vec<Vec<String>> = subs
+            .iter()
+            .map(|s| named_children(*s).into_iter().find(|c| c.kind() != "comment").map(|v| self.toks(v)).unwrap_or_default())
+            .collect();
+        let rows = values
+            .chunks(names.len())
+            .map(|row| Row::Keyed(names.iter().cloned().zip(row.iter().cloned()).collect()))
+            .collect();
+        Some((names, rows))
     }
 
     fn rows(&self, table: Node, n_names: usize) -> Option<Vec<Row>> {
@@ -303,24 +530,96 @@ impl<'a, 't> Js<'a, 't> {
         Some(rows)
     }
 
+    /// Find tests and groups. Code that never runs (`if (false) { ... }`, a
+    /// function nothing calls) registers nothing, so its tests count as skipped.
     fn visit(&self, node: Node<'t>, g: &Group, out: &mut FileTests) {
-        if node.kind() == "call_expression"
-            && let Some(c) = self.test_call(node) {
-                self.handle(node, c, g, out);
+        let never = || Group { skip: g.skip.clone().or_else(|| Some(NEVER_RUNS.to_string())), ..g.clone() };
+        match node.kind() {
+            "call_expression" => {
+                if let Some(c) = self.test_call(node) {
+                    self.handle(node, c, g, out);
+                    return;
+                }
+            }
+            "if_statement" => {
+                let (f, t) = node.child_by_field_name("condition").map(|c| const_bool(c, self.src)).unwrap_or((false, false));
+                if f || t {
+                    let dead = never();
+                    let (cons, alt) = (node.child_by_field_name("consequence"), node.child_by_field_name("alternative"));
+                    for ch in lang::children(node) {
+                        let off = (f && Some(ch) == cons) || (t && Some(ch) == alt);
+                        self.visit(ch, if off { &dead } else { g }, out);
+                    }
+                    return;
+                }
+            }
+            "function_declaration" | "variable_declarator" if self.never_called(node) => {
+                let dead = never();
+                for ch in lang::children(node) {
+                    self.visit(ch, &dead, out);
+                }
                 return;
             }
-        let mut cur = node.walk();
-        for ch in node.children(&mut cur) {
+            _ => {}
+        }
+        for ch in lang::children(node) {
             self.visit(ch, g, out);
+        }
+    }
+
+    /// A named function (declaration or function-valued variable) that nothing in
+    /// the file calls or passes on, and that is not exported for other files.
+    fn never_called(&self, node: Node) -> bool {
+        let value_is_fn = node.kind() == "function_declaration" || node.child_by_field_name("value").is_some_and(is_fn);
+        let Some(name) = node.child_by_field_name("name").filter(|n| n.kind() == "identifier") else {
+            return false;
+        };
+        let exported = std::iter::successors(node.parent(), |p| p.parent()).take(2).any(|p| p.kind() == "export_statement");
+        value_is_fn && !exported && self.refs.get(text(name, self.src)).copied().unwrap_or(0) == 0
+    }
+
+    /// The function passed to `test(...)` / `describe(...)`: the last function
+    /// literal or, for a test, a function of this file passed by name (`test('x', run)`).
+    fn callback(&self, args: &[Node<'t>], by_name: bool) -> Option<Node<'t>> {
+        args.iter().skip(1).rev().copied().find_map(|a| {
+            if is_fn(a) {
+                return Some(a);
+            }
+            if by_name && a.kind() == "identifier" {
+                return self.helpers.get(text(a, self.src)).and_then(|(_, body)| body.parent());
+            }
+            None
+        })
+    }
+
+    /// The call that skips a test through its context: `ctx.skip()`, or a bare
+    /// `skip()` when the context is destructured (`({ skip }) => ...`).
+    fn ctx_skip(&self, f: Node, body: Node) -> Option<String> {
+        let p = first_param(f)?;
+        match p.kind() {
+            "identifier" => {
+                let needle = format!("{}.skip(", text(p, self.src));
+                nospace(text(body, self.src)).contains(&needle).then_some(needle)
+            }
+            "object_pattern" => {
+                let local = named_children(p).into_iter().find_map(|c| skip_binding(c, self.src))?;
+                let toks = self.toks(body);
+                let called = (0..toks.len().saturating_sub(1)).any(|i| {
+                    toks[i] == local && toks[i + 1] == "(" && (i == 0 || !matches!(toks[i - 1].as_str(), "." | "?."))
+                });
+                called.then(|| format!("{local}("))
+            }
+            _ => None,
         }
     }
 
     fn handle(&self, node: Node<'t>, c: Call<'t>, g: &Group, out: &mut FileTests) {
         let src = self.src;
         let args = args_of(node);
-        let _ = c.args;
         let name = string_value(args[0], src, self.lang);
-        let func = args.iter().rev().copied().find(|a| is_fn(*a));
+        let is_group = GROUP_BASES.contains(&c.base.as_str());
+        let func = self.callback(&args, !is_group);
+        let params = func.map(|f| fn_params(f, src)).unwrap_or_default();
         let has = |m: &str| c.mods.iter().any(|x| x == m);
         let own_skip = if c.base.starts_with('x') || has("skip") {
             Some(snippet_head(node, src))
@@ -338,8 +637,7 @@ impl<'a, 't> Js<'a, 't> {
         if focus {
             out.focus.push(FocusMark { full: full.clone(), line: line(node), text: snippet_head(node, src) });
         }
-        let is_group = GROUP_BASES.contains(&c.base.as_str());
-        let param = if has("each") || has("for") { self.param(c.table, func) } else { None };
+        let param = if has("each") || has("for") { self.param(c.table, &params) } else { None };
         if is_group {
             let inner = Group {
                 names,
@@ -357,30 +655,11 @@ impl<'a, 't> Js<'a, 't> {
         let mut assertions = Vec::new();
         let mut early_return = None;
         let mut ctx_skip = None;
-        if let Some(b) = body {
-            let w = Walker { js: self, test_body: b };
+        if let (Some(f), Some(b)) = (func, body) {
+            let w = Walker { js: self, test_body: b, params: &params };
             w.walk(b, Ctx::default(), &mut assertions);
-            if b.kind() == "statement_block" {
-                for st in named_children(b) {
-                    if contains_assertion_syntax(st, src) {
-                        break;
-                    }
-                    if st.kind() == "if_statement"
-                        && let Some(cons) = st.child_by_field_name("consequence")
-                            && (cons.kind() == "return_statement"
-                                || named_children(cons).iter().any(|x| x.kind() == "return_statement"))
-                            {
-                                early_return = Some(line(st));
-                                break;
-                            }
-                }
-            }
-            if let Some(ctx_name) = func.and_then(|f| fn_params(f, src).into_iter().next()) {
-                let needle = format!("{ctx_name}.skip(");
-                if nospace(text(b, src)).contains(&needle) {
-                    ctx_skip = Some(needle);
-                }
-            }
+            early_return = w.early_return(b);
+            ctx_skip = self.ctx_skip(f, b);
         }
         out.tests.push(TestCase {
             file: self.path.to_string(),
@@ -452,11 +731,10 @@ impl<'a, 't> Js<'a, 't> {
             if lit && exp_lit && level > 0 {
                 let both_same = !a.expected.is_empty() && a.subject == a.expected;
                 let truthy_kind = matches!(family, "truthy" | "defined" | "not_null" | "not_undefined");
+                // Two different constants always fail, as strongly as fail(): the level stays.
                 if (family == "eq" && (both_same || e.is_empty())) || (truthy_kind && literal_truthy(sn, src)) {
                     a.level = 0;
                     a.note = Some("checks a constant".into());
-                } else if family == "eq" && !both_same {
-                    // Always fails: as strong as fail().
                 }
             } else if (family == "eq" || family == "not_eq") && !a.subject.is_empty() && a.subject == a.expected {
                 a.level = 0;
@@ -483,15 +761,11 @@ fn snippet_head(node: Node, src: &str) -> String {
     t.chars().take(80).collect()
 }
 
-/// Could this subtree fail a test?
-fn contains_assertion_syntax(node: Node, src: &str) -> bool {
-    let t = text(node, src);
-    t.contains("expect") || t.contains("assert") || t.contains("should")
-}
-
 struct Walker<'w, 'a, 't> {
     js: &'w Js<'a, 't>,
     test_body: Node<'t>,
+    /// Parameter names of the function being walked (the test or a helper).
+    params: &'w [String],
 }
 
 /// The parts of an `expect(x)....matcher(args)` chain.
@@ -514,8 +788,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     out.extend(v);
                     return;
                 }
+                let c = Ctx { floating: ctx.floating || self.floating_chain(node), ..ctx };
                 for ch in named_children(node) {
-                    self.walk(ch, ctx, out);
+                    self.walk(ch, c, out);
                 }
             }
             "member_expression" => {
@@ -534,13 +809,13 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 let mut c = ctx;
                 for st in named_children(node) {
                     self.walk(st, c, out);
-                    if matches!(st.kind(), "return_statement" | "throw_statement") {
+                    if matches!(st.kind(), "return_statement" | "throw_statement") || self.always_returns(st) {
                         c.unreachable = true;
                     }
                 }
             }
             "if_statement" => {
-                let (f, t) = node.child_by_field_name("condition").map(|c| self.const_bool(c)).unwrap_or((false, false));
+                let (f, t) = node.child_by_field_name("condition").map(|c| const_bool(c, self.src())).unwrap_or((false, false));
                 if let Some(cons) = node.child_by_field_name("consequence") {
                     self.walk(cons, Ctx { dead: ctx.dead || f, ..ctx }, out);
                 }
@@ -551,7 +826,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             "try_statement" => {
                 let handler = node.child_by_field_name("handler");
                 let swallow = handler.is_some_and(|h| {
-                    !contains_kind(h, &["throw_statement"]) && {
+                    !contains_kind(h, &["throw_statement"]) && !self.passes_error(h) && {
                         let mut v = Vec::new();
                         self.walk(h, Ctx::default(), &mut v);
                         v.is_empty()
@@ -600,34 +875,85 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         if name.is_empty() {
             return 1;
         }
-        let toks = lang::tokens(self.test_body, self.src(), self.js.lang);
-        let mut n = 0;
-        for (i, t) in toks.iter().enumerate() {
-            if t != name {
-                continue;
-            }
-            let prev = if i > 0 { toks[i - 1].as_str() } else { "" };
-            if prev == "function" || prev == "const" || prev == "let" || prev == "var" {
-                continue;
-            }
-            n += 1;
-        }
-        n
+        references(&lang::tokens(self.test_body, self.src(), self.js.lang), name)
     }
 
-    fn const_bool(&self, cond: Node) -> (bool, bool) {
-        let mut c = cond;
-        while c.kind() == "parenthesized_expression" {
-            match named_children(c).into_iter().next() {
-                Some(x) => c = x,
-                None => break,
+    /// `if (true) return;` ends the test as surely as a bare `return`.
+    fn always_returns(&self, st: Node) -> bool {
+        st.kind() == "if_statement"
+            && st.child_by_field_name("condition").is_some_and(|c| const_bool(c, self.src()).1)
+            && st.child_by_field_name("consequence").is_some_and(returns)
+    }
+
+    /// Line of an `if (...)` whose branch returns, placed before the first
+    /// assertion that can fail: the test may end before it checks anything.
+    /// Decided by statement order, so `const expected = 7` before the guard does not hide it.
+    fn early_return(&self, body: Node<'t>) -> Option<usize> {
+        if body.kind() != "statement_block" {
+            return None;
+        }
+        for st in named_children(body) {
+            if st.kind() == "if_statement"
+                && let Some(cons) = st.child_by_field_name("consequence")
+                    && returns(cons) && !self.checks(cons) {
+                        return Some(line(st));
+                    }
+            if self.checks(st) {
+                return None;
             }
         }
-        if is_literal(c, self.src()) {
-            let t = literal_truthy(c, self.src());
-            return (!t, t);
+        None
+    }
+
+    /// Does this code hold an assertion that can fail?
+    fn checks(&self, node: Node<'t>) -> bool {
+        let mut v = Vec::new();
+        self.walk(node, Ctx::default(), &mut v);
+        v.iter().any(|a| a.level >= 1)
+    }
+
+    /// `catch (e) { done(e) }`: the handler hands the error on to the runner, through
+    /// `done`, `reject`, `fail`, ... or a callback the function received.
+    fn passes_error(&self, handler: Node) -> bool {
+        let src = self.src();
+        let Some(err) = handler.child_by_field_name("parameter").filter(|p| p.kind() == "identifier") else {
+            return false;
+        };
+        let err = text(err, src);
+        let sink_name = |n: Node| n.kind() == "identifier" && {
+            let t = text(n, src);
+            ERROR_SINKS.contains(&t) || self.params.iter().any(|p| p == t)
+        };
+        let sink = |f: Node| match f.kind() {
+            // `done.fail(e)`, `deferred.reject(e)`
+            "member_expression" => {
+                f.child_by_field_name("object").is_some_and(sink_name)
+                    || f.child_by_field_name("property").is_some_and(|p| ERROR_SINKS.contains(&text(p, src)))
+            }
+            _ => sink_name(f),
+        };
+        let mut stack = vec![handler];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "call_expression"
+                && n.child_by_field_name("function").is_some_and(sink)
+                    && args_of(n).iter().any(|a| lang::tokens(*a, src, self.js.lang).iter().any(|t| t == err)) {
+                        return true;
+                    }
+            stack.extend(named_children(n));
         }
-        (false, false)
+        false
+    }
+
+    /// A `.then` / `.catch` / `.finally` chain the test neither awaits nor returns:
+    /// the test can end before its callbacks run. A callback-style test waits for
+    /// `done`, so its chains do not count.
+    fn floating_chain(&self, call: Node) -> bool {
+        let Some(f) = call.child_by_field_name("function").filter(|f| f.kind() == "member_expression") else {
+            return false;
+        };
+        f.child_by_field_name("property").is_some_and(|p| matches!(text(p, self.src()), "then" | "catch" | "finally"))
+            && !self.params.first().is_some_and(|p| DONE_NAMES.contains(&p.as_str()))
+            && !self.awaited(call)
     }
 
     /// `expect(x).a.b.matcher`: find the root `expect(...)` call under a member chain.
@@ -695,6 +1021,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     ("null".into(), 3, false)
                 } else if first_lit("undefined") {
                     ("undefined".into(), 3, false)
+                } else if (first_lit("true") || first_lit("false"))
+                    && let Some(p) = predicate(subject, self.src()) {
+                    p
                 } else {
                     ("eq".into(), 3, true)
                 }
@@ -702,7 +1031,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             "toBeNull" | "null" => ("null".into(), 3, false),
             "toBeUndefined" | "undefined" => ("undefined".into(), 3, false),
             "toBeNaN" | "NaN" => ("nan".into(), 3, false),
-            "true" | "false" => ("eq".into(), 3, false),
+            "true" | "false" => predicate(subject, self.src()).unwrap_or(("eq".into(), 3, false)),
             "toHaveBeenCalledWith" | "toBeCalledWith" | "toHaveBeenLastCalledWith" | "lastCalledWith"
             | "toHaveBeenNthCalledWith" | "nthCalledWith" | "calledWith" | "calledWithExactly" => ("called_with".into(), 3, false),
             "toHaveReturnedWith" | "toReturnWith" | "toHaveLastReturnedWith" | "lastReturnedWith"
@@ -739,10 +1068,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         } else {
             (family, level)
         };
-        let mut sym = symmetric && !neg;
-        if family == "eq" && !sym && args.is_empty() {
-            sym = false;
-        }
+        let sym = symmetric && !neg;
         if let Some(first) = args.first() {
             let t = lang::tokens(*first, self.src(), js.lang);
             if t.len() >= 3 && t[0] == "expect" && t[1] == "." {
@@ -805,7 +1131,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     "isNull" => js.mk("null", 3, a0, &[], false, call),
                     "isUndefined" => js.mk("undefined", 3, a0, &[], false, call),
                     "exists" | "isDefined" | "isNotNull" => js.mk("defined", 1, a0, &[], false, call),
-                    "throws" | "rejects" | "throw" => js.mk("raises", if args.len() > 1 { 3 } else { 1 }, None, args.get(1..).unwrap_or(&[]), false, call),
+                    "throws" | "rejects" | "throw" => js.mk("raises", if args.len() > 1 { 3 } else { 1 }, a0, args.get(1..).unwrap_or(&[]), false, call),
                     "match" | "include" | "includes" => js.mk("contains", 2, a0, tail, false, call),
                     "lengthOf" => js.mk("length", 2, a0, tail, false, call),
                     "instanceOf" => js.mk("instance", 2, a0, tail, false, call),
@@ -834,7 +1160,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     return None;
                 }
                 let mut inner = Vec::new();
-                let sub = Walker { js, test_body: *body };
+                let sub = Walker { js, test_body: *body, params };
                 sub.walk(*body, Ctx { depth: ctx.depth + 1, ..Ctx::default() }, &mut inner);
                 if inner.is_empty() {
                     return None;
