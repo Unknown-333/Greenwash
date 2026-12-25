@@ -10,6 +10,7 @@ pub enum Lang {
     Py,
     Java,
     Go,
+    Rust,
 }
 
 impl Lang {
@@ -25,6 +26,7 @@ impl Lang {
             Lang::Py => tree_sitter_python::LANGUAGE.into(),
             Lang::Java => tree_sitter_java::LANGUAGE.into(),
             Lang::Go => tree_sitter_go::LANGUAGE.into(),
+            Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
         }
     }
 }
@@ -44,6 +46,7 @@ pub fn lang_of(path: &str) -> Option<Lang> {
         "tsx" => Some(Lang::Tsx),
         "java" => Some(Lang::Java),
         "go" => Some(Lang::Go),
+        "rs" => Some(Lang::Rust),
         _ => None,
     }
 }
@@ -53,6 +56,9 @@ pub fn is_test_file(path: &str) -> bool {
     let Some(lang) = lang_of(path) else {
         return false;
     };
+    if lang == Lang::Rust {
+        return crate::extract_rust::is_test_file(path);
+    }
     let name = file_name(path);
     if lang == Lang::Java {
         return crate::extract_java::is_test_file(path);
@@ -147,7 +153,8 @@ fn parse_with(lang: Lang, text: &str) -> Option<Parsed> {
 /// then points at that error rather than at the blanked syntax.
 pub fn parse(lang: Lang, text: &str) -> Option<Parsed> {
     let first = parse_with(lang, text)?;
-    if first.error_line.is_none() || lang.is_py() {
+    // The retries below fix JavaScript and TypeScript syntax only.
+    if first.error_line.is_none() || !matches!(lang, Lang::Js | Lang::Ts | Lang::Tsx) {
         return Some(first);
     }
     if lang == Lang::Js
