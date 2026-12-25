@@ -1,6 +1,7 @@
 //! greenwash: catch changes that make a test suite check less.
 //! Deterministic: no LLM, no network, never runs the code it reads.
 
+pub mod agents;
 pub mod analyze;
 pub mod extract_js;
 pub mod extract_py;
