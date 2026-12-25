@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, anyhow};
@@ -67,6 +67,10 @@ enum Format {
     Json,
     /// GitHub Actions annotations (`::error file=...`) followed by the text report.
     Github,
+    /// SARIF 2.1.0, for GitHub code scanning (upload-sarif) and other SARIF tools.
+    Sarif,
+    /// Markdown, for a GitHub job summary or a pull request comment.
+    Markdown,
 }
 
 #[derive(Subcommand)]
@@ -86,6 +90,9 @@ enum Cmd {
         /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
+        /// Also append the Markdown report to this file, for example "$GITHUB_STEP_SUMMARY".
+        #[arg(long, value_name = "FILE")]
+        summary: Option<PathBuf>,
     },
     /// Compare two folders laid out like a repository, without git.
     #[command(after_help = COMPARE_HELP)]
@@ -97,6 +104,9 @@ enum Cmd {
         /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
+        /// Also append the Markdown report to this file, for example "$GITHUB_STEP_SUMMARY".
+        #[arg(long, value_name = "FILE")]
+        summary: Option<PathBuf>,
     },
     /// Add the SessionStart and Stop hooks to this project's .claude/settings.json.
     #[command(after_help = INIT_HELP)]
@@ -169,14 +179,27 @@ fn run_hook(which: &HookCmd) -> u8 {
     }
 }
 
-fn emit(rep: &Report, base: &str, format: Format) -> u8 {
+/// Print the report in `format`, and append the Markdown report to `summary` when given
+/// (written first, so a summary that cannot be written is a tool error before any output).
+fn emit(rep: &Report, base: &str, format: Format, summary: Option<&Path>) -> anyhow::Result<u8> {
+    if let Some(path) = summary {
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            // A blank line keeps the report apart from what an earlier step wrote.
+            let gap = if f.metadata()?.len() > 0 { "\n" } else { "" };
+            f.write_all(format!("{gap}{}", report::markdown(rep, base)).as_bytes())
+        };
+        write().with_context(|| format!("cannot write the summary to {}", path.display()))?;
+    }
     let out = match format {
         Format::Text => report::text(rep, base),
         Format::Json => report::json(rep, base),
         Format::Github => report::github(rep, base),
+        Format::Sarif => report::sarif(rep),
+        Format::Markdown => report::markdown(rep, base),
     };
     print!("{out}");
-    if rep.findings.is_empty() { 0 } else { 1 }
+    Ok(if rep.findings.is_empty() { 0 } else { 1 })
 }
 
 /// Keep only the findings and warnings of `rep` that `other` also reports. The old text is not
@@ -190,7 +213,7 @@ fn keep_shared(rep: &mut Report, other: &Report) {
 
 fn run(cli: Cli) -> anyhow::Result<u8> {
     match cli.cmd {
-        Cmd::Check { base, head, staged, format } => {
+        Cmd::Check { base, head, staged, format, summary } => {
             let repo = Repo::discover(&std::env::current_dir()?).map_err(|e| {
                 anyhow!("{e:#}\n  `greenwash check` needs git on PATH and must run inside a git checkout; to compare two folders, use `greenwash compare <before> <after>`")
             })?;
@@ -212,14 +235,14 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                     keep_shared(&mut rep, &analyze::analyze_all(&sets));
                 }
             }
-            Ok(emit(&rep, &base_id, format))
+            emit(&rep, &base_id, format, summary.as_deref())
         }
-        Cmd::Compare { before, after, format } => {
+        Cmd::Compare { before, after, format, summary } => {
             // load_dirs names each missing folder or file itself.
             let mut cs = fixture::load_dirs(&before, &after).context("compare takes two folders")?;
             config::load_dir(&before)?.apply(&mut cs);
             let rep = analyze::analyze(&cs);
-            Ok(emit(&rep, "(folders)", format))
+            emit(&rep, "(folders)", format, summary.as_deref())
         }
         Cmd::Init { command } => {
             let msg = hooks::init(&std::env::current_dir()?, command)?;
