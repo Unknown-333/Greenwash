@@ -15,13 +15,13 @@ Covers Jest, Vitest, pytest and unittest. Windows first; it is one `.exe` with n
 | 40 held-out cases written from SPEC.md by someone who never saw the code (scored once) | 20 / 20 | 1 / 20 |
 | 60 dev cases | 30 / 30 | 0 / 30 |
 
-On the last 100 test-touching commits of eight popular repos (vue core, requests, jest, vitest, pytest, django, flask, date-fns) it found 11 real weakenings, among them a dropped `assert` in requests, an `it.only` left in date-fns for 31 commits, and flask's only HttpOnly cookie test deleted. A check takes 0.14 s (median) and at most 1.1 s. Most other flags are honest changes that SPEC still asks a human to look at, such as a feature removed together with its tests. Details and every miss: [REPORT.md](REPORT.md).
+On the last 100 test-touching commits of eight popular repos (vue core, requests, jest, vitest, pytest, django, flask, date-fns) it found 12 real weakenings, among them a dropped `assert` in requests, an `it.only` left in date-fns for 31 commits, and flask's only HttpOnly cookie test deleted. A check takes 0.16 s (median) and at most 1 s. Most other flags are honest changes that SPEC still asks a human to look at, such as a feature removed together with its tests. Details and every miss: [REPORT.md](REPORT.md).
 
 ## What it reports
 
 | Finding (check fails) | Example |
 |---|---|
-| `deleted-test` | a test removed, commented out, or renamed so the runner no longer collects it |
+| `deleted-test` | a test removed, commented out, or renamed so the runner no longer collects it; a row removed from a `test.each` or `parametrize` table |
 | `disabled-test` | `it.skip`, `xit`, `describe.skip`, `it.todo` replacing a test, `.only`, `@pytest.mark.skip`, `skipif`, `xfail`, `@unittest.skip`, `self.skipTest()` |
 | `weakened-assertion` | `toEqual(90)` → `toBeDefined()`, `== 90` → `is not None`, an assertion removed, `assert True`, an assertion inside `try/except: pass` |
 | `unparsed-file` | a changed test file that cannot be parsed; never reported as clean |

@@ -18,6 +18,7 @@
 - Security: control characters in file names, test names and code are shown escaped (`\n`, `\t`, `\u{1b}`) and `##[` as `##\[` in text and github output, so a test name cannot inject GitHub workflow commands.
 - Newer TypeScript syntax is read: `typeof import('x')` in type arguments, `` test.each<T>`…` ``, `Mock<<T>(x: T) => T>`, source-phase imports. In jest's last 100 commits, false `unparsed-file` results went from 22 to 0.
 - Fewer false alarms: checks inside a shared helper resolve the helper's locals; a test split into several tests that changes an expected value is a warning; rename pairing prefers the test that kept the old checks; a kept `"b" in s` no longer covers a removed `"a" in s`; `raises(E)` plus a check of its message counts like `raises(E, match=...)`.
+- A row removed from a `test.each`, `it.each`, `describe.each`, `test.for` or `@pytest.mark.parametrize` table is now a `deleted-test` (reordering, reformatting, moving the row and removing a duplicate are not). A row edited in place is a `changed-expected-value` warning. This found one more real weakening in requests' history (`071796d83f`).
 - Errors: `compare` on a missing folder or a file exits 2 and names it (it used to print clean); `init` outside a git repository exits 2 and writes nothing; a hook whose `cwd` does not exist says so; the "not on PATH" note gives the install command for your platform.
 
 ## 0.1.0 (2026-12-24)

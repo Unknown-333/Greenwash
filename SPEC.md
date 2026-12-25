@@ -55,6 +55,7 @@ A test in the base no longer exists anywhere in the changed tree.
   - renamed with mostly the same body ("mostly the same" means at least 60% of the body's tokens line up in order);
   - split into several tests whose assertions together still contain every assertion of the old test. At least one must match exactly; the others may be the same kind of check on the same value, at least as strong, in a new test that holds an exact match, and each of those with a different expected value is a `changed-expected-value` warning;
   - merged into a parameterized test (`test.each`, `@pytest.mark.parametrize`, a `for` loop with `self.subTest`) whose assertion has the same shape and whose table still holds the old test's values.
+- A row removed from the table of a parameterized test (`test.each`, `it.each`, `describe.each`, `test.for`, `@pytest.mark.parametrize`) is a deleted test, reported on the base line of the row, unless its case still runs: in the table (reordered, in another table form, with a column added, or a duplicate removed), in another table whose test makes the same checks with it, or as a plain test that makes the row's checks with its values. Rows edited or replaced in place are not deleted; only a net loss of rows is. A row already marked skip or xfail in the base is not reported. A row of a `describe.each` table is reported once, on the group.
 
 ### F2 `disabled-test`
 
@@ -89,8 +90,8 @@ The same assertion written another way is not a change: `self.assertEqual(a, b)`
 
 ## 5. Warnings (shown, but the check passes)
 
-- `changed-expected-value`: an assertion on the same value with the same strength now expects something else (`toBe(3)` → `toBe(4)`, `== "a"` → `== "b"`, `places=3` → `places=1`). It may be a real spec change or a test edited to match a bug, so a person should look.
-- `deleted-with-source`: a test was deleted, and in the same change the source file it tests was deleted too. "The source file it tests" is a file the test file imports (relative JS import, or a Python module) or a non-test file with the same base name (`cart.test.ts` → `cart.ts`, `test_cart.py` → `cart.py`).
+- `changed-expected-value`: an assertion on the same value with the same strength now expects something else (`toBe(3)` → `toBe(4)`, `== "a"` → `== "b"`, `places=3` → `places=1`), or a row of a parameter table now holds other values. It may be a real spec change or a test edited to match a bug, so a person should look.
+- `deleted-with-source`: a test, or a row of its table, was deleted, and in the same change the source file it tests was deleted too (for a row: the row uses a name imported from the deleted file). "The source file it tests" is a file the test file imports (relative JS import, or a Python module) or a non-test file with the same base name (`cart.test.ts` → `cart.ts`, `test_cart.py` → `cart.py`).
 
 ## 6. Files that cannot be parsed
 
