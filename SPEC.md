@@ -1,9 +1,9 @@
-# greenwash v0.1 spec
+# greenwash spec (v0.2)
 
 greenwash compares a **base** version of a repository with a **changed** version and reports changes that make the test suite check less.
 It has no LLM inside and never runs code: the same two trees always give the same output.
 
-Covered test frameworks: **Jest** and **Vitest** (JavaScript and TypeScript), **pytest** and **unittest** (Python).
+Covered test frameworks: **Jest**, **Vitest**, **Mocha** with **Chai**, and the **Node.js test runner** (`node:test`) (JavaScript and TypeScript), **pytest** and **unittest** (Python).
 
 Only problems **introduced by the change** count. A test that was already skipped unconditionally (or `todo`), already empty or already weak in the base is not reported. A test with a conditional skip (`skipif`, `skipIf(cond)`, `runIf`) still runs somewhere, so deleting or weakening it is reported.
 
@@ -13,16 +13,20 @@ A file is a test file if it matches one of these, after the change for added or 
 
 | Language | Extensions | Test file when |
 |---|---|---|
-| JavaScript / TypeScript | `.js .jsx .mjs .cjs .ts .tsx .mts .cts` | the file name ends in `.test.<ext>` or `.spec.<ext>` (so `cart.test.ts`, not `cart.test.disabled.ts`), or any folder in its path is named `__tests__` |
+| JavaScript / TypeScript | `.js .jsx .mjs .cjs .ts .tsx .mts .cts` | the file name ends in `.test.<ext>` or `.spec.<ext>` (so `cart.test.ts`, not `cart.test.disabled.ts`), or any folder in its path is named `__tests__`, or it is a `.js`, `.cjs` or `.mjs` file directly in a folder named `test` (Mocha's default `./test/*.{js,cjs,mjs}`, not its subfolders) |
 | Python | `.py` | the file name starts with `test` (for example `test_cart.py`, `tests.py`) or ends with `_test.py` |
 
-These are the default collection rules of Jest, Vitest, pytest and unittest.
+These are the default collection rules of Jest, Vitest, Mocha, pytest and unittest.
 A test moved into a file that does not match them is no longer collected, so it counts as **deleted**.
-Config files that change the rules (`jest.config.js`, `pytest.ini`, …) are not read in v0.1.
+Config files that change the rules (`jest.config.js`, `.mocharc`, `pytest.ini`, …) are not read. A `.greenwash.toml` at the repository root, read from the **base** revision, can leave paths out: `ignore = ["glob", …]` (`*` and `?` inside one name, `**` any number of folders, a folder pattern covers its contents). Any other key, or a file that does not parse, is a tool error.
 
 ## 2. What a test is
 
 **Jest / Vitest.** A call to `test`, `it`, `xit`, `xtest`, `fit`, or one of these with modifiers (`test.skip`, `it.only`, `test.each(table)`, `test.concurrent`, `it.todo`, `test.skipIf(cond)`, `test.fails`, …), whose first argument is the test name. Calls to `describe`, `suite`, `context`, `xdescribe`, `fdescribe` (with the same modifiers) are **groups**. A test's full name is its group names and its own name joined with ` > `, for example `cart > discount > applies 10%`.
+
+**Mocha.** The same calls plus `specify` (test) and `context`/`xcontext` (group). `it('name')` with no function is pending, like `todo`. `this.skip()` in a test body (a `function`, not an arrow function) or in a `beforeEach` hook of a group is a skip.
+
+**Node.js test runner.** `test`, `it`, `describe` and `suite` from `node:test`, with the options object (`{ skip }`, `{ todo }`, `{ only }`) read as the matching modifier, `t.skip()` / `t.todo()` in the body as a skip, `t.test(...)` subtests as part of their test, and `t.plan(n)` like `expect.assertions(n)`.
 
 **pytest.** A function whose name starts with `test`, at module level or inside a class whose name starts with `Test` (and has no `__init__`). Full name: `test_x` or `TestCart::test_x`.
 
@@ -31,7 +35,7 @@ Config files that change the rules (`jest.config.js`, `pytest.ini`, …) are not
 The **body** of a test is the function passed to `test(...)` or the Python function body.
 An **assertion** is a statement or call that can fail the test:
 
-- Jest / Vitest: `expect(x)` followed by a matcher call (`.toBe(1)`, `.not.toContain(2)`, `.resolves.toEqual(3)`), `expect.assertions(n)`, `expect.hasAssertions()`, node `assert(...)` and `assert.*(...)`, chai `expect(x).to.equal(y)` style chains.
+- Jest / Vitest: `expect(x)` followed by a matcher call (`.toBe(1)`, `.not.toContain(2)`, `.resolves.toEqual(3)`), `expect.assertions(n)`, `expect.hasAssertions()`, node `assert(...)` and `assert.*(...)` (also `t.assert.*`), Chai `expect(x).to.equal(y)` chains, `x.should.equal(y)` and `chai.assert.*`. A Chai chain takes the level of the matching Jest matcher (`.to.equal`/`.to.deep.equal`/`.to.be.true` level 3; `.to.include`/`.to.have.length`/`.to.be.above`/`.to.be.a(...)` level 2; `.to.be.ok`/`.to.exist`/anything after `.not` level 1). A chain that ends in a language word (`expect(x).to.be`), and a chai-as-promised `eventually`/`rejectedWith` that is not awaited, returned or passed to `.notify(done)`, always passes (level 0).
 - Python: `assert` statements, `self.assert*(...)` calls, `self.fail(...)`, `with pytest.raises(...)` / `pytest.raises(...)`, `with self.assertRaises(...)`, mock checks such as `m.assert_called_once_with(...)`, and helper calls named `assert_*`.
 - A call to a helper function defined in the same file that itself contains assertions counts as an assertion with the helper's strength.
 
@@ -99,11 +103,12 @@ If a changed test file cannot be parsed (before or after the change), the tool r
 
 ## 7. Command line
 
-- `greenwash check [--base <ref>] [--head <ref> | --staged] [--format text|json|github]`. Without `--head` or `--staged` the changed side is the working tree.
-- `greenwash compare <before> <after>`: two folders laid out like a repository. A missing folder is a tool error.
+- `greenwash check [--base <ref>] [--head <ref> | --staged] [--format text|json|github|sarif|markdown] [--summary <file>]`. Without `--head` or `--staged` the changed side is the working tree. `--summary` also appends the Markdown report to a file.
+- `greenwash compare <before> <after>` (same `--format` and `--summary`): two folders laid out like a repository. A missing folder is a tool error.
 - Each finding prints the rule, the file and line, and the `before` and `after` code.
 - Exit codes: `0` clean (warnings allowed), `1` findings (including `unparsed-file`), `2` tool error (not a git repository, bad ref, unreadable file).
 - `greenwash init`, `greenwash hook session-start`, `greenwash hook stop`: Claude Code hooks (see `README.md`). For hooks only exit `2` blocks the agent.
+- `greenwash init --agent <codex|copilot|cursor|devin|gemini>` and `greenwash hook session-start|stop --agent <name>`: the same hooks for other agents, each answering in that agent's documented format. A tool error never sends the agent back; an unknown agent name is exit 2 for `init` and exit 1 for `hook`.
 
 ## 8. Test fixtures
 

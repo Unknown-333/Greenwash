@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 (2026-12-25)
+
+- Mocha + Chai (`expect`, `should`, `assert`, chai-as-promised) and the Node.js test runner (`node:test`). Mocha `this.skip()`, `it('name')` with no callback, `xcontext`, node:test `{ skip }`/`{ todo }`/`{ only }` options and `t.skip()`/`t.todo()` are reported. A Chai chain with no check at the end (`expect(x).to.be`) and an unawaited `eventually`/`rejectedWith` count as "always passes". A `.js`, `.cjs` or `.mjs` file directly in a `test/` folder is now a test file (Mocha's default).
+- Hooks for more coding agents: `greenwash init --agent codex|copilot|cursor|devin|gemini` and `greenwash hook session-start|stop --agent <name>`. Each agent gets its own session records. Tool errors never send the agent back.
+- `.greenwash.toml` with `ignore = [globs]` leaves test files out of `check`, the hooks and `compare`. It is read from the base revision, so a change cannot loosen its own check. Unknown keys and malformed files are tool errors.
+- Action: a pull request labeled `greenwash-allow` (input `allow-label`) passes despite findings, which are still annotated; the Markdown report goes to the job summary (input `summary`).
+- `--format sarif` (SARIF 2.1.0 for GitHub code scanning, with stable fingerprints) and `--format markdown` (job summaries and PR comments, with test names escaped). `--summary <file>` appends the Markdown report in the same run.
+- Releases are built into a draft and published only when all 8 files are attached, so `install.sh`, `install.ps1` and the Action never see a release without downloads.
+
 ## 0.1.1 (2026-12-25)
 
 - GitHub Action (`uses: Unknown-333/Greenwash@v0.1.1`): runs `greenwash check` on a pull request and shows each finding as an annotation on the changed line.
