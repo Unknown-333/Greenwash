@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 use greenwash::model::{Item, Report};
-use greenwash::{analyze, config, fixture, git::Repo, hooks, report};
+use greenwash::{agents, analyze, config, fixture, git::Repo, hooks, report};
 
 const ROOT_HELP: &str = "\
 Examples:
@@ -14,6 +14,7 @@ Examples:
   greenwash check --base main         everything since main
   greenwash check --base A --head B   two commits
   greenwash init                      add the Claude Code hooks to this project
+  greenwash init --agent cursor       add the hooks for another agent (see init --help)
 
 Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.
 Rules and details: https://github.com/Unknown-333/Greenwash";
@@ -44,7 +45,15 @@ Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.";
 const INIT_HELP: &str = "\
 Writes .claude/settings.json at the git root (never the user-wide file), keeps existing
 hooks, saves a backup before changing the file, and changes nothing when run again.
-Run it inside the git checkout of your project.";
+Run it inside the git checkout of your project.
+
+With --agent, writes that agent's project file instead (same rules):
+  claude   .claude/settings.json          SessionStart, Stop
+  codex    .codex/hooks.json              SessionStart, Stop
+  copilot  .github/hooks/greenwash.json   sessionStart, agentStop
+  cursor   .cursor/hooks.json             sessionStart, stop
+  devin    .devin/hooks.v1.json           SessionStart, Stop (Devin CLI, Devin Desktop / Windsurf)
+  gemini   .gemini/settings.json          SessionStart, AfterAgent";
 
 #[derive(Parser)]
 #[command(
@@ -108,40 +117,101 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         summary: Option<PathBuf>,
     },
-    /// Add the SessionStart and Stop hooks to this project's .claude/settings.json.
+    /// Add the SessionStart and Stop hooks to this project's .claude/settings.json (or another agent's file with --agent).
     #[command(after_help = INIT_HELP)]
     Init {
-        /// Command Claude Code should run (default: greenwash, found on PATH). Use a full path if
+        /// Command the agent should run (default: greenwash, found on PATH). Use a full path if
         /// greenwash is not on PATH. With an existing setup, this updates the hooks in place.
         #[arg(long)]
         command: Option<String>,
+        /// The coding agent to set up.
+        #[arg(long, value_enum, default_value_t = AgentArg::Claude)]
+        agent: AgentArg,
     },
-    /// Claude Code hook entry points (set up by `greenwash init`). They read the hook JSON on stdin.
+    /// Hook entry points for coding agents (set up by `greenwash init`). They read the hook JSON on stdin.
     Hook {
         #[command(subcommand)]
         which: HookCmd,
+        /// The agent that runs the hook: it decides the input and output format.
+        #[arg(long, global = true, value_enum, default_value_t = AgentArg::Claude)]
+        agent: AgentArg,
     },
     /// Score a fixture set (folders with before/, after/ and expected.json).
     #[command(hide = true)]
     Fixtures { dir: PathBuf },
 }
 
+#[derive(Clone, Copy, ValueEnum, Default)]
+enum AgentArg {
+    /// Claude Code
+    #[default]
+    Claude,
+    /// OpenAI Codex CLI
+    Codex,
+    /// GitHub Copilot CLI and cloud agent
+    Copilot,
+    /// Cursor
+    Cursor,
+    /// Devin CLI and Devin Desktop (formerly Windsurf)
+    Devin,
+    /// Google Gemini CLI
+    Gemini,
+}
+
+impl AgentArg {
+    /// `None` for Claude Code, whose hooks live in `hooks`.
+    fn other(self) -> Option<agents::Agent> {
+        match self {
+            AgentArg::Claude => None,
+            AgentArg::Codex => Some(agents::Agent::Codex),
+            AgentArg::Copilot => Some(agents::Agent::Copilot),
+            AgentArg::Cursor => Some(agents::Agent::Cursor),
+            AgentArg::Devin => Some(agents::Agent::Devin),
+            AgentArg::Gemini => Some(agents::Agent::Gemini),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum HookCmd {
     /// Save the current commit as this session's base.
     SessionStart,
-    /// Check the session's changes; exit 2 blocks the agent once.
+    /// Check the session's changes; send the agent back once per new finding (Claude Code: exit 2).
     Stop,
 }
 
 fn read_hook_input() -> anyhow::Result<serde_json::Value> {
+    read_hook_input_from("Claude Code")
+}
+
+fn read_hook_input_from(sender: &str) -> anyhow::Result<serde_json::Value> {
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s)?;
     let s = s.trim_start_matches('\u{feff}');
     if s.trim().is_empty() {
-        anyhow::bail!("no hook JSON on stdin (Claude Code sends it; to run a hook by hand, pipe the JSON in)");
+        anyhow::bail!("no hook JSON on stdin ({sender} sends it; to run a hook by hand, pipe the JSON in)");
     }
     serde_json::from_str(s).context("the hook input on stdin is not valid JSON")
+}
+
+/// Hooks of agents other than Claude Code: every reply is already in the agent's own format,
+/// errors included, and never blocks on an error.
+fn run_agent_hook(agent: agents::Agent, which: &HookCmd) -> u8 {
+    let reply = match read_hook_input_from(agent.title()) {
+        Err(e) => agent.error(&e),
+        Ok(input) => match which {
+            HookCmd::SessionStart => agents::session_start(agent, &input),
+            HookCmd::Stop => agents::stop(agent, &input),
+        },
+    };
+    if !reply.stdout.is_empty() {
+        print!("{}", reply.stdout);
+        let _ = std::io::stdout().flush();
+    }
+    if !reply.stderr.is_empty() {
+        eprint!("{}", reply.stderr);
+    }
+    reply.code
 }
 
 fn run_hook(which: &HookCmd) -> u8 {
@@ -244,12 +314,19 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             let rep = analyze::analyze(&cs);
             emit(&rep, "(folders)", format, summary.as_deref())
         }
-        Cmd::Init { command } => {
-            let msg = hooks::init(&std::env::current_dir()?, command)?;
+        Cmd::Init { command, agent } => {
+            let dir = std::env::current_dir()?;
+            let msg = match agent.other() {
+                None => hooks::init(&dir, command)?,
+                Some(a) => agents::init(a, &dir, command)?,
+            };
             print!("{msg}");
             Ok(0)
         }
-        Cmd::Hook { which } => Ok(run_hook(&which)),
+        Cmd::Hook { which, agent } => Ok(match agent.other() {
+            None => run_hook(&which),
+            Some(a) => run_agent_hook(a, &which),
+        }),
         Cmd::Fixtures { dir } => {
             let set = fixture::run_set(&dir)?;
             print!("{}", set.summary());
