@@ -10,12 +10,46 @@ use crate::suite::{
 };
 use crate::{extract_js, extract_py};
 
+/// The deepest syntax tree a test file may have; a deeper one is `unparsed-file`. The readers
+/// recurse once per level, so a deeper tree can overflow even the 512 MiB stack `main` gives
+/// them (a 2.5 million-term `'a' + 'b' + ...` did), and some steps cost the depth once per
+/// level. Real test files stay far below: at most 73 levels in the 4,132 test files of eight
+/// large projects (Vue, Jest, Vitest, date-fns, Django, pytest, Flask, Requests).
+pub const MAX_DEPTH: usize = 5_000;
+
+/// The 1-based line of the first node more than `max` levels below `root`, read with a
+/// cursor so the check itself does not recurse.
+fn too_deep(root: tree_sitter::Node, max: usize) -> Option<usize> {
+    let mut c = root.walk();
+    let mut depth = 0;
+    loop {
+        if depth > max {
+            return Some(c.node().start_position().row + 1);
+        }
+        if c.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() {
+                return None;
+            }
+            depth -= 1;
+        }
+    }
+}
+
 /// Parse one test file. `Err` holds the reason it could not be read at all.
 pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
     let lang = lang_of(path).ok_or_else(|| "unknown language".to_string())?;
     let text = decode(bytes).ok_or_else(|| "not UTF-8 text".to_string())?;
     let parsed = lang::parse(lang, &text).ok_or_else(|| "the parser gave up".to_string())?;
     let root = parsed.tree.root_node();
+    if let Some(line) = too_deep(root, MAX_DEPTH) {
+        return Err(format!(
+            "the code nests more than {MAX_DEPTH} levels deep near line {line}, for example a chain of that many `+` or `and` terms"
+        ));
+    }
     Ok(match lang {
         Lang::Py => extract_py::extract(path, &text, root, parsed.error_line),
         _ => extract_js::extract(path, &text, root, parsed.lang, parsed.error_line),

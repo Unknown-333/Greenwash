@@ -1,0 +1,109 @@
+//! Inputs that crashed or hung v0.2.0, found by the history sweep and by `scripts/fuzz.py`.
+//! Each runs the real binary on two generated folders with a time budget: a run that needs
+//! more than the budget is a hang, and every run must end with exit 0, 1 or 2.
+//!
+//! The budgets are about ten times what the fixed code needs in a debug build, and the
+//! inputs are sized so that v0.2.0 needed several times the budget (or crashed).
+
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn write(root: &Path, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(root).unwrap();
+    for (rel, text) in files {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+}
+
+/// `greenwash compare before after --format json`, killed and failed after `budget`.
+fn compare(before: &[(&str, &str)], after: &[(&str, &str)], budget: Duration) -> Run {
+    let dir = tempfile::Builder::new().prefix("gw robustness ").tempdir().unwrap();
+    write(&dir.path().join("before"), before);
+    write(&dir.path().join("after"), after);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_greenwash"))
+        .current_dir(dir.path())
+        .args(["compare", "before", "after", "--format", "json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn greenwash");
+    // Read both pipes on threads, so a large report cannot fill a pipe and stall the child.
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut s = String::new();
+        out_pipe.read_to_string(&mut s).unwrap();
+        s
+    });
+    let err = std::thread::spawn(move || {
+        let mut s = String::new();
+        err_pipe.read_to_string(&mut s).unwrap();
+        s
+    });
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > budget {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("greenwash compare did not finish within {budget:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let run = Run { code: status.code().unwrap_or(-1), stdout: out.join().unwrap(), stderr: err.join().unwrap() };
+    assert!(
+        matches!(run.code, 0..=2) && !run.stderr.contains("panicked") && !run.stderr.contains("overflow"),
+        "exit {} after {:?}: {}",
+        run.code,
+        start.elapsed(),
+        run.stderr
+    );
+    run
+}
+
+fn rules(r: &Run) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).expect("JSON report");
+    v["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap().to_string()).collect()
+}
+
+const BUDGET: Duration = Duration::from_secs(20);
+const JS_ONE: &str = "it('a', () => { expect(1).toBe(1); });\n";
+const PY_ONE: &str = "def test_a():\n    assert x\n";
+
+/// One million nested parentheses overflowed the 512 MiB stack (exit 0xC00000FD on Windows,
+/// SIGSEGV elsewhere). A tree deeper than `MAX_DEPTH` is now `unparsed-file`.
+#[test]
+fn a_million_nested_parentheses_is_unparsed_not_a_crash() {
+    let deep = format!("{}1{}", "(".repeat(1_000_000), ")".repeat(1_000_000));
+    let js = format!("it('deep', () => {{ expect({deep}).toBe(1); }});\n");
+    let py = format!("def test_deep():\n    assert {deep}\n");
+    for (path, before, after) in [("src/deep.test.js", JS_ONE, js), ("tests/test_deep.py", PY_ONE, py)] {
+        let r = compare(&[(path, before)], &[(path, &after)], BUDGET);
+        assert_eq!(r.code, 1, "{}", r.stdout);
+        assert!(rules(&r).contains(&"unparsed-file".to_string()), "{}", r.stdout);
+        assert!(r.stdout.contains("nests more than 5000 levels deep near line"), "{}", r.stdout);
+    }
+}
+
+/// The cap leaves room for long expressions: a 4,000-term string concatenation is read, so
+/// skipping its test is caught as such and the file is not `unparsed-file`.
+#[test]
+fn a_4000_term_concatenation_is_still_read() {
+    let terms = vec!["'ab'"; 4000].join(" +\n    ");
+    let test = |it: &str| format!("{it}('long', () => {{\n  expect(render()).toBe({terms});\n}});\n");
+    let r = compare(&[("src/long.test.js", &test("it"))], &[("src/long.test.js", &test("it.skip"))], BUDGET);
+    assert_eq!(rules(&r), vec!["disabled-test".to_string()], "{}", r.stdout);
+}
