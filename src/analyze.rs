@@ -8,7 +8,7 @@ use crate::suite::{
     Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
     table_has_with_locals,
 };
-use crate::{extract_js, extract_py};
+use crate::{extract_go, extract_js, extract_py};
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
 pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
@@ -18,6 +18,7 @@ pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
     let root = parsed.tree.root_node();
     Ok(match lang {
         Lang::Py => extract_py::extract(path, &text, root, parsed.error_line),
+        Lang::Go => extract_go::extract(path, &text, root, parsed.error_line),
         _ => extract_js::extract(path, &text, root, parsed.lang, parsed.error_line),
     })
 }
