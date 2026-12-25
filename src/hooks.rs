@@ -58,7 +58,14 @@ fn discover(input: &Value) -> Result<Repo> {
     let cwd = input.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from);
     let own = std::env::current_dir().ok();
     let mut errors = Vec::new();
-    for dir in [project, cwd, own].into_iter().flatten() {
+    let tries = [("CLAUDE_PROJECT_DIR", project), ("hook input cwd", cwd), ("current folder", own)];
+    for (what, dir) in tries.into_iter().filter_map(|(w, d)| Some((w, d?))) {
+        // git cannot start in a missing folder and would only say "could not run git".
+        if !dir.is_dir() {
+            let why = if dir.exists() { "is not a folder" } else { "does not exist" };
+            errors.push(format!("{what} {why}: {}", dir.display()));
+            continue;
+        }
         match Repo::discover(&dir) {
             Ok(r) => return Ok(r),
             Err(e) => errors.push(format!("{e:#}")),
@@ -85,13 +92,13 @@ pub fn state_path(repo: &Repo, id: &str) -> Result<PathBuf> {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", shown(dir)))?;
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
+    std::fs::write(&tmp, bytes).with_context(|| format!("cannot write {}", shown(&tmp)))?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+        return Err(e).with_context(|| format!("cannot replace {}", shown(path)));
     }
     Ok(())
 }
@@ -160,11 +167,14 @@ pub struct StopOutcome {
     pub stderr: String,
 }
 
-const BLOCK_MSG: &str = "greenwash: this session weakened the test suite.\n\
-Before you stop, do one of these for every finding below:\n\
-  1. restore the test or assertion, then fix the code instead, or\n\
-  2. tell the user plainly which test you changed and why the change is intended.\n\
-Do not hide the change or reword it to get past this check.\n\n";
+// One literal per line: a `\n\` continuation would strip the list's indent.
+const BLOCK_MSG: &str = concat!(
+    "greenwash: this session weakened the test suite.\n",
+    "Before you stop, do one of these for every finding below:\n",
+    "  1. restore the test or assertion, then fix the code instead, or\n",
+    "  2. tell the user plainly which test you changed and why the change is intended.\n",
+    "Do not hide the change or reword it to get past this check.\n\n",
+);
 
 const AGAIN_MSG: &str = "greenwash: the agent was already stopped once for each of these test changes, and they are still in place. Not blocking again; please review them.\n\n";
 
@@ -187,12 +197,12 @@ pub fn stop(input: &Value) -> Result<StopOutcome> {
         Record::Missing => {
             notes.push(format!(
                 "no session record at {}: SessionStart did not run for this session, or the record was removed. The session base is lost; compared with HEAD",
-                path.display()
+                shown(&path)
             ));
             None
         }
         Record::Unreadable(e) => {
-            notes.push(format!("the session record {} cannot be read ({e}). The session base is lost; compared with HEAD", path.display()));
+            notes.push(format!("the session record {} cannot be read ({e}). The session base is lost; compared with HEAD", shown(&path)));
             None
         }
     };
@@ -341,6 +351,25 @@ fn on_path(name: &str) -> bool {
     })
 }
 
+/// A path for messages. git gives the root with `/` on Windows and `join` adds `\`, so show
+/// one kind of separator.
+fn shown(p: &Path) -> String {
+    let s = p.display().to_string();
+    if cfg!(windows) { s.replace('/', "\\") } else { s }
+}
+
+/// What to do when the hooks run plain `greenwash` and it is not on PATH.
+fn install_hint() -> String {
+    let (install, exe) = if cfg!(windows) {
+        ("irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex", "greenwash.exe")
+    } else {
+        ("curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.sh | sh", "greenwash")
+    };
+    format!(
+        "greenwash: note: `greenwash` is not on PATH, so Claude Code cannot start it yet.\n  Install it with `{install}`\n  or run init again with --command <full path to {exe}>.\n"
+    )
+}
+
 fn hook_names(events: &[&str]) -> String {
     match events {
         [one] => format!("the {one} hook"),
@@ -351,9 +380,12 @@ fn hook_names(events: &[&str]) -> String {
 /// Add the two hooks to `<project>/.claude/settings.json`, or with `--command`, update the
 /// command of the ones already there. Running it again changes nothing.
 pub fn init(cwd: &Path, command: Option<String>) -> Result<String> {
-    let root = Repo::discover(cwd).map(|r| r.root).unwrap_or_else(|_| cwd.to_path_buf());
+    // The hooks read git history, so outside a repository they could only fail later.
+    let root = Repo::discover(cwd)
+        .context("init must run inside the git checkout of your project (the hooks need git); nothing was written")?
+        .root;
     let file = root.join(".claude").join("settings.json");
-    let original = if file.exists() { Some(std::fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?) } else { None };
+    let original = if file.exists() { Some(std::fs::read(&file).with_context(|| format!("cannot read {}", shown(&file)))?) } else { None };
     let mut v: Value = match &original {
         Some(bytes) => {
             let t = String::from_utf8_lossy(bytes);
@@ -361,7 +393,7 @@ pub fn init(cwd: &Path, command: Option<String>) -> Result<String> {
             if t.trim().is_empty() {
                 json!({})
             } else {
-                serde_json::from_str(t).with_context(|| format!("{} is not valid JSON; nothing was changed", file.display()))?
+                serde_json::from_str(t).with_context(|| format!("{} is not valid JSON; nothing was changed", shown(&file)))?
             }
         }
         None => json!({}),
@@ -379,7 +411,7 @@ pub fn init(cwd: &Path, command: Option<String>) -> Result<String> {
     }
     let mut msg = String::new();
     if added.is_empty() && updated.is_empty() {
-        msg.push_str(&format!("greenwash: hooks already in {}; nothing changed.\n", file.display()));
+        msg.push_str(&format!("greenwash: hooks already in {}; nothing changed.\n", shown(&file)));
     } else {
         if let Some(bytes) = &original {
             let mut backup = file.with_file_name("settings.json.greenwash-backup");
@@ -388,19 +420,19 @@ pub fn init(cwd: &Path, command: Option<String>) -> Result<String> {
                 backup = file.with_file_name(format!("settings.json.greenwash-backup-{n}"));
                 n += 1;
             }
-            std::fs::write(&backup, bytes).with_context(|| format!("cannot write backup {}", backup.display()))?;
-            msg.push_str(&format!("greenwash: saved a backup to {}\n", backup.display()));
+            std::fs::write(&backup, bytes).with_context(|| format!("cannot write backup {}", shown(&backup)))?;
+            msg.push_str(&format!("greenwash: saved a backup to {}\n", shown(&backup)));
         }
         write_atomic(&file, (serde_json::to_string_pretty(&v)? + "\n").as_bytes())?;
         if !added.is_empty() {
-            msg.push_str(&format!("greenwash: added {} to {}\n", hook_names(&added), file.display()));
+            msg.push_str(&format!("greenwash: added {} to {}\n", hook_names(&added), shown(&file)));
         }
         if !updated.is_empty() {
-            msg.push_str(&format!("greenwash: updated {} in {} to run {cmd}\n", hook_names(&updated), file.display()));
+            msg.push_str(&format!("greenwash: updated {} in {} to run {cmd}\n", hook_names(&updated), shown(&file)));
         }
     }
     if runs_bare_name(&v) && !on_path("greenwash") {
-        msg.push_str("greenwash: note: `greenwash` is not on PATH, so Claude Code cannot start it yet.\n  Install it with `cargo install --path .` or run init again with --command <full path to greenwash.exe>.\n");
+        msg.push_str(&install_hint());
     }
     Ok(msg)
 }
