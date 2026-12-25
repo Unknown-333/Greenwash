@@ -7,6 +7,9 @@
 - Java (preview): JUnit 3/4/5 tests, `@Disabled`/`@Ignore`/assumptions, `@ValueSource`/`@CsvSource`/`@MethodSource` tables, and JUnit, AssertJ, Truth, Hamcrest and Mockito checks. Helpers in other files are not read yet, which gives false alarms on suites built on shared base classes.
 - Fixed two cheats v0.2.0 missed: a test with an `if`-guarded `t.skip()`, `t.todo()` or `ctx.skip()` was never checked again, and an uncalled Chai method (`expect(x).to.equal;`) counted as a check.
 - Releases: the build jobs get a read-only token, every build uses one resolved commit, files of a published release are never replaced, and only the highest version is marked latest.
+- No more crashes on odd files: a Python file indented at more than 300 different widths (which aborted the process inside tree-sitter-python) and any file nested more than 5,000 levels deep (stack overflow) are reported as `unparsed-file`.
+- Much faster on very large test files: rename matching, long `and` chains, long snippets and JavaScript parent lookups now take linear time.
+- `scripts/fuzz.py`: a mutation fuzzer for `greenwash compare` over all six languages.
 
 ## 0.2.0 (2026-12-25)
 

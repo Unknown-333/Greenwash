@@ -43,6 +43,12 @@ fn too_deep(root: tree_sitter::Node, max: usize) -> Option<usize> {
 pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
     let lang = lang_of(path).ok_or_else(|| "unknown language".to_string())?;
     let text = decode(bytes).ok_or_else(|| "not UTF-8 text".to_string())?;
+    if lang.is_py() && lang::too_many_indents(&text) {
+        return Err(format!(
+            "lines start at more than {} different indent widths (Python itself allows 100 indent levels)",
+            lang::MAX_INDENT_WIDTHS
+        ));
+    }
     let parsed = lang::parse(lang, &text).ok_or_else(|| "the parser gave up".to_string())?;
     let root = parsed.tree.root_node();
     if let Some(line) = too_deep(root, MAX_DEPTH) {

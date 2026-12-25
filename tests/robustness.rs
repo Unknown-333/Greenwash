@@ -174,3 +174,15 @@ fn thousands_of_tests_with_one_name_in_a_renamed_describe() {
     let r = compare(&[("src/same.test.js", &before)], &[("src/same.test.js", &after)], BUDGET);
     assert_eq!(rules(&r), vec!["weakened-assertion".to_string()], "{}", r.stdout);
 }
+
+/// Very deep Python indentation aborted the process inside tree-sitter-python's scanner
+/// (`Assertion failed: length <= 1024`). The odd number of open f-string quotes matters.
+#[test]
+fn deeply_indented_python_is_unparsed_not_a_crash() {
+    let mut body: String = (0..520).map(|i| format!("{}if a:\n", " ".repeat(i))).collect();
+    body.push_str(&format!("{}x = f'{{y\n", " ".repeat(520)));
+    let before = "def test_a():\n    assert f() == 1\n";
+    let r = compare(&[("tests/test_a.py", before)], &[("tests/test_a.py", &body)], BUDGET);
+    assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+    assert!(rules(&r).contains(&"unparsed-file".to_string()), "{}", r.stdout);
+}

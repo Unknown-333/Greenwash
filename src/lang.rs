@@ -152,6 +152,11 @@ fn parse_with(lang: Lang, text: &str) -> Option<Parsed> {
 /// is forgiven: a real syntax error anywhere else still sets `error_line`, which
 /// then points at that error rather than at the blanked syntax.
 pub fn parse(lang: Lang, text: &str) -> Option<Parsed> {
+    // tree-sitter-python's scanner writes past its 1,024-byte state buffer on a very
+    // deep indent stack, which aborts the process. Never hand it such a file.
+    if lang.is_py() && too_many_indents(text) {
+        return None;
+    }
     let first = parse_with(lang, text)?;
     // The retries below fix JavaScript and TypeScript syntax only.
     if first.error_line.is_none() || !matches!(lang, Lang::Js | Lang::Ts | Lang::Tsx) {
@@ -169,6 +174,48 @@ pub fn parse(lang: Lang, text: &str) -> Option<Parsed> {
         return Some(third);
     }
     Some(first)
+}
+
+/// Python allows 100 indent levels. The scanner's state holds at most 383, so
+/// 300 distinct indent widths is past any real file and still below the limit.
+pub const MAX_INDENT_WIDTHS: usize = 300;
+
+/// Do lines of `text` start at more than `MAX_INDENT_WIDTHS` different widths?
+/// The indent stack is strictly increasing, so it cannot get deeper than the number
+/// of distinct widths. Widths are counted as the scanner counts them: a tab is 8, a
+/// form feed or carriage return resets, a backslash-newline carries on.
+pub fn too_many_indents(text: &str) -> bool {
+    let mut widths = std::collections::HashSet::new();
+    let mut bytes = text.bytes().peekable();
+    let (mut width, mut at_start) = (0u32, true);
+    while let Some(b) = bytes.next() {
+        if !at_start {
+            if b == b'\n' {
+                (width, at_start) = (0, true);
+            }
+            continue;
+        }
+        match b {
+            b' ' => width = width.saturating_add(1),
+            b'\t' => width = width.saturating_add(8),
+            b'\n' | b'\r' | b'\x0c' => width = 0,
+            b'\\' if matches!(bytes.peek(), Some(b'\n' | b'\r')) => {
+                if bytes.next() == Some(b'\r') {
+                    bytes.next_if_eq(&b'\n');
+                }
+            }
+            // A comment never opens a block.
+            b'#' => at_start = false,
+            _ => {
+                widths.insert(width);
+                if widths.len() > MAX_INDENT_WIDTHS {
+                    return true;
+                }
+                at_start = false;
+            }
+        }
+    }
+    false
 }
 
 /// `text` with syntax that tree-sitter-javascript 0.25 and tree-sitter-typescript

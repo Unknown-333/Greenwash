@@ -70,6 +70,13 @@ def is_test_file(path):
         if stem.endswith(".test") or stem.endswith(".spec") or stem in ("test", "spec"):
             return True
         return "__tests__" in path.split("/")[:-1]
+    if ext == "go":
+        return name.endswith("_test.go")
+    if ext == "rs":
+        return True  # unit tests live in source files
+    if ext == "java":
+        stem = name[: -len(".java")]
+        return stem.startswith("Test") or stem.endswith(("Test", "Tests", "TestCase"))
     return False
 
 
@@ -304,7 +311,11 @@ def m_tokens(b, r, py):
         return at_random_line(b, r, r.choice(toks).encode().rstrip(b"\n"))
     toks = [".skip", ".only", ".todo", ".each", ".each([])", ".each``", "x", "f", "test.skip(", "it.only(",
             "describe.skip(", "expect(", ").toBe(", ".not", ".resolves", "return;", "assert(", "assert.ok(",
-            "it.each`\n a | b\n ${1} | ${2}\n`(", "test.concurrent.only.each([[1]])(", "fit(", "xdescribe("]
+            "it.each`\n a | b\n ${1} | ${2}\n`(", "test.concurrent.only.each([[1]])(", "fit(", "xdescribe(",
+            # Go, Rust and Java
+            "t.Skip()\n", "assert.Equal(t, ", "require.NoError(t, ", "t.Run(\"x\", func(t *testing.T) {",
+            "#[ignore]\n", "#[test]\n", "#[should_panic]\n", "#[case(1)]\n", "assert_eq!(", "#[cfg(any())]\n",
+            "@Disabled\n", "@Test\n", "@ParameterizedTest\n@CsvSource({\"a\"})\n", "assertEquals(", "assertThat("]
     t = r.choice(toks).encode()
     # Prefer a spot right after a test-like word.
     hits = [m.end() for m in re.finditer(rb"\b(it|test|describe|expect|assert)\b", b)]

@@ -112,6 +112,7 @@ The same assertion written another way is not a change: `self.assertEqual(a, b)`
 ## 6. Files that cannot be parsed
 
 If a changed test file cannot be parsed (before or after the change), the tool reports `unparsed-file` with the file name. This makes the check fail: it is never reported as clean. Other files are still checked.
+A file nested more than 5,000 syntax levels deep, and a Python file whose lines start at more than 300 different indent widths (Python allows 100 indent levels), count as not parsable.
 
 ## 7. Command line
 
