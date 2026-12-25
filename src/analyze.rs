@@ -771,7 +771,15 @@ fn diff_rows(pb: &Param, pa: &Param) -> Option<RowDiff> {
     if gone.is_empty() {
         return Some(RowDiff { lost: Vec::new(), changed: Vec::new() });
     }
-    let fresh: Vec<usize> = (0..va.len()).filter(|&j| !a_used[j]).collect();
+    // A copy of a kept row (or of another new one) runs no new case, so it cannot
+    // stand in for a lost row. Source text, not tokens: `b"x"` and `"x"` differ there.
+    let src = |k: usize| &pa.row_src[k].1;
+    let mut fresh: Vec<usize> = Vec::new();
+    for j in (0..va.len()).filter(|&j| !a_used[j]) {
+        if !(0..va.len()).any(|k| (a_used[k] || fresh.contains(&k)) && src(k) == src(j)) {
+            fresh.push(j);
+        }
+    }
     // Pair the rows that share the most values first (same column, same value).
     let shared = |i: usize, j: usize| vb[i].iter().zip(&va[j]).filter(|(x, y)| x.1 == y.1).count();
     let mut cands: Vec<(usize, usize, usize)> = gone.iter().flat_map(|&i| fresh.iter().map(move |&j| (i, j, 0))).collect();
@@ -791,6 +799,53 @@ fn diff_rows(pb: &Param, pa: &Param) -> Option<RowDiff> {
     changed.sort_unstable();
     let lost = gone.into_iter().filter(|i| !b_done.contains(i)).collect();
     Some(RowDiff { lost, changed })
+}
+
+/// Is the whole table expression a cut of a list: `x.slice(..)`, `x.filter(..)`,
+/// `x.splice(..)` or a Python slice `x[a:b]`? A call inside one row does not count.
+fn cut_by_code(table: &[String]) -> Option<&'static str> {
+    let last = table.len().checked_sub(1)?;
+    let close = table[last].as_str();
+    let open = match close {
+        ")" => "(",
+        "]" => "[",
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    let start = (0..=last).rev().find(|&i| {
+        if table[i] == close {
+            depth += 1;
+        } else if table[i] == open {
+            depth -= 1;
+        }
+        depth == 0
+    })?;
+    if start == 0 {
+        return None;
+    }
+    if close == ")" {
+        let method = table[start - 1].as_str();
+        let dotted = start >= 2 && table[start - 2] == ".";
+        return match method {
+            "slice" if dotted => Some("`.slice`"),
+            "filter" if dotted => Some("`.filter`"),
+            "splice" if dotted => Some("`.splice`"),
+            _ => None,
+        };
+    }
+    // `[..][:1]`: an index after a list, holding a `:` of its own.
+    let mut inner = 0usize;
+    table[start + 1..last]
+        .iter()
+        .any(|t| {
+            match t.as_str() {
+                "[" | "(" | "{" => inner += 1,
+                "]" | ")" | "}" => inner = inner.saturating_sub(1),
+                _ => {}
+            }
+            inner == 0 && t == ":"
+        })
+        .then_some("a slice")
 }
 
 fn is_py(t: &TestCase) -> bool {
@@ -1623,6 +1678,8 @@ impl<'r, 'x> Engine<'r, 'x> {
         let (b, a) = (self.b, self.a);
         let mut checks: Option<HashSet<String>> = None;
         let mut lost: LostRows = Vec::new();
+        // Tables reported as cut down by code, by file and first row line.
+        let mut cut: HashSet<(String, usize)> = HashSet::new();
         // Base row and its new form -> the pairs that changed it.
         let mut changed: Vec<((RowKey, usize, String), Vec<usize>)> = Vec::new();
         for st in states {
@@ -1649,6 +1706,26 @@ impl<'r, 'x> Engine<'r, 'x> {
                 }
             };
             for (axis, xb, xa) in tables {
+                if readable(xb).is_some()
+                    && readable(xa).is_none()
+                    && let Some(op) = cut_by_code(&xa.table)
+                    && !xb.row_src.is_empty()
+                    && cut.insert((bt.file.clone(), xb.row_src[0].0))
+                {
+                    let rows: Vec<&str> = xb.row_src.iter().map(|r| r.1.as_str()).collect();
+                    self.report.push(Item {
+                        rule: Rule::DeletedTest,
+                        file: bt.file.clone(),
+                        line: xb.row_src[0].0,
+                        test: bt.full.clone(),
+                        before_line: Some(xb.row_src[0].0),
+                        before: rows.join(", "),
+                        after_line: Some(at.line),
+                        after: at.header.clone(),
+                        why: format!("the table is now cut down by code ({op}), so rows of the base table may no longer run"),
+                    });
+                    continue;
+                }
                 // Two tables that share no parameter name and no case are not one
                 // table rewritten (a loop's list next to a new `parametrize` mark).
                 if !related(xb, xa) {

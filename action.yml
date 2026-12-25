@@ -106,7 +106,7 @@ runs:
         set -u
         fail() { echo "::error::$1"; echo "exit-code=2" >> "$GITHUB_OUTPUT"; exit 2; }
         command -v greenwash >/dev/null 2>&1 || fail "greenwash is not on PATH"
-        greenwash --version
+        greenwash --version || fail "greenwash --version failed"
         if [ -z "$BASE" ]; then
           if [ -n "$PR_BASE" ]; then
             git fetch --quiet --no-tags origin "$PR_BASE" || true
@@ -135,5 +135,6 @@ runs:
           printf 'greenwash: findings accepted by the "%s" label\n' "$ALLOW_LABEL"
           exit 0
         fi
-        if [ "$code" = 1 ] && [ "$FAIL" = "false" ]; then exit 0; fi
+        # Any spelling of false (bash 3.2 on macOS has no ${FAIL,,}).
+        if [ "$code" = 1 ]; then case "$FAIL" in [Ff][Aa][Ll][Ss][Ee]) exit 0 ;; esac; fi
         exit "$code"

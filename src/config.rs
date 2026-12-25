@@ -131,15 +131,31 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     let pat: Vec<&str> = pattern.split('/').collect();
     let segs: Vec<&str> = path.split('/').collect();
     let last = if dirs_only { segs.len() - 1 } else { segs.len() };
-    (1..=last).any(|n| segments(&pat, &segs[..n]))
+    let reach = segments(&pat, &segs);
+    (1..=last).any(|n| reach[n])
 }
 
-fn segments(pat: &[&str], path: &[&str]) -> bool {
-    match pat.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|k| segments(rest, &path[k..])),
-        Some((p, rest)) => path.split_first().is_some_and(|(s, tail)| segment(p, s) && segments(rest, tail)),
+/// `reach[n]` is true when the whole pattern matches the first `n` segments of
+/// `path`. One pass per pattern segment, so many `**` stay fast.
+fn segments(pat: &[&str], path: &[&str]) -> Vec<bool> {
+    let mut reach = vec![false; path.len() + 1];
+    reach[0] = true;
+    for p in pat {
+        if *p == "**" {
+            // Any number of folders: everything after a reached point is reached.
+            let mut on = false;
+            for r in reach.iter_mut() {
+                on |= *r;
+                *r = on;
+            }
+        } else {
+            for k in (0..path.len()).rev() {
+                reach[k + 1] = reach[k] && segment(p, path[k]);
+            }
+            reach[0] = false;
+        }
     }
+    reach
 }
 
 /// One path segment against one pattern segment with `*` and `?`.

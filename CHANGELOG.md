@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 (2026-12-25)
+
+- Two missed cheats are caught: a test table cut down by code (`[...].slice(0, 1)`, `.filter(...)`, `[...][:1]`), and a table row replaced by a copy of another row.
+- `node:test` options held in a `const` (`const opts = { skip: true }`) and `const self = this; self.skip()` are reported.
+- A broken `.greenwash.toml` in the base no longer blocks the change that fixes it (that change is checked in full), and a change that breaks the file now fails.
+- `.greenwash.toml` patterns with many `**` no longer take exponential time.
+- Bidirectional marks in test names are shown escaped, so a name cannot disguise a report line.
+- `init --agent gemini` reads a settings file with comments; Cursor hook commands quote curly apostrophes correctly on Windows.
+- Action: `fail-on-findings: False` works like `false`, and a broken greenwash binary reports `exit-code` 2.
+
 ## 0.3.0 (2026-12-25)
 
 - Go: `_test.go` files, `TestX`/`FuzzX`, Examples with `// Output:`, subtests, table-driven tests as parameter tables, stdlib `if … { t.Errorf }` checks, testify `assert`/`require`/`suite`, `t.Skip`, build tags. Tested on the history of testify and cobra.

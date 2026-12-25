@@ -295,7 +295,22 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                 None => None,
             };
             let mut sets = if staged { vec![repo.staged_changeset(&base_id)?] } else { repo.changesets(&base_id, head_id.as_deref())? };
-            config::load(&repo, &base_id)?.apply_all(&mut sets);
+            let changed_config = || match &head_id {
+                Some(h) => config::load(&repo, h),
+                None => config::load_dir(&repo.root),
+            };
+            match config::load(&repo, &base_id) {
+                Ok(cfg) => {
+                    // A change that breaks the file fails here, not in every check after it.
+                    changed_config().context("this change breaks .greenwash.toml")?;
+                    cfg.apply_all(&mut sets);
+                }
+                // The base file is broken. The change that fixes it may pass, checked in full.
+                Err(e) => match changed_config() {
+                    Ok(_) => eprintln!("greenwash: warning: {e:#}; this change fixes it, and every test file was checked"),
+                    Err(_) => return Err(e),
+                },
+            }
             let mut rep = analyze::analyze_all(&sets);
             // A merge in progress: what the other branch brings in was checked on that branch,
             // so keep only what the new state weakens compared with every parent.

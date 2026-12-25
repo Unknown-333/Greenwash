@@ -26,6 +26,11 @@ const MAX_MARKDOWN_VALUE: usize = 200;
 /// so each line of the report is a line greenwash started, with its own label, and a crafted
 /// name cannot begin a `::command::` line in a CI log. `##[` is shown as `##\[`, because the
 /// GitHub runner also reads the old `##[command]` form anywhere in a line.
+/// Bidirectional marks can reorder how a line reads, for example to disguise a test name.
+fn reorders(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn shown(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -33,7 +38,7 @@ fn shown(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' || reorders(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
             c => out.push(c),
         }
     }
@@ -103,6 +108,7 @@ pub fn text(r: &Report, base: &str) -> String {
 /// report follows with every item.
 pub fn github(r: &Report, base: &str) -> String {
     fn data(s: &str) -> String {
+        let s: String = s.chars().map(|c| if reorders(c) { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect();
         s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
     }
     fn prop(s: &str) -> String {
