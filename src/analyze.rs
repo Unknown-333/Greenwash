@@ -18,6 +18,7 @@ pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
     let root = parsed.tree.root_node();
     Ok(match lang {
         Lang::Py => extract_py::extract(path, &text, root, parsed.error_line),
+        Lang::Java => crate::extract_java::extract(path, &text, root, parsed.error_line),
         _ => extract_js::extract(path, &text, root, parsed.lang, parsed.error_line),
     })
 }
@@ -1652,6 +1653,7 @@ fn deletion_reason(bt: &TestCase, after_files: &[FileTests], added_other: &[(Str
 /// excuse an unrelated deleted test in the same file.
 fn deleted_with_source(bt: &TestCase, uses: &[String], before_files: &[FileTests], deleted: &[String]) -> bool {
     let same_family = |d: &str| match (lang::lang_of(d), lang::lang_of(&bt.file)) {
+        (Some(x), Some(y)) if x == Lang::Java || y == Lang::Java => x == y,
         (Some(x), Some(y)) => x.is_py() == y.is_py(),
         _ => false,
     };
@@ -1709,6 +1711,9 @@ fn dir_of(path: &str) -> &str {
 }
 
 fn import_hits(test_path: &str, imp: &str, lang: Lang, deleted: &[String]) -> bool {
+    if lang == Lang::Java {
+        return crate::extract_java::import_hits(imp, deleted);
+    }
     if lang.is_py() {
         if imp.starts_with('.') {
             let dots = imp.chars().take_while(|c| *c == '.').count();
