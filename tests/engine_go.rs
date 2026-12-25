@@ -499,3 +499,104 @@ fn broken_syntax_is_unparsed() {
     assert!(found(&r).iter().any(|f| f.starts_with("unparsed-file")), "{:#?}", r.findings);
     clean(&base, &base.replace("want 90", "want 90 (sum)"));
 }
+
+#[test]
+#[ignore]
+fn dump_file() {
+    let path = std::env::var("GW_DUMP").expect("GW_DUMP");
+    let want = std::env::var("GW_TEST").unwrap_or_default();
+    let src = std::fs::read_to_string(&path).expect("read");
+    let ft = parse_file(&path.replace('\\', "/"), src.as_bytes()).expect("parse");
+    for t in ft.tests.iter().filter(|t| want.is_empty() || t.full.contains(&want)) {
+        eprintln!("{} L{} skip={:?} er={:?} guarded={}", t.full, t.line, t.skip, t.early_return, t.guarded);
+        if let Some(p) = &t.param {
+            eprintln!("   param names={:?} rows={} src={}", p.names, p.rows.as_ref().map_or(0, |r| r.len()), p.row_src.len());
+        }
+        for a in &t.assertions {
+            eprintln!("   {} L{} {:?} {:?} {:?} | {}", a.family, a.level, a.subject, a.expected, a.note, a.text);
+        }
+        eprintln!("   locals {:?}", t.locals);
+    }
+}
+
+// 8. Found in the history sweep of testify and cobra.
+
+#[test]
+fn table_loop_is_found_whatever_style_its_checks_use() {
+    // testify's own tests call its assertions without a package name.
+    let loop_body = |inner: &str| format!("package assert\n\nimport \"testing\"\n\nfunc TestLen(t *testing.T) {{\n\tmockT := new(testing.T)\n\tfor _, c := range []struct {{\n\t\tv interface{{}}\n\t\tl int\n\t}}{{\n\t\t{{[]int{{1, 2}}, 2}},\n\t\t{{\"ab\", 2}},\n\t}} {{\n{inner}\n\t}}\n}}\n");
+    let before = loop_body("\t\tTrue(t, Len(mockT, c.v, c.l))");
+    let after = loop_body("\t\tt.Run(\"x\", func(t *testing.T) {\n\t\t\tTrue(t, Len(mockT, c.v, c.l))\n\t\t})");
+    assert!(parse(&before).tests[0].param.is_some());
+    clean(&before, &after);
+    let r = edit(&before, &before.replace("\t\t{\"ab\", 2},\n", ""));
+    expect(&r, &["deleted-test TestLen"]);
+}
+
+#[test]
+fn method_helper_of_a_file_type_is_inlined() {
+    let base = file("type capture struct{ msg string }\n\nfunc TestErr(t *testing.T) {\n\tmockT := new(capture)\n\tres := Check(mockT)\n\tif res != true {\n\t\tt.Errorf(\"res\")\n\t}\n}\n");
+    let after = file("type capture struct{ msg string }\n\nfunc (c *capture) checkResult(t *testing.T, want, res bool) {\n\tt.Helper()\n\tif res != want {\n\t\tt.Errorf(\"want %t\", want)\n\t}\n}\n\nfunc TestErr(t *testing.T) {\n\tmockT := new(capture)\n\tres := Check(mockT)\n\tmockT.checkResult(t, true, res)\n}\n");
+    clean(&base, &after);
+    let weak = after.replace("if res != want {", "if false {");
+    expect(&edit(&base, &weak), &["weakened-assertion TestErr"]);
+}
+
+#[test]
+fn check_function_from_a_table_row_is_a_check() {
+    let src = |call: &str| file(&format!("func TestParse(t *testing.T) {{\n\ttests := []struct {{\n\t\tin      string\n\t\twantErr assert.ErrorAssertionFunc\n\t}}{{\n\t\t{{\"1\", assert.NoError}},\n\t\t{{\"x\", assert.Error}},\n\t}}\n\tfor _, tt := range tests {{\n\t\t_, err := Parse(tt.in)\n{call}\n\t}}\n}}\n"));
+    let base = src("\t\ttt.wantErr(t, err)");
+    assert_eq!(parse(&base).tests[0].assertions[0].family, "table_check");
+    // Without a check the loop is no longer a table: its rows count as removed too.
+    let r = edit(&base, &src(""));
+    assert!(found(&r).contains(&"weakened-assertion TestParse".to_string()), "{:#?}", r.findings);
+    clean(&base, &src("\t\ttt.wantErr(t, err, \"Parse(%q)\", tt.in)"));
+}
+
+#[test]
+fn package_constants_and_constant_locals_are_their_values() {
+    let base = file("func TestJoin(t *testing.T) {\n\tgot := Join(\"one\", \"two\")\n\tif got != \"one two\" {\n\t\tt.Errorf(\"got %q\", got)\n\t}\n}\n");
+    clean(&base, &file("const onetwo = \"one two\"\n\nfunc TestJoin(t *testing.T) {\n\tgot := Join(\"one\", \"two\")\n\tif got != onetwo {\n\t\tt.Errorf(\"got %q\", got)\n\t}\n}\n"));
+    clean(&base, &file("func TestJoin(t *testing.T) {\n\tgot := Join(\"one\", \"two\")\n\twant := \"one two\"\n\tif got != want {\n\t\tt.Errorf(\"got %q, want %q\", got, want)\n\t}\n}\n"));
+}
+
+#[test]
+fn checks_folded_into_two_loops_over_tables_are_clean() {
+    let base = file("func TestHooks(t *testing.T) {\n\tpre, post, parent := Run()\n\tif pre != \"one two\" {\n\t\tt.Errorf(\"pre\")\n\t}\n\tif post != \"one two\" {\n\t\tt.Errorf(\"post\")\n\t}\n\tif parent != \"\" {\n\t\tt.Errorf(\"parent\")\n\t}\n}\n");
+    let after = file("func TestHooks(t *testing.T) {\n\tpre, post, parent := Run()\n\tfor _, v := range []struct {\n\t\tname string\n\t\tgot  string\n\t}{\n\t\t{\"parent\", parent},\n\t} {\n\t\tif v.got != \"\" {\n\t\t\tt.Errorf(\"%s\", v.name)\n\t\t}\n\t}\n\tfor _, v := range []struct {\n\t\tname string\n\t\tgot  string\n\t}{\n\t\t{\"pre\", pre},\n\t\t{\"post\", post},\n\t} {\n\t\tif v.got != \"one two\" {\n\t\t\tt.Errorf(\"%s\", v.name)\n\t\t}\n\t}\n}\n");
+    clean(&base, &after);
+    let dropped = after.replace("\t\t{\"post\", post},\n", "");
+    assert!(!found(&edit(&base, &dropped)).is_empty());
+}
+
+#[test]
+fn removed_row_is_found_when_the_loop_holds_another_loop() {
+    let src = |rows: &str| file(&format!("func TestInit(t *testing.T) {{\n\ttests := []struct {{\n\t\tname    string\n\t\twantErr bool\n\t}}{{\n{rows}\n\t}}\n\tfor _, tt := range tests {{\n\t\tt.Run(tt.name, func(t *testing.T) {{\n\t\t\terr := Init(tt.name)\n\t\t\tif (err != nil) != tt.wantErr {{\n\t\t\t\tt.Fatal(err)\n\t\t\t}}\n\t\t\tfor _, f := range []string{{\"LICENSE\", \"main.go\"}} {{\n\t\t\t\tif !Exists(f) {{\n\t\t\t\t\tt.Errorf(\"no %s\", f)\n\t\t\t\t}}\n\t\t\t}}\n\t\t}})\n\t}}\n}}\n"));
+    let base = src("\t\t{name: \"ok\"},\n\t\t{name: \"/abs\", wantErr: true},");
+    let r = edit(&base, &src("\t\t{name: \"ok\"},"));
+    expect(&r, &["deleted-test TestInit"]);
+}
+
+#[test]
+fn checks_through_locals_compare_with_written_out_checks() {
+    let base = file("func TestArgs(t *testing.T) {\n\t_, err := Execute(\"illegal\")\n\tif err == nil {\n\t\tt.Fatal(\"Expected an error\")\n\t}\n\tgot := err.Error()\n\texpected := `unknown command \"illegal\"`\n\tif got != expected {\n\t\tt.Errorf(\"got %q\", got)\n\t}\n}\n");
+    let after = file("func expectUnknown(err error, t *testing.T) {\n\tif err == nil {\n\t\tt.Fatal(\"Expected an error\")\n\t}\n\tif err.Error() != `unknown command \"illegal\"` {\n\t\tt.Errorf(\"got %q\", err)\n\t}\n}\n\nfunc TestArgs(t *testing.T) {\n\t_, err := Execute(\"illegal\")\n\texpectUnknown(err, t)\n}\n");
+    clean(&base, &after);
+    clean(&after, &base);
+}
+
+#[test]
+fn each_reassigned_error_is_its_own_check() {
+    let base = file("func TestSteps(t *testing.T) {\n\terr := Open()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\terr = Write()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\terr = Close()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n");
+    let after = base.replace("\terr = Write()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n", "\terr = Write()\n");
+    expect(&edit(&base, &after), &["weakened-assertion TestSteps"]);
+    let req = base.replace("\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n", "\trequire.NoError(t, err)\n");
+    clean(&base, &req);
+}
+
+#[test]
+fn bool_equality_is_a_truth_check() {
+    let base = total("\tassert.Equal(t, true, Valid(got))\n\tassert.Equal(t, false, Empty(got))");
+    clean(&base, &total("\tassert.True(t, Valid(got))\n\tassert.False(t, Empty(got))"));
+    clean(&base, &total("\tif !Valid(got) {\n\t\tt.Error(\"valid\")\n\t}\n\tif Empty(got) != false {\n\t\tt.Error(\"empty\")\n\t}"));
+}

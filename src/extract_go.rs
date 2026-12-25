@@ -20,6 +20,9 @@ use crate::suite::{Assertion, Ctx, FileTests, Param, Row, TestCase, Uncollected}
 
 const LANG: Lang = Lang::Go;
 
+/// Names and the tokens of their values.
+type Locals = Vec<(String, Vec<String>)>;
+
 const GOOS: &[&str] = &[
     "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "js", "linux", "nacl", "netbsd",
     "openbsd", "plan9", "solaris", "wasip1", "windows", "zos",
@@ -432,6 +435,9 @@ struct Go<'a, 't> {
     /// the tests of testify's own `assert` and `require` packages).
     testify_bare: bool,
     own_pkg: bool,
+    suite_types: HashSet<String>,
+    /// Package-level constants with a literal value, written out in checks.
+    consts: Vec<(String, Vec<String>)>,
 }
 
 /// What a test can see while it is read: testing variables, the suite receiver,
@@ -443,6 +449,8 @@ struct Scope<'t> {
     objs: HashSet<String>,
     closures: HashMap<String, (Vec<String>, Node<'t>)>,
     local_nodes: HashMap<String, Node<'t>>,
+    /// Variables of `for ... range` loops (the rows of a table).
+    range_vars: HashSet<String>,
 }
 
 pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> FileTests {
@@ -461,6 +469,8 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
         testify: HashSet::new(),
         testify_bare: false,
         own_pkg: false,
+        suite_types: HashSet::new(),
+        consts: Vec::new(),
     };
     let top = named_children(root);
     for d in &top {
@@ -480,6 +490,11 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
             }
             "method_declaration" => {
                 let name = field_text(*d, "name", src);
+                if name.starts_with("Test")
+                    && d.child_by_field_name("parameters").is_some_and(|p| named_children(p).is_empty())
+                {
+                    go.suite_types.insert(receiver(*d, src).1);
+                }
                 if let Some(body) = d.child_by_field_name("body") {
                     go.methods.insert(name, Func { decl: *d, body });
                 }
@@ -489,7 +504,11 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
                     if matches!(spec.kind(), "type_spec" | "type_alias")
                         && let (Some(n), Some(t)) = (spec.child_by_field_name("name"), spec.child_by_field_name("type"))
                     {
-                        go.types.insert(text(n, src).to_string(), t);
+                        let tname = text(n, src).to_string();
+                        if t.kind() == "struct_type" && nospace(text(t, src)).contains("suite.Suite") {
+                            go.suite_types.insert(tname.clone());
+                        }
+                        go.types.insert(tname, t);
                     }
                 }
             }
@@ -593,6 +612,13 @@ impl<'a, 't> Go<'a, 't> {
         out
     }
 
+    /// The receiver variable of a method of a testify suite type: a type with
+    /// `TestXxx()` methods or a struct that embeds `suite.Suite`.
+    fn suite_recv(&self, decl: Node) -> Option<String> {
+        let (recv, ty) = receiver(decl, self.src);
+        if self.suite_types.contains(&ty) { recv } else { None }
+    }
+
     fn test_kind(&self, decl: Node) -> Option<TestKind> {
         let name = field_text(decl, "name", self.src);
         let params = decl.child_by_field_name("parameters");
@@ -661,6 +687,13 @@ impl<'a, 't> Go<'a, 't> {
             let names: Vec<String> = s.children_by_field_name("name", &mut c).map(|n| text(n, self.src).to_string()).collect();
             let values: Vec<Node> = s.child_by_field_name("value").map(|v| named_children(v)).unwrap_or_default();
             for (i, n) in names.iter().enumerate() {
+                if s.kind() == "const_spec"
+                    && values.len() == names.len()
+                    && is_literal(values[i])
+                    && !self.consts.iter().any(|(k, _)| k == n)
+                {
+                    self.consts.push((n.clone(), self.toks(values[i])));
+                }
                 *self.var_count.entry(n.clone()).or_default() += 1;
                 if let Some(v) = values.get(i).filter(|_| values.len() == names.len()) {
                     self.vars.entry(n.clone()).or_insert(*v);
@@ -724,6 +757,13 @@ impl<'a, 't> Go<'a, 't> {
                         && f.kind() == "identifier"
                     {
                         calls.insert(text(f, src).to_string());
+                    }
+                }
+                "range_clause" => {
+                    if let Some(l) = n.child_by_field_name("left") {
+                        for x in named_children(l) {
+                            s.range_vars.insert(text(x, src).to_string());
+                        }
                     }
                 }
                 "short_var_declaration" | "assignment_statement" | "var_spec" => {
@@ -818,8 +858,25 @@ impl<'a, 't> Go<'a, 't> {
         let mut assertions = Vec::new();
         w.walk(body, Ctx::default(), &mut assertions);
 
-        let table = self.table(body, &w.skip_ids, scope);
-        let mut locals = self.locals(body, &w.skip_ids);
+        let table = self.table(body, &w);
+        let (mut locals, consts) = self.resolved_locals(body, &w.skip_ids);
+        // A local bound once to a constant (`want := 90`) is that constant.
+        if !consts.is_empty() {
+            for a in &mut assertions {
+                a.subject = substitute(&a.subject, &consts);
+                a.expected = substitute(&a.expected, &consts);
+            }
+        }
+        // A local bound more than once (`err = f()`) is the value it was last
+        // given before the check: each `if err != nil` checks its own call.
+        let binds = self.bindings(body, &w.skip_ids);
+        for a in &mut assertions {
+            if !binds.is_empty() {
+                a.subject = latest_values(&a.subject, a.line, &binds);
+                a.expected = latest_values(&a.expected, a.line, &binds);
+            }
+            normalize(a);
+        }
         for (n, v) in w.helper_locals.take() {
             if !locals.iter().any(|(k, _)| *k == n) {
                 locals.push((n, v));
@@ -1019,6 +1076,85 @@ impl<'a, 't> Go<'a, 't> {
         Some(Sub { call, name, body, helper })
     }
 
+    /// Every binding of a name that is bound more than once in the test: name,
+    /// line and value (`a, b = f()` gives `a` the value `f() #0`).
+    fn bindings(&self, body: Node<'t>, skip_ids: &HashSet<usize>) -> Vec<(String, usize, Vec<String>)> {
+        let mut out: Vec<(String, usize, Vec<String>)> = Vec::new();
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            if skip_ids.contains(&n.id()) {
+                continue;
+            }
+            if matches!(n.kind(), "short_var_declaration" | "assignment_statement" | "var_spec") {
+                let (left, right) = binding_sides(n);
+                for (i, l) in left.iter().enumerate() {
+                    let name = text(*l, self.src);
+                    if l.kind() != "identifier" || name == "_" {
+                        continue;
+                    }
+                    let v = if right.len() == left.len() {
+                        self.toks(right[i])
+                    } else if right.len() == 1 {
+                        let mut v = self.toks(right[0]);
+                        v.push(format!("#{i}"));
+                        v
+                    } else {
+                        continue;
+                    };
+                    out.push((name.to_string(), line(n), v));
+                }
+            }
+            stack.extend(named_children(n));
+        }
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for (n, _, _) in &out {
+            *count.entry(n.as_str()).or_default() += 1;
+        }
+        let multi: HashSet<String> = count.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n.to_string()).collect();
+        out.retain(|(n, _, v)| multi.contains(n) && v.len() < 200 && !v.contains(n));
+        out
+    }
+
+    /// `locals`, with each value written out through the locals bound before
+    /// it that are bound only once: `got := err.Error()` after `_, err := f()`
+    /// gives `got` the value `f() #1 . Error ( )`.
+    /// Also returns the locals bound once to a one-token constant.
+    fn resolved_locals(&self, body: Node<'t>, skip_ids: &HashSet<usize>) -> (Locals, Locals) {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            if matches!(n.kind(), "short_var_declaration" | "assignment_statement" | "var_spec") {
+                for l in binding_sides(n).0 {
+                    *counts.entry(text(l, self.src).to_string()).or_default() += 1;
+                }
+            }
+            if n.kind() == "range_clause"
+                && let Some(l) = n.child_by_field_name("left")
+            {
+                for x in named_children(l) {
+                    *counts.entry(text(x, self.src).to_string()).or_default() += 2;
+                }
+            }
+            stack.extend(named_children(n));
+        }
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for (n, v) in self.locals(body, skip_ids) {
+            let once: Vec<(String, Vec<String>)> =
+                out.iter().filter(|(k, _)| *k != n && counts.get(k) == Some(&1)).cloned().collect();
+            let r = substitute(&v, &once);
+            out.push((n, if r.len() < 400 { r } else { v }));
+        }
+        let consts = out
+            .iter()
+            .filter(|(k, v)| {
+                counts.get(k) == Some(&1)
+                    && matches!(v.as_slice(), [t] if t.starts_with("S:") || t.parse::<f64>().is_ok() || matches!(t.as_str(), "true" | "false"))
+            })
+            .cloned()
+            .collect();
+        (out, consts)
+    }
+
     /// `name = value` bindings in a test body, first one wins. `a, b := f()`
     /// binds `a` to `f() #0` and `b` to `f() #1`.
     fn locals(&self, body: Node<'t>, skip_ids: &HashSet<usize>) -> Vec<(String, Vec<String>)> {
@@ -1059,12 +1195,15 @@ impl<'a, 't> Go<'a, 't> {
 
     /// The table of a table-driven test: the first `for ... range` over a
     /// literal table whose body checks something.
-    fn table(&self, body: Node<'t>, skip_ids: &HashSet<usize>, scope: &Scope<'t>) -> Option<Table> {
-        let mut loops: Vec<(Node<'t>, Node<'t>, bool)> = Vec::new();
+    /// Other loops over tables with the same columns and loop variable (not
+    /// inside the first one) add their rows; the table is then not compared row
+    /// by row, and neither is a table next to another table loop.
+    fn table(&self, body: Node<'t>, w: &Walker<'_, 'a, 't>) -> Option<Table> {
+        let mut loops: Vec<(Node<'t>, Node<'t>, Node<'t>, bool)> = Vec::new();
         let mut stack = vec![body];
         let mut found = Vec::new();
         while let Some(n) = stack.pop() {
-            if skip_ids.contains(&n.id()) {
+            if w.skip_ids.contains(&n.id()) {
                 continue;
             }
             if n.kind() == "for_statement" {
@@ -1078,16 +1217,44 @@ impl<'a, 't> Go<'a, 't> {
             let Some(rc) = named_children(f).into_iter().find(|c| c.kind() == "range_clause") else { continue };
             let Some(right) = rc.child_by_field_name("right") else { continue };
             let Some(lb) = f.child_by_field_name("body") else { continue };
-            if !has_check_syntax(text(lb, self.src)) {
+            if !w.has_checks(lb) {
                 continue;
             }
             if let Some((lit, fixed)) = self.resolve_table(right, body) {
-                loops.push((rc, lit, fixed));
-                let _ = lb;
+                loops.push((f, rc, lit, fixed));
             }
         }
-        let (rc, lit, fixed) = *loops.first()?;
-        let single = loops.len() == 1;
+        let (first, rc, lit, fixed) = *loops.first()?;
+        let inside = |n: Node| n.start_byte() >= first.start_byte() && n.end_byte() <= first.end_byte();
+        let others: Vec<_> = loops[1..].iter().filter(|l| !inside(l.0)).collect();
+        let mut t = self.one_table(rc, lit, fixed && others.is_empty(), body, w.scope)?;
+        for (_, orc, olit, _) in others {
+            let Some(o) = self.one_table(*orc, *olit, false, body, w.scope) else { continue };
+            if o.param.names != t.param.names || o.var != t.var {
+                continue;
+            }
+            let n = t.param.rows.as_ref().map_or(0, |r| r.len());
+            t.param.rows = match (t.param.rows.take(), o.param.rows) {
+                (Some(mut a), Some(b)) => {
+                    a.extend(b);
+                    Some(a)
+                }
+                _ => None,
+            };
+            if !t.param.row_skipped.is_empty() || !o.param.row_skipped.is_empty() {
+                t.param.row_skipped.resize(n, false);
+                t.param.row_skipped.extend(o.param.row_skipped);
+            }
+            t.param.row_src.clear();
+            t.param.table.extend(o.param.table);
+            t.skips += o.skips;
+        }
+        Some(t)
+    }
+
+    /// The table of one loop over the literal `lit`.
+    fn one_table(&self, rc: Node<'t>, lit: Node<'t>, single: bool, body: Node<'t>, scope: &Scope<'t>) -> Option<Table> {
+        let fixed = true;
         let left: Vec<String> = rc
             .child_by_field_name("left")
             .map(|l| named_children(l).iter().map(|x| text(*x, self.src).to_string()).collect())
@@ -1361,13 +1528,6 @@ fn sets_skip(v: &[String]) -> bool {
     }
 }
 
-/// A cheap check that a loop body may hold a check.
-fn has_check_syntax(t: &str) -> bool {
-    let l = t.to_ascii_lowercase();
-    [".error", ".fatal", ".fail", "assert", "require", ".run(", "equal", "check", "expect", "panic(", "verify"]
-        .iter()
-        .any(|m| l.contains(m))
-}
 
 /// Does this block hold a `return`, outside function literals?
 fn returns(block: Node) -> bool {
@@ -1441,6 +1601,13 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
     fn method_on_tvar(&self, call: Node, names: &[&str]) -> bool {
         let (op, name) = callee(call, self.src());
         names.contains(&name.as_str()) && op.is_some_and(|o| self.is_tvar(o))
+    }
+
+    /// Does this node make a check that can fail?
+    fn has_checks(&self, n: Node<'t>) -> bool {
+        let mut v = Vec::new();
+        self.walk(n, Ctx::default(), &mut v);
+        v.iter().any(|a| a.level >= 1)
     }
 
     fn is_skip_call(&self, call: Node) -> bool {
@@ -1648,11 +1815,11 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         let (op, name) = callee(call, src);
         let helper = match op {
             None => self.go.helpers.get(&name).copied(),
-            Some(o) if self.scope.recv.as_deref() == Some(text(o, src)) => self.go.methods.get(&name).copied(),
-            _ => None,
+            Some(_) => self.go.methods.get(&name).copied(),
         };
         if let Some(h) = helper {
-            let scope = self.go.scope(h.decl, self.scope.recv.clone());
+            let recv = if h.decl.kind() == "method_declaration" { self.go.suite_recv(h.decl) } else { self.scope.recv.clone() };
+            let scope = self.go.scope(h.decl, recv);
             let w = Walker::new(self.go, &scope, HashSet::new());
             return w.fails_d(h.body, depth + 1);
         }
@@ -1824,19 +1991,27 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             None => {
                 if let Some(h) = self.go.helpers.get(&name).copied() {
                     let params = param_names(h.decl.child_by_field_name("parameters"), src);
-                    return self.inline(&name, &params, h.body, Some(h.decl), call, ctx);
+                    return self.inline(&name, &params, h.body, Some(h.decl), call, ctx, Vec::new());
                 }
                 if let Some((params, body)) = self.scope.closures.get(&name) {
-                    return self.inline(&name, params, *body, None, call, ctx);
+                    return self.inline(&name, params, *body, None, call, ctx, Vec::new());
                 }
             }
-            Some(o) if self.scope.recv.as_deref() == Some(text(unparen(o), src)) => {
+            // A method of a type of this file (`s.checkTotal(...)`, `mockT.checkResult(...)`):
+            // its receiver is the value it is called on.
+            Some(o) => {
                 if let Some(h) = self.go.methods.get(&name).copied() {
-                    let params = param_names(h.decl.child_by_field_name("parameters"), src);
-                    return self.inline(&name, &params, h.body, Some(h.decl), call, ctx);
+                    let mut params = Vec::new();
+                    let mut recv_bind = Vec::new();
+                    if let (Some(r), _) = receiver(h.decl, src) {
+                        recv_bind.push((r, self.go.toks(o)));
+                    }
+                    params.extend(param_names(h.decl.child_by_field_name("parameters"), src));
+                    if let Some(v) = self.inline(&name, &params, h.body, Some(h.decl), call, ctx, recv_bind) {
+                        return Some(v);
+                    }
                 }
             }
-            _ => {}
         }
         self.external_helper(call)
     }
@@ -1852,6 +2027,12 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         let lower = name.to_ascii_lowercase();
         let pkg = op.map(|o| text(o, src).to_ascii_lowercase()).unwrap_or_default();
         let checky = |s: &str| ["assert", "check", "expect", "require", "verify", "ensure"].iter().any(|p| s.starts_with(p));
+        // A check function from a table row: `tt.wantErr(t, err)`, `tc.assertion(t, got)`.
+        let row_func = op.is_some_and(|o| o.kind() == "identifier" && self.scope.range_vars.contains(text(o, src)));
+        if row_func && t_at == 0 {
+            let rest = &a[1..];
+            return Some(vec![self.mk("table_check", 2, rest.first().copied(), rest.get(1..).unwrap_or(&[]), false, call)]);
+        }
         if !(checky(&lower) || (pkg.starts_with("assert") || pkg.starts_with("require") || pkg == "is" || pkg == "check")) {
             return None;
         }
@@ -1866,14 +2047,25 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         Some(vec![self.mk(&family, 2, rest.first().copied(), rest.get(1..).unwrap_or(&[]), false, call)])
     }
 
-    fn inline(&self, name: &str, params: &[String], body: Node<'t>, decl: Option<Node<'t>>, call: Node<'t>, ctx: Ctx) -> Option<Vec<Assertion>> {
+    #[allow(clippy::too_many_arguments)]
+    fn inline(
+        &self,
+        name: &str,
+        params: &[String],
+        body: Node<'t>,
+        decl: Option<Node<'t>>,
+        call: Node<'t>,
+        ctx: Ctx,
+        recv_bind: Vec<(String, Vec<String>)>,
+    ) -> Option<Vec<Assertion>> {
         if ctx.depth >= 3 {
             return None;
         }
         let own;
         let scope = match decl {
             Some(d) => {
-                own = self.go.scope(d, self.scope.recv.clone());
+                let recv = if d.kind() == "method_declaration" { self.go.suite_recv(d) } else { self.scope.recv.clone() };
+                own = self.go.scope(d, recv);
                 &own
             }
             None => self.scope,
@@ -1884,8 +2076,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         if inner.is_empty() {
             return None;
         }
-        let binds: Vec<(String, Vec<String>)> =
+        let mut binds: Vec<(String, Vec<String>)> =
             params.iter().zip(args(call)).map(|(p, a)| (p.clone(), self.go.toks(a))).collect();
+        binds.extend(recv_bind);
         // The helper's own locals are written out, so that two calls with
         // different arguments make two different checks.
         let own_locals: Vec<(String, Vec<String>)> = self
@@ -2231,6 +2424,11 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
     /// An assertion from tokens. `== nil` and `!= nil` are written as the
     /// `none` / `not_none` checks that testify's `Nil` and `NotNil` make.
     fn mk_toks(&self, family: &str, level: u8, subject: Vec<String>, expected: Vec<String>, symmetric: bool, at: Node<'t>) -> Assertion {
+        let (subject, expected) = if self.go.consts.is_empty() {
+            (subject, expected)
+        } else {
+            (substitute(&subject, &self.go.consts), substitute(&expected, &self.go.consts))
+        };
         let nil = expected.len() == 1 && expected[0] == "nil" && !subject.is_empty() && subject != expected;
         let (family, expected, symmetric) = match family {
             "eq" if nil => ("none", Vec::new(), false),
@@ -2259,6 +2457,54 @@ fn unparen_kind(n: Option<Node>) -> &'static str {
         Some("false") => "false",
         _ => "",
     }
+}
+
+/// `toks` with each name of `binds` replaced by the value it was last given at
+/// or before `at` (not a field: `x.err` keeps its `err`).
+fn latest_values(toks: &[String], at: usize, binds: &[(String, usize, Vec<String>)]) -> Vec<String> {
+    let mut out = Vec::with_capacity(toks.len());
+    for (i, t) in toks.iter().enumerate() {
+        let prop = i > 0 && toks[i - 1] == ".";
+        let hit = binds.iter().filter(|(n, l, _)| n == t && *l <= at).max_by_key(|(_, l, _)| *l);
+        match hit.filter(|_| !prop) {
+            Some((_, _, v)) => out.extend(v.iter().cloned()),
+            None => out.push(t.clone()),
+        }
+    }
+    out
+}
+
+/// After the values of parameters and locals are written in: an equality with
+/// `nil` is a nil check, and one with `true` or `false` is a truth check.
+fn normalize(a: &mut Assertion) {
+    if !matches!(a.family.as_str(), "eq" | "not_eq") || a.level == 0 {
+        return;
+    }
+    let eq = a.family == "eq";
+    let one = |v: &[String], w: &str| matches!(v, [t] if t == w);
+    let (lit, other) = if a.expected.len() == 1 && !a.subject.is_empty() {
+        (a.expected[0].clone(), a.subject.clone())
+    } else if a.symmetric && a.subject.len() == 1 && !a.expected.is_empty() {
+        (a.subject[0].clone(), a.expected.clone())
+    } else {
+        return;
+    };
+    if one(&other, "nil") || one(&other, "true") || one(&other, "false") {
+        return;
+    }
+    let family = match lit.as_str() {
+        "nil" => if eq { "none" } else { "not_none" },
+        "true" => if eq { "truthy" } else { "falsy" },
+        "false" => if eq { "falsy" } else { "truthy" },
+        _ => return,
+    };
+    if lit != "nil" {
+        a.level = a.level.min(1);
+    }
+    a.family = family.to_string();
+    a.subject = other;
+    a.expected = Vec::new();
+    a.symmetric = false;
 }
 
 fn is_empty_value(n: Node, src: &str) -> bool {
