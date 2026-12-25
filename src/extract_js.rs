@@ -36,14 +36,18 @@ struct Js<'a, 't> {
     body_refs: RefCell<HashMap<usize, HashMap<String, usize>>>,
 }
 
-/// The parent of every node, read once per file. `Node::parent` walks down from the
-/// root past every earlier sibling on the way, and a syntax error can leave thousands
-/// of statements as siblings in one flat `ERROR` node: a call per assertion then made
-/// a 5 MB file take minutes.
-struct Parents<'t>(HashMap<usize, Node<'t>>);
+/// Parent lookups. `Node::parent` walks down from the root past every earlier sibling on
+/// the way. tree-sitter keeps long lists balanced, so that is cheap, except in a tree with
+/// a syntax error: there thousands of statements can be siblings in one flat `ERROR` node,
+/// and a lookup per assertion made a 5 MB file take minutes. Such a tree gets a table of
+/// every node's parent, read once.
+struct Parents<'t>(Option<HashMap<usize, Node<'t>>>);
 
 impl<'t> Parents<'t> {
     fn new(root: Node<'t>) -> Self {
+        if !root.has_error() {
+            return Parents(None);
+        }
         let mut map = HashMap::new();
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
@@ -53,12 +57,15 @@ impl<'t> Parents<'t> {
                 stack.push(ch);
             }
         }
-        Parents(map)
+        Parents(Some(map))
     }
 
-    /// What `n.parent()` returns, in constant time.
-    fn of(&self, n: Node) -> Option<Node<'t>> {
-        self.0.get(&n.id()).copied()
+    /// What `n.parent()` returns.
+    fn of(&self, n: Node<'t>) -> Option<Node<'t>> {
+        match &self.0 {
+            Some(map) => map.get(&n.id()).copied(),
+            None => n.parent(),
+        }
     }
 }
 
