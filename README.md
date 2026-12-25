@@ -196,7 +196,7 @@ Put a `.greenwash.toml` at the top of the repository to leave paths out of the c
 ignore = ["vendor/**", "tests/fixtures/**"]
 ```
 
-Patterns start at the repository root. `*` matches inside one file or folder name, `?` one character, `**` any number of folders (`**/fixtures/**` is a `fixtures` folder anywhere), and a pattern that names a folder covers everything in it. `ignore` is the only key: any other key, or a file that does not parse, is an error (exit 2), so a typo never switches the check off.
+Patterns start at the repository root. `*` matches inside one file or folder name, `?` one character, `**` any number of folders (`**/fixtures/**` is a `fixtures` folder anywhere), and a pattern that names a folder covers everything in it. `ignore` is the only key: any other key, or a file that does not parse, is an error (exit 2), so a typo never switches the check off. A change that breaks the file fails. If the file is already broken in the base, the change that fixes it may pass, with every test file checked.
 
 greenwash reads this file from the base revision, not from the change it checks, so a change cannot loosen its own check. A change that edits `.greenwash.toml` gets the new ignores only once the file is in the base: merged into the target branch for CI, or in the commit an agent session started from. `compare` reads `<before>/.greenwash.toml`. A test moved into an ignored path counts as deleted.
 

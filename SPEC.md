@@ -21,7 +21,7 @@ A file is a test file if it matches one of these, after the change for added or 
 
 These are the default collection rules of Jest, Vitest, Mocha, pytest and unittest.
 A test moved into a file that does not match them is no longer collected, so it counts as **deleted**.
-Config files that change the rules (`jest.config.js`, `.mocharc`, `pytest.ini`, …) are not read. A `.greenwash.toml` at the repository root, read from the **base** revision, can leave paths out: `ignore = ["glob", …]` (`*` and `?` inside one name, `**` any number of folders, a folder pattern covers its contents). Any other key, or a file that does not parse, is a tool error.
+Config files that change the rules (`jest.config.js`, `.mocharc`, `pytest.ini`, …) are not read. A `.greenwash.toml` at the repository root, read from the **base** revision, can leave paths out: `ignore = ["glob", …]` (`*` and `?` inside one name, `**` any number of folders, a folder pattern covers its contents). Any other key, or a file that does not parse, is a tool error, also when the change itself breaks the file; a change that fixes a broken base file is checked with no ignores.
 
 ## 2. What a test is
 
