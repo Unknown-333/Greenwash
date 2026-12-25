@@ -1,5 +1,6 @@
 //! Tests and assertions in Jest and Vitest files.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use tree_sitter::Node;
@@ -29,6 +30,63 @@ struct Js<'a, 't> {
     consts: HashMap<String, Node<'t>>,
     /// How often each name is used in the file, not counting its declaration.
     refs: HashMap<String, usize>,
+    parents: Parents<'t>,
+    /// `references` of each test body (by node id), read once: a test with thousands of
+    /// local functions asked for each of them.
+    body_refs: RefCell<HashMap<usize, HashMap<String, usize>>>,
+}
+
+/// Parent lookups. `Node::parent` walks down from the root past every earlier sibling on
+/// the way. tree-sitter keeps long lists balanced, so that is cheap, except where error
+/// recovery left thousands of statements as siblings in one flat `ERROR` node: a lookup
+/// per assertion then made a 5 MB file take minutes. Such a tree gets a table of every
+/// named node's parent, read once.
+struct Parents<'t>(Option<HashMap<usize, Node<'t>>>);
+
+impl<'t> Parents<'t> {
+    fn new(root: Node<'t>) -> Self {
+        if !has_flat_error(root) {
+            return Parents(None);
+        }
+        // Named nodes only: no reader asks for the parent of a `(` or a `;`, and they are
+        // about half of all nodes.
+        let mut map = HashMap::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                if ch.is_named() {
+                    map.insert(ch.id(), n);
+                }
+                if ch.child_count() > 0 {
+                    stack.push(ch);
+                }
+            }
+        }
+        Parents(Some(map))
+    }
+
+    /// What `n.parent()` returns.
+    fn of(&self, n: Node<'t>) -> Option<Node<'t>> {
+        match &self.0 {
+            Some(map) if n.is_named() => map.get(&n.id()).copied(),
+            _ => n.parent(),
+        }
+    }
+}
+
+/// Whether an `ERROR` node of the tree holds more than 64 nodes side by side. Only the
+/// nodes on the way to an error are visited.
+fn has_flat_error(root: Node) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.is_error() && n.child_count() > 64 {
+            return true;
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c).filter(|ch| ch.has_error()));
+    }
+    false
 }
 
 #[derive(Clone, Default)]
@@ -51,14 +109,17 @@ type Flat<'t> = (String, Vec<String>, Option<Node<'t>>);
 pub fn extract(path: &str, src: &str, root: Node, lang: Lang, error_line: Option<usize>) -> FileTests {
     let mut out = FileTests::empty(path, lang);
     out.error_line = error_line;
-    let mut refs: HashMap<String, usize> = HashMap::new();
-    let toks = lang::tokens(root, src, lang);
-    for (i, t) in toks.iter().enumerate() {
-        if !declared_at(&toks, i) {
-            *refs.entry(t.clone()).or_default() += 1;
-        }
-    }
-    let mut js = Js { src, path, lang, helpers: HashMap::new(), consts: HashMap::new(), refs };
+    let refs = references(&lang::tokens(root, src, lang));
+    let mut js = Js {
+        src,
+        path,
+        lang,
+        helpers: HashMap::new(),
+        consts: HashMap::new(),
+        refs,
+        parents: Parents::new(root),
+        body_refs: RefCell::new(HashMap::new()),
+    };
     js.scan(root, &mut out);
     let top = Group { skip: frameworks::hook_skip(&js, root), ..Group::default() };
     js.visit(root, &top, &mut out);
@@ -70,9 +131,15 @@ fn declared_at(toks: &[String], i: usize) -> bool {
     i > 0 && matches!(toks[i - 1].as_str(), "function" | "const" | "let" | "var")
 }
 
-/// How often `name` is used in `toks`, not counting where it is declared.
-fn references(toks: &[String], name: &str) -> usize {
-    (0..toks.len()).filter(|&i| toks[i] == name && !declared_at(toks, i)).count()
+/// How often each name is used in `toks`, not counting where it is declared.
+fn references(toks: &[String]) -> HashMap<String, usize> {
+    let mut refs: HashMap<String, usize> = HashMap::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !declared_at(toks, i) {
+            *refs.entry(t.clone()).or_default() += 1;
+        }
+    }
+    refs
 }
 
 fn unparen(mut n: Node) -> Node {
@@ -153,9 +220,9 @@ fn import_bindings(stmt: Node, src: &str) -> Vec<String> {
 
 /// The local names a `require(...)` or `import(...)` result is bound to:
 /// `const { a, b } = require('./x')` gives `[a, b]`; a bare call gives none.
-fn required_names(call: Node, src: &str) -> Vec<String> {
+fn required_names<'t>(call: Node<'t>, src: &str, parents: &Parents<'t>) -> Vec<String> {
     let mut cur = call;
-    while let Some(p) = cur.parent() {
+    while let Some(p) = parents.of(cur) {
         match p.kind() {
             "member_expression" | "await_expression" | "parenthesized_expression" | "as_expression" | "non_null_expression" => cur = p,
             "variable_declarator" => {
@@ -371,7 +438,7 @@ impl<'a, 't> Js<'a, 't> {
                                 let spec = string_value(*a, src, self.lang);
                                 // `jest.mock('./x')` binds no name and comes with an import of its own.
                                 if !f.ends_with(".mock") {
-                                    out.import_names.push((spec.clone(), required_names(n, src)));
+                                    out.import_names.push((spec.clone(), required_names(n, src, &self.parents)));
                                 }
                                 out.imports.push(spec);
                             }
@@ -515,7 +582,7 @@ impl<'a, 't> Js<'a, 't> {
     /// block: two `describe` blocks may each declare their own `const cases`.
     fn scoped_value(&self, ident: Node<'t>) -> Option<Node<'t>> {
         let name = text(ident, self.src);
-        let mut cur = ident.parent();
+        let mut cur = self.parents.of(ident);
         while let Some(p) = cur {
             if matches!(p.kind(), "statement_block" | "program") {
                 for st in named_children(p) {
@@ -534,7 +601,7 @@ impl<'a, 't> Js<'a, 't> {
                     }
                 }
             }
-            cur = p.parent();
+            cur = self.parents.of(p);
         }
         None
     }
@@ -666,7 +733,7 @@ impl<'a, 't> Js<'a, 't> {
         let Some(name) = node.child_by_field_name("name").filter(|n| n.kind() == "identifier") else {
             return false;
         };
-        let exported = std::iter::successors(node.parent(), |p| p.parent()).take(2).any(|p| p.kind() == "export_statement");
+        let exported = std::iter::successors(self.parents.of(node), |p| self.parents.of(*p)).take(2).any(|p| p.kind() == "export_statement");
         value_is_fn && !exported && self.refs.get(text(name, self.src)).copied().unwrap_or(0) == 0
     }
 
@@ -678,7 +745,7 @@ impl<'a, 't> Js<'a, 't> {
                 return Some(a);
             }
             if by_name && a.kind() == "identifier" {
-                return self.helpers.get(text(a, self.src)).and_then(|(_, body)| body.parent());
+                return self.helpers.get(text(a, self.src)).and_then(|(_, body)| self.parents.of(*body));
             }
             None
         })
@@ -894,7 +961,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     return;
                 }
                 if let Some(ch) = self.chain(node)
-                    && node.parent().is_some_and(|p| p.kind() == "expression_statement") {
+                    && self.js.parents.of(node).is_some_and(|p| p.kind() == "expression_statement") {
                         let mut a = self.chain_assertion(node, ch, &[]);
                         a.apply_ctx(&ctx);
                         out.push(a);
@@ -974,7 +1041,11 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         if name.is_empty() {
             return 1;
         }
-        references(&lang::tokens(self.test_body, self.src(), self.js.lang), name)
+        let mut cache = self.js.body_refs.borrow_mut();
+        let refs = cache
+            .entry(self.test_body.id())
+            .or_insert_with(|| references(&lang::tokens(self.test_body, self.src(), self.js.lang)));
+        refs.get(name).copied().unwrap_or(0)
     }
 
     /// `if (true) return;` ends the test as surely as a bare `return`.
@@ -1087,15 +1158,15 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
     }
 
     fn awaited(&self, call: Node) -> bool {
-        let mut cur = call;
-        while let Some(p) = cur.parent() {
+        let mut up = self.js.parents.of(call);
+        while let Some(p) = up {
             match p.kind() {
                 "await_expression" | "return_statement" => return true,
                 "arrow_function" => return true,
                 "expression_statement" => return false,
                 "variable_declarator" | "assignment_expression" => return true,
                 "statement_block" | "program" => return false,
-                _ => cur = p,
+                _ => up = self.js.parents.of(p),
             }
         }
         false
@@ -1316,7 +1387,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         if func.kind() == "identifier" {
             let name = text(func, src);
             if name == "expect" {
-                if call.parent().is_some_and(|p| p.kind() == "expression_statement") {
+                if js.parents.of(call).is_some_and(|p| p.kind() == "expression_statement") {
                     let mut a = js.mk("expect", 0, args.first().copied(), &[], false, call);
                     a.note = Some("expect() without a matcher".into());
                     return one(a);

@@ -162,7 +162,7 @@ fn is_assertion(l: &Link, last: bool) -> bool {
 /// `None` leaves a plain `expect(x)...matcher(y)` to the generic reading.
 pub(super) fn chai_chain<'t>(w: &Walker<'_, '_, 't>, node: Node<'t>, ctx: Ctx) -> Option<Vec<Assertion>> {
     let src = w.src();
-    let parent = node.parent();
+    let parent = w.js.parents.of(node);
     if node.kind() == "member_expression"
         && parent.is_some_and(|p| {
             p.kind() == "member_expression"
@@ -478,7 +478,7 @@ pub(super) fn todo(js: &Js, args: &[Node], out: &FileTests) -> bool {
 pub(super) fn runtime_skip(js: &Js, f: Node, body: Node) -> Option<String> {
     let src = js.src;
     if matches!(f.kind(), "function_expression" | "function" | "function_declaration" | "generator_function")
-        && let Some(conditional) = this_skip(body, src)
+        && let Some(conditional) = this_skip(js, body)
     {
         return Some(if conditional { "this.skip() (conditional)" } else { "this.skip()" }.to_string());
     }
@@ -490,7 +490,8 @@ pub(super) fn runtime_skip(js: &Js, f: Node, body: Node) -> Option<String> {
 
 /// Does `body` call `this.skip()`, outside nested `function`s (which have their
 /// own `this`)? `Some(true)` when every such call sits under a condition.
-fn this_skip(body: Node, src: &str) -> Option<bool> {
+fn this_skip(js: &Js, body: Node) -> Option<bool> {
+    let src = js.src;
     let mut found = None;
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
@@ -502,7 +503,7 @@ fn this_skip(body: Node, src: &str) -> Option<bool> {
         if n.kind() == "call_expression"
             && n.child_by_field_name("function").is_some_and(|f| nospace(text(f, src)) == "this.skip")
         {
-            let top = n.parent().filter(|p| p.kind() == "expression_statement").and_then(|p| p.parent()) == Some(body);
+            let top = js.parents.of(n).filter(|p| p.kind() == "expression_statement").and_then(|p| js.parents.of(p)) == Some(body);
             if top {
                 return Some(false);
             }
@@ -524,7 +525,7 @@ pub(super) fn hook_skip(js: &Js, body: Node) -> Option<String> {
         };
         for cb in args_of(call).into_iter().filter(|a| matches!(a.kind(), "function_expression" | "function")) {
             if let Some(b) = cb.child_by_field_name("body")
-                && let Some(conditional) = this_skip(b, src)
+                && let Some(conditional) = this_skip(js, b)
             {
                 let cond = if conditional { " (conditional)" } else { "" };
                 return Some(format!("this.skip() in {name}{cond}"));
