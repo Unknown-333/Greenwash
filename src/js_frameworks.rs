@@ -386,7 +386,7 @@ pub(super) fn context_call<'t>(w: &Walker<'_, '_, 't>, call: Node<'t>, ctx: Ctx)
             let cb = args.iter().skip(1).rev().copied().find(|a| is_fn(*a))?;
             let body = cb.child_by_field_name("body")?;
             // A conditional skip (`{ skip: cond }`) still runs the subtest somewhere: its checks count.
-            let off = |key: &str| option(src, &args, key) == Some(Some(true));
+            let off = |key: &str| option(w.js, &args, key) == Some(Some(true));
             let skipped = off("skip") || off("todo") || runtime_skip(w.js, cb, body).is_some() || context_skip(src, cb, body);
             if !skipped {
                 return None;
@@ -417,9 +417,9 @@ fn context_skip(src: &str, f: Node, body: Node) -> bool {
 /// The value of `key` in the options object of a test call
 /// (`test('x', { skip: true }, fn)`): `Some(Some(truthy))` for a constant,
 /// `Some(None)` for a value only known when the test runs, `None` when absent.
-fn option(src: &str, args: &[Node], key: &str) -> Option<Option<bool>> {
-    let obj = args.iter().skip(1).find(|a| a.kind() == "object")?;
-    for p in named_children(*obj) {
+fn option<'t>(js: &Js<'_, 't>, args: &[Node<'t>], key: &str) -> Option<Option<bool>> {
+    let src = js.src;
+    for p in named_children(options_object(js, args)?) {
         match p.kind() {
             "shorthand_property_identifier" if text(p, src) == key => return Some(None),
             "pair" => {
@@ -436,6 +436,15 @@ fn option(src: &str, args: &[Node], key: &str) -> Option<Option<bool>> {
     None
 }
 
+/// The options object of a test call: written inline, or a `const` object of the file.
+fn options_object<'t>(js: &Js<'_, 't>, args: &[Node<'t>]) -> Option<Node<'t>> {
+    args.iter().skip(1).find_map(|a| match a.kind() {
+        "object" => Some(*a),
+        "identifier" => js.consts.get(text(*a, js.src)).copied().filter(|v| v.kind() == "object"),
+        _ => None,
+    })
+}
+
 /// Options objects are read only in files of runners that take them:
 /// node:test and Vitest (`test(name, { skip: true }, fn)`).
 fn takes_options(out: &FileTests) -> bool {
@@ -444,32 +453,31 @@ fn takes_options(out: &FileTests) -> bool {
 
 /// A skip set in the options object: `{ skip: true }`, `{ skip: 'reason' }`,
 /// `{ skip: cond }` (conditional), Vitest's `{ fails: true }`.
-pub(super) fn option_skip(js: &Js, args: &[Node], out: &FileTests) -> Option<String> {
+pub(super) fn option_skip<'t>(js: &Js<'_, 't>, args: &[Node<'t>], out: &FileTests) -> Option<String> {
     if !takes_options(out) {
         return None;
     }
-    let obj = args.iter().skip(1).find(|a| a.kind() == "object")?;
-    let shown = snippet(*obj, js.src);
-    match option(js.src, args, "skip") {
+    let shown = snippet(options_object(js, args)?, js.src);
+    match option(js, args, "skip") {
         Some(Some(true)) => return Some(format!("skip option {shown}")),
         Some(None) => return Some(format!("skip option {shown} (conditional)")),
         _ => {}
     }
-    match option(js.src, args, "fails") {
+    match option(js, args, "fails") {
         Some(Some(true)) => Some(format!("{shown} (expects failure)")),
         _ => None,
     }
 }
 
 /// `{ only: true }` in the options object.
-pub(super) fn option_only(js: &Js, args: &[Node], out: &FileTests) -> bool {
-    takes_options(out) && option(js.src, args, "only") == Some(Some(true))
+pub(super) fn option_only<'t>(js: &Js<'_, 't>, args: &[Node<'t>], out: &FileTests) -> bool {
+    takes_options(out) && option(js, args, "only") == Some(Some(true))
 }
 
 /// A test that is only a name, `it('works')`, is pending in Mocha (and a todo in
 /// Vitest); `{ todo: true }` in the options object makes a todo in node:test.
-pub(super) fn todo(js: &Js, args: &[Node], out: &FileTests) -> bool {
-    args.len() == 1 || (takes_options(out) && option(js.src, args, "todo") == Some(Some(true)))
+pub(super) fn todo<'t>(js: &Js<'_, 't>, args: &[Node<'t>], out: &FileTests) -> bool {
+    args.len() == 1 || (takes_options(out) && option(js, args, "todo") == Some(Some(true)))
 }
 
 /// A skip the test makes while it runs, other than Vitest's `ctx.skip()`:
@@ -492,6 +500,12 @@ pub(super) fn runtime_skip(js: &Js, f: Node, body: Node) -> Option<String> {
 /// own `this`)? `Some(true)` when every such call sits under a condition.
 fn this_skip(js: &Js, body: Node) -> Option<bool> {
     let src = js.src;
+    // `const self = this; self.skip()` is the same call.
+    let body_text = nospace(text(body, src));
+    let is_skip = |callee: String| {
+        callee == "this.skip"
+            || callee.strip_suffix(".skip").is_some_and(|o| ["self", "that", "_this"].contains(&o) && body_text.contains(&format!("{o}=this")))
+    };
     let mut found = None;
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
@@ -501,7 +515,7 @@ fn this_skip(js: &Js, body: Node) -> Option<bool> {
             continue;
         }
         if n.kind() == "call_expression"
-            && n.child_by_field_name("function").is_some_and(|f| nospace(text(f, src)) == "this.skip")
+            && n.child_by_field_name("function").is_some_and(|f| is_skip(nospace(text(f, src))))
         {
             let top = js.parents.of(n).filter(|p| p.kind() == "expression_statement").and_then(|p| js.parents.of(p)) == Some(body);
             if top {

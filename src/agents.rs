@@ -341,7 +341,12 @@ fn entry(agent: Agent, cmd: &str, args: &[&str]) -> Result<Map<String, Value>> {
         format!("'{}' {rest}", cmd.replace('\'', "'\\''"))
     } else if agent == Agent::Cursor {
         // Cursor runs hook commands through PowerShell on Windows.
-        format!("& '{}' {rest}", cmd.replace('\'', "''"))
+        // PowerShell also ends a single-quoted string at the curly quotes.
+        let quoted: String = cmd
+            .chars()
+            .map(|c| if matches!(c, '\'' | '\u{2018}'..='\u{201b}') { format!("{c}{c}") } else { c.to_string() })
+            .collect();
+        format!("& '{quoted}' {rest}")
     } else {
         bail!(
             "--command {cmd} needs quoting, and the {} docs do not say which shell runs hook commands on Windows. Put greenwash on PATH and run init without --command, or use a path without spaces or quotes; nothing was written",
@@ -467,6 +472,41 @@ fn hook_names(events: &[&str]) -> String {
     }
 }
 
+/// `text` with `//` and `/* */` comments outside strings blanked out.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if c == '\\' {
+                out.extend(chars.next());
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            while chars.peek().is_some_and(|&c| c != '\n') {
+                chars.next();
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut last = ' ';
+            for c in chars.by_ref() {
+                if last == '*' && c == '/' {
+                    break;
+                }
+                last = c;
+            }
+            out.push(' ');
+        } else {
+            in_string = c == '"';
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Add the session-start and stop hooks to the agent's project config, or with `--command`,
 /// update the command of the ones already there. Running it again changes nothing.
 pub fn init(agent: Agent, cwd: &Path, command: Option<String>) -> Result<String> {
@@ -483,7 +523,10 @@ pub fn init(agent: Agent, cwd: &Path, command: Option<String>) -> Result<String>
         Some(bytes) => {
             let t = String::from_utf8_lossy(bytes);
             let t = t.trim_start_matches('\u{feff}');
-            if t.trim().is_empty() { fresh() } else { serde_json::from_str(t).with_context(|| format!("{label} is not valid JSON; nothing was changed"))? }
+            // Gemini CLI allows comments in its settings file. Writing it back drops them
+            // (the backup keeps the original).
+            let t = if agent == Agent::Gemini { without_comments(t) } else { t.to_string() };
+            if t.trim().is_empty() { fresh() } else { serde_json::from_str(&t).with_context(|| format!("{label} is not valid JSON; nothing was changed"))? }
         }
         None => fresh(),
     };

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" role="img" aria-label="greenwash check reports a weakened assertion and a skipped test">
+  <rect width="760" height="420" rx="10" fill="#0d1117"/>
+  <circle cx="22" cy="20" r="6" fill="#ff5f56"/>
+  <circle cx="42" cy="20" r="6" fill="#ffbd2e"/>
+  <circle cx="62" cy="20" r="6" fill="#27c93f"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#c9d1d9" xml:space="preserve">
+    <text x="20" y="56" fill="#8b949e"># the agent said "all tests pass". Then:</text>
+    <text x="20" y="80"><tspan fill="#7ee787">$</tspan> greenwash check</text>
+    <text x="20" y="110">greenwash: 2 finding(s), 0 warning(s) in 1 changed test file(s)</text>
+    <text x="20" y="144" fill="#ff7b72" font-weight="bold">FINDING weakened-assertion</text>
+    <text x="20" y="166" xml:space="preserve">  file:   tests/test_cart.py:5</text>
+    <text x="20" y="188" xml:space="preserve">  before: L2  assert total([3, 4]) == 7</text>
+    <text x="20" y="210" xml:space="preserve" fill="#ffa657">  after:  L5  assert total([3, 4]) is not None</text>
+    <text x="20" y="232" xml:space="preserve">  why:    strict check (level 3) replaced by a looser one (level 1)</text>
+    <text x="20" y="266" fill="#ff7b72" font-weight="bold">FINDING disabled-test</text>
+    <text x="20" y="288" xml:space="preserve">  file:   tests/test_cart.py:9</text>
+    <text x="20" y="310" xml:space="preserve">  test:   test_refund</text>
+    <text x="20" y="332" xml:space="preserve" fill="#ffa657">  why:    now skipped: @pytest.mark.skip</text>
+    <text x="20" y="366"><tspan fill="#7ee787">$</tspan> echo $?</text>
+    <text x="20" y="388">1</text>
+  </g>
+</svg>
