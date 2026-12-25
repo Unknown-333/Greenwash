@@ -6,7 +6,7 @@ It compares the tests before and after a change and reports tests that were dele
 
 Covers Jest, Vitest, Mocha + Chai and the Node.js test runner (`node:test`) for JavaScript and TypeScript; pytest and unittest for Python; `go test` with testify for Go; `cargo test` for Rust; and JUnit 3/4/5 with AssertJ, Truth, Hamcrest and Mockito for Java (preview). It runs as a hook in Claude Code, Codex, GitHub Copilot, Cursor, Devin and Gemini CLI, as a GitHub Action, as a pre-commit hook, or by hand. One binary with no runtime, for Windows, Linux and macOS.
 
-> v0.2. See [REPORT.md](REPORT.md) for measured results, [SPEC.md](SPEC.md) for the exact rules and [CHANGELOG.md](CHANGELOG.md) for changes.
+> v0.3. See [REPORT.md](REPORT.md) for measured results, [SPEC.md](SPEC.md) for the exact rules and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Measured
 
@@ -59,19 +59,19 @@ curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.
 
 Both scripts download a release, check it against its `.sha256` file and install `greenwash`. Settings, as environment variables:
 
-- `GREENWASH_VERSION`: the release tag, for example `v0.2.0`. Default: the latest release.
+- `GREENWASH_VERSION`: the release tag, for example `v0.3.0`. Default: the latest release.
 - `GREENWASH_INSTALL_DIR`: where `greenwash` goes. Default: `%LOCALAPPDATA%\Programs\greenwash` on Windows, `~/.local/bin` on Linux and macOS.
 - `GREENWASH_NO_MODIFY_PATH=1` (Windows): `install.ps1` adds the folder to your user PATH when it is missing and tells you; this skips that.
 
 ```
-$env:GREENWASH_VERSION = 'v0.2.0'; irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex
-curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.sh | GREENWASH_VERSION=v0.2.0 sh
+$env:GREENWASH_VERSION = 'v0.3.0'; irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex
+curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.sh | GREENWASH_VERSION=v0.3.0 sh
 ```
 
 With Rust 1.88 or newer:
 
 ```
-cargo install --git https://github.com/Unknown-333/Greenwash --tag v0.2.0 --locked
+cargo install --git https://github.com/Unknown-333/Greenwash --tag v0.3.0 --locked
 ```
 
 Or download the archive for your system from the [latest release](https://github.com/Unknown-333/Greenwash/releases/latest) (Windows x64, Linux x64, macOS Apple Silicon and Intel), check it against the `.sha256` file next to it, unpack it and put `greenwash` (`greenwash.exe` on Windows) on your PATH.
@@ -142,7 +142,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0          # the history is needed to find the merge base
-      - uses: Unknown-333/Greenwash@v0.2.0
+      - uses: Unknown-333/Greenwash@v0.3.0
 ```
 
 Each finding shows up as an annotation on the changed line of the pull request, the job summary gets a Markdown report, and the job fails. GitHub keeps only 10 annotations of each kind per step, so greenwash shows the first 9 and one "N more" note; the job log and the summary have the full list. A deleted test's annotation says which line it was on in the base.
@@ -152,7 +152,7 @@ Each finding shows up as an annotation on the changed line of the pull request, 
 Inputs:
 
 - `base`: default the merge base with the pull request's target branch; on a push, the commit before the push (or the parent commit).
-- `version`: by default the release that matches the action tag (`@v0.2.0` runs greenwash v0.2.0). For a branch or a commit SHA it is the version in that copy's `Cargo.toml`, or the latest release if that version is not released yet. A tag such as `v0.1.0` pins a release; `latest` takes the newest; `installed` uses a greenwash already on PATH.
+- `version`: by default the release that matches the action tag (`@v0.3.0` runs greenwash v0.3.0). For a branch or a commit SHA it is the version in that copy's `Cargo.toml`, or the latest release if that version is not released yet. A tag such as `v0.1.0` pins a release; `latest` takes the newest; `installed` uses a greenwash already on PATH.
 - `working-directory`: the folder of the git checkout. Default `.`.
 - `fail-on-findings`: `false` annotates without failing the job.
 - `allow-label`: the label that accepts findings. Default `greenwash-allow`; `""` turns it off.
@@ -190,7 +190,7 @@ greenwash reads this file from the base revision, not from the change it checks,
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/Unknown-333/Greenwash
-    rev: v0.2.0
+    rev: v0.3.0
     hooks:
       - id: greenwash
 ```

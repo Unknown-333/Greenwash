@@ -34,6 +34,20 @@ Each check compares a commit with its parent (`greenwash check --base C^ --head 
 
 The real one: requests `e36f34597c` turned `assert r.request.headers["foo"] == headers_ok["foo"]` into the bare expression `valid_headers[key] == r.request.headers[key]`, which checks nothing.
 
+**v0.3.0 (Go, Rust, Java; release build).** The 800 commits above give the same result as v0.2.0, commit by commit. New languages, last 100 test-touching commits of each repo, after tuning on these repos (so this is tuned data):
+
+| Repo | Language | Flagged of 100 | Verdict of the flags |
+|---|---|---|---|
+| stretchr/testify | Go | 8 | 1 real, the rest deliberate removals or tool mistakes |
+| spf13/cobra | Go | 10 | 2 real |
+| clap-rs/clap | Rust | 1 | fair |
+| serde-rs/json | Rust | 1 | fair |
+| greenwash | Rust | 0 | |
+| google/gson | Java | 9 | 2 real |
+| apache/commons-lang | Java | 40 | almost all tool mistakes: helpers and base classes in other files are not read |
+
+Java stays a preview for that reason. A mutation fuzzer (`scripts/fuzz.py`, 2,500 runs per seed) found one crash before release, a deeply indented Python file, now `unparsed-file`; files of about 5 MB can take 10 to 20 seconds.
+
 **v0.2.0 rules on the same 800 commits (release build).** Flagged commits per repo: vue 2, requests 10, flask 21, date-fns 7, jest 13, vitest 11, pytest 9, django 5 (78 in all, as in v0.1.1). jest `c94f28d0be` is no longer flagged: an `it.each` table became plain tests that keep every row's checks (the triage had called the old findings fair). vitest `39d73a26b8` is newly flagged: its `as const` table is now read, and three rows went out with the removed `skipPaths` feature (fair). The Mocha, Chai and `node:test` support changed no result in these repos; none of them uses Mocha, so its gain is measured only by the 37 tests in `tests/engine_mocha.rs`. All 800 checks: median 0.20 s, p95 0.40 s, max 1.46 s, 0 tool errors. Run back to back on jest and django, v0.1.1 and v0.2.0 took the same time (median 0.21 s and 0.19 s), so the higher median against the v0.1.1 row below is machine load. The 11 real weakenings and requests `071796d83f` are still caught.
 
 **v0.1.1 rules on the same 800 commits (release build).** Round 5 was tuned on flask, requests and jest; table rows were checked on all eight. Tuned data, like the table below it.
