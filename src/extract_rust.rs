@@ -349,11 +349,12 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
 
 fn run(path: &str, src: &str, root: Node, bangs: HashSet<usize>, out: &mut FileTests) {
     collect_comments(root, src, &mut out.comments);
-    let mut rs = Rs { src, path, bangs, helpers: HashMap::new(), consts: HashMap::new() };
+    let mut rs = Rs { src, path, bangs, helpers: HashMap::new(), consts: HashMap::new(), gated: Default::default() };
     let prefix = module_prefix(path);
     rs.collect(root, &prefix);
     let scope = Scope { test_ctx: under_tests(path), ..Scope::default() };
     rs.module(root, &prefix, &scope, out);
+    join_cfg_twins(&mut out.tests, &rs.gated.borrow());
 }
 
 fn collect_comments(node: Node, src: &str, out: &mut Vec<String>) {
@@ -398,6 +399,15 @@ fn push_tokens(n: Node, src: &str, out: &mut Vec<String>) {
         "string_literal" | "raw_string_literal" => {
             out.push(string_token(text(n, src)));
             return;
+        }
+        // Type arguments (`collect::<Vec<_>>()`, `Vec::<u8>::new()`) do not change
+        // the value a check looks at.
+        "generic_function" | "generic_type_with_turbofish" => {
+            let inner = n.child_by_field_name("function").or_else(|| n.child_by_field_name("type"));
+            if let Some(f) = inner {
+                push_tokens(f, src, out);
+                return;
+            }
         }
         // `'x'` and `"x"` are the same text to check against (`contains('x')`).
         "char_literal" => {
@@ -620,6 +630,8 @@ struct Attrs<'t> {
     should_panic: Option<Node<'t>>,
     /// The attribute mentions `test` (`#[cfg(test)]`).
     test_cfg: bool,
+    /// The predicate of a `#[cfg(...)]` that depends on the build, without spaces.
+    cfg_pred: Option<String>,
 }
 
 struct Helper<'t> {
@@ -635,6 +647,30 @@ struct Rs<'a, 't> {
     bangs: HashSet<usize>,
     helpers: HashMap<String, Vec<Helper<'t>>>,
     consts: HashMap<String, Node<'t>>,
+    /// Tests skipped only by their own `#[cfg(P)]`: index in the file's tests and `P`.
+    gated: std::cell::RefCell<Vec<(usize, String)>>,
+}
+
+/// Two tests of the same name under `#[cfg(P)]` and `#[cfg(not(P))]` are one
+/// test written twice: one of them is built in every configuration, so neither
+/// is skipped. The one built without features comes first, so the base test
+/// it was forked from is compared with it.
+fn join_cfg_twins(tests: &mut [TestCase], gated: &[(usize, String)]) {
+    for (k, (i, p)) in gated.iter().enumerate() {
+        for (j, q) in &gated[k + 1..] {
+            let complement = *p == format!("not({q})") || *q == format!("not({p})");
+            if !complement || tests[*i].full != tests[*j].full {
+                continue;
+            }
+            tests[*i].skip = None;
+            tests[*j].skip = None;
+            let (pos, neg) = if p.starts_with("not(") { (*j, *i) } else { (*i, *j) };
+            let positive = if pos == *i { p } else { q };
+            if positive.contains("feature") && pos < neg {
+                tests.swap(pos, neg);
+            }
+        }
+    }
 }
 
 fn param_names(f: Node, src: &str, only_case: bool) -> Vec<String> {
@@ -744,11 +780,17 @@ impl<'a, 't> Rs<'a, 't> {
                 "ignore" => a.ignore = Some(format!("{} (skipped unless run with --ignored)", snippet(*item, src))),
                 "should_panic" => a.should_panic = Some(*item),
                 "cfg" => {
-                    let v = args.map(|t| tt_groups(t)).and_then(|g| g.first().map(|p| cfg_pred(p, src))).unwrap_or(Tri::Unknown);
+                    let groups = args.map(|t| tt_groups(t)).unwrap_or_default();
+                    let v = groups.first().map(|p| cfg_pred(p, src)).unwrap_or(Tri::Unknown);
                     a.test_cfg |= text(*item, src).contains("test");
                     match v {
                         Tri::No => a.off = true,
-                        Tri::Unknown => a.cond = Some(format!("{}: conditional skip", snippet(*item, src))),
+                        Tri::Unknown => {
+                            a.cond = Some(format!("{}: conditional skip", snippet(*item, src)));
+                            if let Some(p) = groups.first().filter(|p| !p.is_empty()) {
+                                a.cfg_pred = Some(nospace(&src[p[0].start_byte()..p[p.len() - 1].end_byte()]));
+                            }
+                        }
                         Tri::Yes => {}
                     }
                 }
@@ -799,7 +841,13 @@ impl<'a, 't> Rs<'a, 't> {
                         continue;
                     }
                     if a.test {
-                        out.tests.push(self.test(k, &a, path, &scope));
+                        let t = self.test(k, &a, path, &scope);
+                        if let (Some(p), Some(c)) = (&a.cfg_pred, &a.cond)
+                            && t.skip.as_ref() == Some(c)
+                        {
+                            self.gated.borrow_mut().push((out.tests.len(), p.clone()));
+                        }
+                        out.tests.push(t);
                     } else if scope.test_ctx || name.to_ascii_lowercase().contains("test") {
                         out.uncollected.push(self.uncollected(k, full));
                     }
@@ -847,12 +895,14 @@ impl<'a, 't> Rs<'a, 't> {
             .or_else(|| a.cond.clone())
             .or_else(|| a.should_panic.map(|_| SHOULD_PANIC.to_string()));
         let written = self.locals(body);
-        let lmap: HashMap<String, Vec<String>> = written.iter().cloned().collect();
-        // The engine inlines one level; resolve a local bound to another first
-        // (`let r = parse(..); let Ok(v) = r else ..` makes `v` stand for `parse(..)`).
+        let lmap: HashMap<String, Vec<String>> = written.iter().map(|(n, v, _)| (n.clone(), v.clone())).collect();
+        // The engine inlines one level. A name bound by a pattern stands for the
+        // value it unwraps, with the locals before it resolved
+        // (`let r = parse(..); let Ok(v) = r else ..` makes `v` stand for `parse(..)`,
+        // as `r.unwrap()` would); a plain `let` stays as written.
         let mut locals: Vec<(String, Vec<String>)> = Vec::new();
-        for (name, v) in written {
-            let v = substitute(&v, &locals);
+        for (name, v, bound) in written {
+            let v = if bound { substitute(&v, &locals) } else { v };
             locals.push((name, v));
         }
         let body_toks = self.toks(body);
@@ -946,33 +996,33 @@ impl<'a, 't> Rs<'a, 't> {
     /// `let name = value;` in a test body, outside closures and nested functions,
     /// and the names `let Some(v) = x else`, `if let Ok(v) = r` and the arms of a
     /// `match` bind to the unwrapped value.
-    fn locals(&self, body: Node) -> Vec<(String, Vec<String>)> {
-        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    fn locals(&self, body: Node) -> Vec<(String, Vec<String>, bool)> {
+        let mut out: Vec<(String, Vec<String>, bool)> = Vec::new();
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
-            let mut found: Vec<(String, Vec<String>)> = Vec::new();
+            let mut found: Vec<(String, Vec<String>, bool)> = Vec::new();
             match n.kind() {
                 "let_declaration" | "let_condition" => {
                     if let (Some(p), Some(v)) = (n.child_by_field_name("pattern"), n.child_by_field_name("value")) {
                         if p.kind() == "identifier" {
-                            found.push((text(p, self.src).to_string(), norm(self.toks(v))));
+                            found.push((text(p, self.src).to_string(), norm(self.toks(v)), false));
                         } else {
-                            found.extend(self.unwrapped(p, v));
+                            found.extend(self.unwrapped(p, v).map(|(k, x)| (k, x, true)));
                         }
                     }
                 }
                 "match_expression" => {
                     if let (Some(v), Some(b)) = (n.child_by_field_name("value"), n.child_by_field_name("body")) {
                         for arm in named_children(b).into_iter().filter(|a| a.kind() == "match_arm") {
-                            found.extend(arm.child_by_field_name("pattern").and_then(|p| self.unwrapped(p, v)));
+                            found.extend(arm.child_by_field_name("pattern").and_then(|p| self.unwrapped(p, v)).map(|(k, x)| (k, x, true)));
                         }
                     }
                 }
                 _ => {}
             }
-            for (name, v) in found {
-                if !out.iter().any(|(k, _)| *k == name) {
-                    out.push((name, v));
+            for (name, v, bound) in found {
+                if !out.iter().any(|(k, _, _)| *k == name) {
+                    out.push((name, v, bound));
                 }
             }
             if matches!(n.kind(), "closure_expression" | "function_item") && n != body {
@@ -2049,7 +2099,13 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                             None => whole("truthy"),
                         }
                     }
-                    ("any" | "all", false) => one(&m, 2, rs.toks(n), Vec::new()),
+                    ("any" | "all", false) => {
+                        // A check on a view of a value (`help.lines().any(..)`): the
+                        // value is `help`, so an exact check of `help` covers it.
+                        let t = rs.toks(n);
+                        let root = path_root(&t);
+                        one(&m, 2, t[..root].to_vec(), t[root..].to_vec())
+                    }
                     _ => whole("truthy"),
                 }
             }
@@ -2162,6 +2218,19 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         }
         if positive { mk("matches", 2, p) } else { mk("not_matches", 1, p) }
     }
+}
+
+/// The length of the leading path of `t` (`help`, `self.out`, `a.b.c`), before
+/// the first method call; at least one token.
+fn path_root(t: &[String]) -> usize {
+    if !t.first().is_some_and(|f| f.starts_with(|c: char| c.is_alphabetic() || c == '_')) {
+        return t.len();
+    }
+    let mut end = 1;
+    while end + 1 < t.len() && t[end] == "." && t.get(end + 2).is_none_or(|n| n != "(") {
+        end += 2;
+    }
+    end.min(t.len())
 }
 
 /// `x` for the tokens of `x.len()` or `x.count()`.

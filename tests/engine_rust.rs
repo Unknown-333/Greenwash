@@ -600,6 +600,45 @@ fn clippy_style_rewrites_are_clean() {
     expect_clean(&edit(&setup("std::fs::write(\"a\", \"x\").unwrap();"), &setup("std::fs::write(\"b\", \"y\")?;")));
 }
 
+// Sweep regressions (clap, 300 commits).
+
+// d55eac792f: a test forked into `#[cfg(feature = "x")]` and `#[cfg(not(feature = "x"))]`
+// twins of the same name still runs in every build.
+#[test]
+fn test_forked_under_complementary_cfgs_is_clean() {
+    let body = "    fn empty_is_zero() {\n        assert_eq!(total(&[]), 0);\n    }\n";
+    let base = cart(BASE_TWO);
+    let forked = cart(&format!(
+        "{}\n    #[cfg(feature = \"v5\")]\n    #[test]\n    fn empty_is_zero() {{\n        assert_eq!(total_v5(&[]), Some(0));\n    }}\n\n    #[cfg(not(feature = \"v5\"))]\n    #[test]\n{body}",
+        &BASE_TWO[..BASE_TWO.find("\n    #[test]\n    fn empty").unwrap() + 1]
+    ));
+    expect_clean(&edit(&base, &forked));
+    // Gated on one side only, it is still a conditional skip.
+    let gated = cart(&BASE_TWO.replacen("    #[test]\n    fn empty", "    #[cfg(feature = \"v5\")]\n    #[test]\n    fn empty", 1));
+    expect(&edit(&base, &gated), &["disabled-test cart::tests::empty_is_zero"]);
+}
+
+// c10231ded4: a check on a view of a value (`help.lines().any(..)`) is covered by
+// an exact check of the whole value (a snapshot).
+#[test]
+fn check_on_a_view_is_covered_by_a_check_of_the_whole_value() {
+    let base = one("        let help = render();\n        assert!(help.lines().any(|s| s.trim().starts_with(\"[default\")));\n        assert!(!help.contains(\"Doc [default\"));");
+    let snap = one("        let help = render();\n        assert_data_eq!(help, str![[\"Usage: x\\n  [default: x]\"]].raw());");
+    expect(&edit(&base, &snap), &[]);
+    // Without a check of the whole value, it is still a removed check.
+    let gone = one("        let help = render();\n        assert!(!help.contains(\"Doc [default\"));");
+    expect(&edit(&base, &gone), &[&format!("weakened-assertion {T}")]);
+}
+
+// 9d17332fc7: type arguments (`collect::<Vec<_>>()`, `get_many::<String>`) do not
+// change the value a check looks at.
+#[test]
+fn type_arguments_do_not_change_the_value() {
+    let base = cart("    #[test]\n    fn files() {\n        let m = parse(&[\"-f\", \"a\"]);\n        let files: Vec<_> = m.get_many::<String>(\"files\").unwrap().map(|v| v.as_str()).collect();\n        assert_eq!(&files, &[\"a\"]);\n    }\n");
+    let merged = cart("    #[test]\n    fn files_and_more() {\n        let m = parse(&[\"-f\", \"a\"]);\n        assert_eq!(m.get_many(\"files\").unwrap().map(|v| v.as_str()).collect::<Vec<_>>(), [\"a\"]);\n        let m = parse(&[]);\n        assert!(!m.contains_id(\"files\"));\n    }\n");
+    expect(&edit(&base, &merged), &[]);
+}
+
 // 7. unparsed-file
 
 #[test]
