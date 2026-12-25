@@ -9,6 +9,7 @@ pub enum Lang {
     Tsx,
     Py,
     Java,
+    Go,
 }
 
 impl Lang {
@@ -23,6 +24,7 @@ impl Lang {
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Lang::Py => tree_sitter_python::LANGUAGE.into(),
             Lang::Java => tree_sitter_java::LANGUAGE.into(),
+            Lang::Go => tree_sitter_go::LANGUAGE.into(),
         }
     }
 }
@@ -41,6 +43,7 @@ pub fn lang_of(path: &str) -> Option<Lang> {
         "ts" | "mts" | "cts" => Some(Lang::Ts),
         "tsx" => Some(Lang::Tsx),
         "java" => Some(Lang::Java),
+        "go" => Some(Lang::Go),
         _ => None,
     }
 }
@@ -53,6 +56,9 @@ pub fn is_test_file(path: &str) -> bool {
     let name = file_name(path);
     if lang == Lang::Java {
         return crate::extract_java::is_test_file(path);
+    }
+    if lang == Lang::Go {
+        return crate::extract_go::is_go_test_file(path);
     }
     if lang.is_py() {
         let lower = name.to_ascii_lowercase();
@@ -83,6 +89,9 @@ pub fn tested_stem(path: &str) -> Option<String> {
     let lang = lang_of(name)?;
     if lang == Lang::Java {
         return crate::extract_java::tested_stem(name);
+    }
+    if lang == Lang::Go {
+        return name.strip_suffix("_test.go").map(str::to_string);
     }
     if lang.is_py() {
         let stem = name.strip_suffix(".py")?;

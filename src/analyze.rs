@@ -8,7 +8,7 @@ use crate::suite::{
     Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
     table_has_with_locals,
 };
-use crate::{extract_js, extract_py};
+use crate::{extract_go, extract_js, extract_py};
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
 pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
@@ -19,6 +19,7 @@ pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
     Ok(match lang {
         Lang::Py => extract_py::extract(path, &text, root, parsed.error_line),
         Lang::Java => crate::extract_java::extract(path, &text, root, parsed.error_line),
+        Lang::Go => extract_go::extract(path, &text, root, parsed.error_line),
         _ => extract_js::extract(path, &text, root, parsed.lang, parsed.error_line),
     })
 }
@@ -1653,7 +1654,8 @@ fn deletion_reason(bt: &TestCase, after_files: &[FileTests], added_other: &[(Str
 /// excuse an unrelated deleted test in the same file.
 fn deleted_with_source(bt: &TestCase, uses: &[String], before_files: &[FileTests], deleted: &[String]) -> bool {
     let same_family = |d: &str| match (lang::lang_of(d), lang::lang_of(&bt.file)) {
-        (Some(x), Some(y)) if x == Lang::Java || y == Lang::Java => x == y,
+        // A Java or Go test is only excused by a deleted source of its own language.
+        (Some(x), Some(y)) if [x, y].iter().any(|l| matches!(l, Lang::Java | Lang::Go)) => x == y,
         (Some(x), Some(y)) => x.is_py() == y.is_py(),
         _ => false,
     };
