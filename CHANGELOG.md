@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.1 (2026-12-25)
+
+- GitHub Action (`uses: Unknown-333/Greenwash@v0.1.1`): runs `greenwash check` on a pull request and shows each finding as an annotation on the changed line.
+- `--format github`: GitHub Actions workflow annotations followed by the text report.
+- pre-commit hooks: `greenwash` (built with cargo) and `greenwash-system` (uses the installed binary).
+- `install.ps1` for Windows: `irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex`. Checks the `.sha256`, installs to `%LOCALAPPDATA%\Programs\greenwash` and adds it to the user PATH if missing (`GREENWASH_VERSION`, `GREENWASH_INSTALL_DIR`, `GREENWASH_NO_MODIFY_PATH=1`).
+- `--help` shows examples and exit codes, and describes each `--format` value and the `compare` arguments.
+- Clearer errors: `check` outside a git repository or with an unknown `--base`/`--head` says what to do; `compare` given files instead of folders names them; hook input that is not JSON says so.
+- README: install options, `compare`, trying the hooks by hand, and skipping the pre-commit hook for an intended change.
+- `install.sh` for Linux, macOS and Git Bash: `curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.sh | sh` (checks the `.sha256`; `GREENWASH_VERSION`, `GREENWASH_INSTALL_DIR`, default `~/.local/bin`).
+- `greenwash check --staged`: compares the base with what `git commit` would record. Untracked files and unstaged edits are ignored. While a file still has merge conflicts it exits 2.
+- The pre-commit hooks run `greenwash check --staged`, only at the pre-commit stage, and need pre-commit 3.2.0 or newer.
+- Merges: with the default base and `MERGE_HEAD` present, `check` keeps only findings that appear against every parent. Changes the other branch brought in are no longer reported; a cheat made while resolving the merge still is.
+- Action: installs with `install.sh`; the default version follows the action tag (or `Cargo.toml` for a branch or SHA); `exit-code` is set and `fail-on-findings: false` works (the step ran under `bash -e` and stopped early); on a push it checks every pushed commit.
+- `--format github` shows at most 9 annotations per kind plus one "N more" note, because GitHub drops annotations past 10 per step. Deleted tests say "(was line N in the base)".
+- Security: control characters in file names, test names and code are shown escaped (`\n`, `\t`, `\u{1b}`) and `##[` as `##\[` in text and github output, so a test name cannot inject GitHub workflow commands.
+- Newer TypeScript syntax is read: `typeof import('x')` in type arguments, `` test.each<T>`…` ``, `Mock<<T>(x: T) => T>`, source-phase imports. In jest's last 100 commits, false `unparsed-file` results went from 22 to 0.
+- Fewer false alarms: checks inside a shared helper resolve the helper's locals; a test split into several tests that changes an expected value is a warning; rename pairing prefers the test that kept the old checks; a kept `"b" in s` no longer covers a removed `"a" in s`; `raises(E)` plus a check of its message counts like `raises(E, match=...)`.
+- A row removed from a `test.each`, `it.each`, `describe.each`, `test.for` or `@pytest.mark.parametrize` table is now a `deleted-test` (reordering, reformatting, moving the row and removing a duplicate are not). A row edited in place is a `changed-expected-value` warning. This found one more real weakening in requests' history (`071796d83f`).
+- Errors: `compare` on a missing folder or a file exits 2 and names it (it used to print clean); `init` outside a git repository exits 2 and writes nothing; a hook whose `cwd` does not exist says so; the "not on PATH" note gives the install command for your platform.
+
 ## 0.1.0 (2026-12-24)
 
 First release.

@@ -108,7 +108,11 @@ pub fn run_in_env(cwd: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, 
     {
         let mut si = child.stdin.take().unwrap();
         if let Some(s) = stdin {
-            si.write_all(s.as_bytes()).unwrap();
+            // A command that fails before reading stdin (e.g. an unknown
+            // subcommand) may exit first; its exit code is what the test checks.
+            if let Err(e) = si.write_all(s.as_bytes()) {
+                assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write stdin: {e}");
+            }
         }
     }
     child.wait_with_output().unwrap()

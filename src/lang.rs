@@ -113,14 +113,341 @@ fn parse_with(lang: Lang, text: &str) -> Option<Parsed> {
 
 /// Parse a file. Plain `.js` files that fail are retried with the TSX grammar,
 /// which also reads Flow-style annotations and JSX.
+///
+/// A JS or TS file that still fails is retried once more with the syntax the
+/// grammars cannot read blanked out (see [`mask_unsupported`]). The masked text
+/// has the same bytes and lines as the original, so callers read every name and
+/// assertion from the original text with the retry's tree. Only blanked syntax
+/// is forgiven: a real syntax error anywhere else still sets `error_line`, which
+/// then points at that error rather than at the blanked syntax.
 pub fn parse(lang: Lang, text: &str) -> Option<Parsed> {
     let first = parse_with(lang, text)?;
-    if first.error_line.is_some() && lang == Lang::Js
+    if first.error_line.is_none() || lang.is_py() {
+        return Some(first);
+    }
+    if lang == Lang::Js
         && let Some(second) = parse_with(Lang::Tsx, text)
-            && second.error_line.is_none() {
-                return Some(second);
-            }
+        && second.error_line.is_none()
+    {
+        return Some(second);
+    }
+    if let Some(masked) = mask_unsupported(lang, text)
+        && let Some(third) = parse_with(lang, &masked)
+    {
+        return Some(third);
+    }
     Some(first)
+}
+
+/// `text` with syntax that tree-sitter-javascript 0.25 and tree-sitter-typescript
+/// 0.23 cannot read replaced by spaces of the same length (newlines are kept, so
+/// byte offsets and line numbers do not move). `None` when nothing was found.
+///
+/// - TS type arguments of a call or a tagged template, such as
+///   `jest.fn<typeof import('fs').statSync>(` or `` test.each<{a: number}>`...` ``,
+///   and a type argument list that starts with a generic function type, such as
+///   `Mock<<T>(x: T) => T>`. Each list is blanked only when it is balanced and
+///   reads as valid type arguments on its own. Type arguments never change what
+///   a test checks: they are dropped from tokens anyway.
+/// - The `source` of a source-phase import, `import source x from '...'`, and
+///   the `.source` of `import.source(...)`, which leave a normal import.
+pub fn mask_unsupported(lang: Lang, text: &str) -> Option<String> {
+    let ts = matches!(lang, Lang::Ts | Lang::Tsx);
+    let spans = Scanner { b: text.as_bytes(), ts, checker: None }.spans();
+    if spans.is_empty() {
+        return None;
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    for (start, end) in spans {
+        for b in &mut bytes[start..end] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+enum Ctx {
+    /// Code, with the depth of `{` opened since it began.
+    Code(usize),
+    Template,
+}
+
+struct Scanner<'a> {
+    b: &'a [u8],
+    ts: bool,
+    /// TS parser used to check that a type argument list reads on its own.
+    checker: Option<Parser>,
+}
+
+impl Scanner<'_> {
+    /// Byte ranges to blank. Strings, comments, regex literals and template text
+    /// are skipped; code inside `${...}` is scanned.
+    fn spans(&mut self) -> Vec<(usize, usize)> {
+        let b = self.b;
+        let mut out = Vec::new();
+        let mut stack = vec![Ctx::Code(0)];
+        // Last non-space byte of code, to tell a regex literal from a division.
+        let mut prev = b'\n';
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            let next = b.get(i + 1).copied();
+            let Some(ctx) = stack.last_mut() else { break };
+            let Ctx::Code(depth) = ctx else {
+                match c {
+                    b'\\' => i += 2,
+                    b'`' => {
+                        stack.pop();
+                        prev = b'`';
+                        i += 1;
+                    }
+                    b'$' if next == Some(b'{') => {
+                        stack.push(Ctx::Code(0));
+                        prev = b'{';
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+                continue;
+            };
+            match c {
+                b'/' if next == Some(b'/') => {
+                    i = skip_line_comment(b, i);
+                    continue;
+                }
+                b'/' if next == Some(b'*') => {
+                    i = skip_block_comment(b, i);
+                    continue;
+                }
+                b'/' if b"(,=:[!&|?{};+-*%<>~^\n".contains(&prev) => {
+                    i = skip_regex(b, i);
+                    prev = b'/';
+                    continue;
+                }
+                b'\'' | b'"' => {
+                    i = skip_string(b, i);
+                    prev = c;
+                    continue;
+                }
+                b'`' => stack.push(Ctx::Template),
+                b'{' => *depth += 1,
+                b'}' => {
+                    if *depth == 0 {
+                        if stack.len() > 1 {
+                            stack.pop();
+                        }
+                    } else {
+                        *depth -= 1;
+                    }
+                }
+                b'<' if self.ts => {
+                    if let Some(end) = self.type_args_at(i) {
+                        out.push((i, end));
+                        prev = b'>';
+                        i = end;
+                        continue;
+                    }
+                }
+                _ if is_ident_byte(c) => {
+                    let start = i;
+                    let end = word_end(b, i);
+                    if &b[start..end] == b"import" && (start == 0 || b[start - 1] != b'.')
+                        && let Some(span) = source_phase(b, end)
+                    {
+                        out.push(span);
+                    }
+                    prev = b[end - 1];
+                    i = end;
+                    continue;
+                }
+                _ => {}
+            }
+            if !c.is_ascii_whitespace() || c == b'\n' {
+                prev = c;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// End of a type argument list that starts at the `<` at `i`, when it is one
+    /// this grammar misreads: right after a name, balanced, followed by `(` or a
+    /// template (or starting with `<`), and valid as type arguments on its own.
+    fn type_args_at(&mut self, i: usize) -> Option<usize> {
+        let b = self.b;
+        if i == 0 || !is_ident_byte(b[i - 1]) {
+            return None;
+        }
+        let mut s = i;
+        while s > 0 && is_ident_byte(b[s - 1]) {
+            s -= 1;
+        }
+        if b[s].is_ascii_digit() || b.get(i + 1) == Some(&b'=') {
+            return None;
+        }
+        let end = balanced_angle(b, i)?;
+        let after = b.get(end).copied();
+        if !(after == Some(b'(') || after == Some(b'`') || b.get(i + 1) == Some(&b'<')) {
+            return None;
+        }
+        let inner = std::str::from_utf8(&b[i + 1..end - 1]).ok()?;
+        self.valid_type_args(inner).then_some(end)
+    }
+
+    fn valid_type_args(&mut self, inner: &str) -> bool {
+        if self.checker.is_none() {
+            let mut p = Parser::new();
+            if p.set_language(&Lang::Ts.grammar()).is_err() {
+                return false;
+            }
+            self.checker = Some(p);
+        }
+        let Some(p) = self.checker.as_mut() else { return false };
+        let probe = format!("type __greenwash = __greenwash<{inner}>;\n");
+        p.parse(&probe, None).is_some_and(|t| !t.root_node().has_error() && t.root_node().named_child_count() == 1)
+    }
+}
+
+/// End (exclusive) of the `<...>` that opens at `i`, or `None` when it does not
+/// close as a type would: unbalanced brackets, a `;` outside braces, a template,
+/// or more than 8 KiB.
+fn balanced_angle(b: &[u8], i: usize) -> Option<usize> {
+    let mut angle = 0usize;
+    let mut brackets: Vec<u8> = Vec::new();
+    let mut j = i;
+    while j < b.len() && j - i < 8192 {
+        let c = b[j];
+        match c {
+            b'\'' | b'"' => {
+                j = skip_string(b, j);
+                continue;
+            }
+            b'/' if b.get(j + 1) == Some(&b'/') => {
+                j = skip_line_comment(b, j);
+                continue;
+            }
+            b'/' if b.get(j + 1) == Some(&b'*') => {
+                j = skip_block_comment(b, j);
+                continue;
+            }
+            b'`' => return None,
+            b'=' if b.get(j + 1) == Some(&b'>') => {
+                j += 2;
+                continue;
+            }
+            b'(' => brackets.push(b')'),
+            b'[' => brackets.push(b']'),
+            b'{' => brackets.push(b'}'),
+            b')' | b']' | b'}' => {
+                if brackets.pop() != Some(c) {
+                    return None;
+                }
+            }
+            b';' if brackets.is_empty() => return None,
+            b'<' => angle += 1,
+            b'>' => {
+                angle -= 1;
+                if angle == 0 {
+                    return brackets.is_empty().then_some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The span to blank in `import source x from '...'` or `import.source(...)`,
+/// given the end of the `import` keyword.
+fn source_phase(b: &[u8], kw_end: usize) -> Option<(usize, usize)> {
+    if b[kw_end..].starts_with(b".source") {
+        let end = kw_end + ".source".len();
+        let rest = skip_spaces(b, end);
+        return (b.get(end).is_none_or(|c| !is_ident_byte(*c)) && b.get(rest) == Some(&b'(')).then_some((kw_end, end));
+    }
+    let s = skip_spaces(b, kw_end);
+    if s == kw_end || !b[s..].starts_with(b"source") {
+        return None;
+    }
+    let s_end = s + "source".len();
+    let n = skip_spaces(b, s_end);
+    if n == s_end || n >= b.len() || !is_ident_byte(b[n]) || b[n].is_ascii_digit() {
+        return None;
+    }
+    let n_end = word_end(b, n);
+    let f = skip_spaces(b, n_end);
+    if f == n_end || !b[f..].starts_with(b"from") || b.get(f + 4).is_some_and(|c| is_ident_byte(*c)) {
+        return None;
+    }
+    Some((s, s_end))
+}
+
+fn word_end(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && is_ident_byte(b[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn skip_spaces(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// End of the string literal that opens at `i` (stops at an unescaped newline).
+fn skip_string(b: &[u8], i: usize) -> usize {
+    let q = b[i];
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'\n' => return j,
+            c if c == q => return j + 1,
+            _ => j += 1,
+        }
+    }
+    b.len()
+}
+
+fn skip_line_comment(b: &[u8], i: usize) -> usize {
+    b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |p| i + p)
+}
+
+fn skip_block_comment(b: &[u8], i: usize) -> usize {
+    b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |p| i + 2 + p + 2)
+}
+
+/// End of the regex literal that opens at `i`; just past the `/` when the line
+/// ends first (it was a division after all).
+fn skip_regex(b: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    let mut class = false;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'\n' => return i + 1,
+            b'[' => {
+                class = true;
+                j += 1;
+            }
+            b']' => {
+                class = false;
+                j += 1;
+            }
+            b'/' if !class => return j + 1,
+            _ => j += 1,
+        }
+    }
+    i + 1
 }
 
 fn first_error(root: Node) -> Option<usize> {

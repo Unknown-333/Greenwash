@@ -34,7 +34,22 @@ Each check compares a commit with its parent (`greenwash check --base C^ --head 
 
 The real one: requests `e36f34597c` turned `assert r.request.headers["foo"] == headers_ok["foo"]` into the bare expression `valid_headers[key] == r.request.headers[key]`, which checks nothing.
 
-**Final rules (d89bf77) on eight repos.** vue core and requests were used to tune round 1; jest, vitest, pytest and django round 2 and 3; flask and date-fns round 4. So no row below is untouched data; the first-run numbers for flask and date-fns (next table) are the honest "fresh" numbers.
+**v0.1.1 rules on the same 800 commits (release build).** Round 5 was tuned on flask, requests and jest; table rows were checked on all eight. Tuned data, like the table below it.
+
+| Repo | Flagged of 100 | Findings | v0.1.0 flagged | v0.1.0 findings |
+|---|---|---|---|---|
+| vuejs/core | 2 | 3 | 2 | 3 |
+| psf/requests | 10 | 12 | 10 | 11 |
+| jestjs/jest | 14 | 38 | 25 | 60 |
+| vitest-dev/vitest | 10 | 20 | 10 | 20 |
+| pytest-dev/pytest | 9 | 38 | 9 | 38 |
+| django/django | 5 | 6 | 5 | 6 |
+| pallets/flask | 21 | 54 | 22 | 57 |
+| date-fns/date-fns | 7 | 76 | 7 | 76 |
+
+All 800 checks: median 0.16 s, p95 0.32 s, max 0.98 s, 0 tool errors. The 11 real weakenings below are still caught, and one more was found: requests `071796d83f` removed the rows `(None, None)` and `('', None)` from a `parametrize` table, together with the code that handled an empty header. jest's drop is the 22 false `unparsed-file` results on newer TypeScript, now read.
+
+**Round 4 rules (d89bf77) on eight repos.** vue core and requests were used to tune round 1; jest, vitest, pytest and django round 2 and 3; flask and date-fns round 4. So no row below is untouched data; the first-run numbers for flask and date-fns (next table) are the honest "fresh" numbers.
 
 | Repo | Flagged of 100 | Findings | Errors | Median | Max |
 |---|---|---|---|---|---|
@@ -66,7 +81,7 @@ Real weakenings found there: flask dropped the only test that the session cookie
 
 ### Checks
 
-`cargo test`: 119 tests pass. `cargo clippy --all-targets -- -D warnings`: clean. Both on Windows 11; CI runs both on Windows, Linux and macOS.
+`cargo test`: 196 tests pass (v0.1.0: 119). `cargo clippy --all-targets -- -D warnings`: clean. Both on Windows 11; CI runs both on Windows, Linux and macOS.
 
 ## Every miss and false alarm
 
@@ -76,12 +91,14 @@ Real weakenings found there: flask dropped the only test that the session cookie
 
 **Held-out, misses:** none.
 
-**Real history, tool mistakes still present with the final rules (from the triages):**
+**Real history, tool mistakes found by the triages, fixed in v0.1.1:**
 
-- requests `a94e9b5308`: one test split into four by setting; the new tests check more, but none is close enough to count as the old one.
-- flask `8b4fd5d1`: an assertion rewritten inside a shared helper (`sorted(meths) == [...]` → `meths == {...}`); the helper's local variables are not inlined.
-- flask `c24f8c81`, `84c72204`, `1e5dd430`: wrong pairings inside commits that also hold real or fair findings.
-- jest: 8 commits give `unparsed-file` on newer TypeScript (`typeof import('…')` in type arguments, `` test.each<T>`…` ``, `Mock<<T>(x: T) => T>`, source-phase imports). tree-sitter-typescript 0.23.2 cannot read them; the only newer crate is an unknown fork.
+- requests `a94e9b5308`: one test split into four by setting; now 0 findings and 1 `changed-expected-value` warning (`== 421` → `== 200`).
+- flask `8b4fd5d1`: an assertion rewritten inside a shared helper (`sorted(meths) == [...]` → `meths == {...}`); the helper's locals now resolve, giving 4 warnings like the same rewrite made inline.
+- flask `c24f8c81`, `84c72204`, `1e5dd430`: wrong pairings; each now pairs with the right test. `c24f8c81` is still flagged, now on `test_session_path`, for its real HttpOnly loss.
+- jest: 8 commits gave `unparsed-file` on newer TypeScript (`typeof import('…')` in type arguments, `` test.each<T>`…` ``, `Mock<<T>(x: T) => T>`, source-phase imports). Such a file is now parsed again with that syntax blanked out; 22 false results became 0.
+
+**Still not caught:** a table turned into plain tests that drops a row on the way; rows of tables written `[...] as const`, holding a spread, built in code, or from stacked `parametrize` marks; `for` loops with `self.subTest` are not compared row by row.
 
 **Real weakenings the tool does not see (from the triages):** changes that leave every assertion in place but stop them from testing what they did, for example flask `test_clean_pop`, where a setup change means the failing teardown handler never runs. Also removals that SPEC F3.1 allows because the same value is still checked at the same strength.
 
@@ -94,6 +111,9 @@ All after the held-out run, none driven by it:
 - Round 2 and 3 (jest, vitest, pytest, django): imported `validate*`/`check*` calls are not assertions; merges into a parameterized test must use the table and are decided before renames; a conditional skip no longer exempts a test from deletion (this caught real pytest deletions); renames prefer runnable tests that keep the old body.
 - Round 4 (flask, date-fns): node `assert(cond)` is read as the check it makes (`assert(a === b)` = `expect(a).toBe(b)`); `try/except/else: raise AssertionError` reads as `pytest.raises`; checks on `excinfo` are covered by a stricter `raises`.
 - SPEC: the JS test-file rule now says `.test`/`.spec` must come right before the extension (the runners' rule), and "already skipped" means unconditionally skipped.
+- Round 5 (flask, requests, jest; v0.1.1): helper locals, splits with changed values, pairing by kept checks, a narrower membership rule, exception counterparts by block similarity, and a re-parse of newer TypeScript. See DECISIONS.md.
+- Table rows (v0.1.1, all eight repos): a row removed from a `test.each`, `it.each`, `describe.each`, `test.for` or `parametrize` table is a `deleted-test`. Two tool mistakes from the first run were fixed before release (vue `345b7df145`: two `describe` blocks with a `const` of the same name; requests `2a6f290bc0`: one new row standing in for two old ones). Warnings rose by 41 across the eight repos, mostly rows rewritten in place by formatters.
+- An independent review of v0.1.1 found the Action ignored `fail-on-findings: false` and never set `exit-code` (bash `-e`), the pre-commit hook was blocked by untracked files, merges reported the other branch's changes, a test name could inject GitHub workflow commands, and annotations past 10 were dropped silently. All fixed, each with tests.
 
 ## Not tested
 

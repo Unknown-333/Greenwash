@@ -112,6 +112,10 @@ pub struct Param {
     /// `row_skipped[i]` is true when row `i` is marked skip or xfail
     /// (`pytest.param(..., marks=pytest.mark.skip)`). Empty means no row is.
     pub row_skipped: Vec<bool>,
+    /// Line and one-line source text of each row of `rows`, for the table of a
+    /// `.each` / `.for` call or a parametrize mark. Empty for a loop in the test
+    /// body, whose rows are not compared one by one.
+    pub row_src: Vec<(usize, String)>,
     /// All tokens of the table, used when rows cannot be parsed.
     pub table: Vec<String>,
 }

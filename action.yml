@@ -1,0 +1,111 @@
+name: greenwash
+description: Fail a pull request that deletes, skips or loosens tests (Jest, Vitest, pytest, unittest). Deterministic, no LLM.
+author: Unknown-333
+branding:
+  icon: check-circle
+  color: green
+
+inputs:
+  version:
+    description: >-
+      Release tag to download, for example v0.1.1, or "latest". Default: the release matching the
+      action's own tag when used as Unknown-333/Greenwash@vX.Y.Z, otherwise the version this copy
+      of the action was released with. "installed" skips the download and uses the greenwash
+      already on PATH.
+    required: false
+    default: ""
+  base:
+    description: >-
+      Base revision. Default: the merge base with the pull request's target branch; on a push, the
+      commit before the push (or the parent commit).
+    required: false
+    default: ""
+  working-directory:
+    description: Folder of the git checkout to check.
+    required: false
+    default: "."
+  fail-on-findings:
+    description: Set to "false" to report findings as annotations without failing the job.
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: 0 clean, 1 findings, 2 tool error.
+    value: ${{ steps.check.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install greenwash
+      if: inputs.version != 'installed'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        GREENWASH_INSTALL_DIR: ${{ runner.temp }}/greenwash-bin
+      run: |
+        set -eu
+        v="$VERSION"
+        guessed=no
+        if [ -z "$v" ]; then
+          case "${ACTION_REF:-}" in
+            # Unknown-333/Greenwash@v0.1.1 -> the v0.1.1 binary.
+            v[0-9]*.[0-9]*.[0-9]*) v="$ACTION_REF" ;;
+            # A branch, a commit SHA or a moving tag such as @v0: use the version
+            # this copy of the action was released with.
+            *)
+              v=$(sed -n 's/^version = "\([^"]*\)".*/v\1/p' "$GITHUB_ACTION_PATH/Cargo.toml" | head -n 1)
+              v="${v:-latest}"
+              guessed=yes
+              ;;
+          esac
+        fi
+        if ! GREENWASH_VERSION="$v" sh "$GITHUB_ACTION_PATH/install.sh"; then
+          if [ "$guessed" = yes ] && [ "$v" != latest ]; then
+            echo "::warning::greenwash $v is not released yet; using the latest release"
+            GREENWASH_VERSION=latest sh "$GITHUB_ACTION_PATH/install.sh" || { echo "::error::could not install greenwash"; exit 2; }
+          else
+            echo "::error::could not install greenwash $v"
+            exit 2
+          fi
+        fi
+        echo "$GREENWASH_INSTALL_DIR" >> "$GITHUB_PATH"
+
+    - name: Check
+      id: check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BASE: ${{ inputs.base }}
+        PR_BASE: ${{ github.base_ref }}
+        BEFORE: ${{ github.event.before }}
+        FAIL: ${{ inputs.fail-on-findings }}
+      run: |
+        # GitHub runs bash with -e, so a findings exit is caught below instead of
+        # ending the script before exit-code is written.
+        set -u
+        fail() { echo "::error::$1"; echo "exit-code=2" >> "$GITHUB_OUTPUT"; exit 2; }
+        command -v greenwash >/dev/null 2>&1 || fail "greenwash is not on PATH"
+        greenwash --version
+        if [ -z "$BASE" ]; then
+          if [ -n "$PR_BASE" ]; then
+            git fetch --quiet --no-tags origin "$PR_BASE" || true
+            BASE=$(git merge-base "origin/$PR_BASE" HEAD) || fail "cannot find the merge base with origin/$PR_BASE; use actions/checkout with fetch-depth: 0"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            # A push: check every pushed commit, not only the last one.
+            git cat-file -e "$BEFORE^{commit}" 2>/dev/null || git fetch --quiet --no-tags --depth=1 origin "$BEFORE" || true
+            if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              BASE="$BEFORE"
+            else
+              BASE=$(git rev-parse --verify --quiet HEAD~1) || fail "no parent commit; use actions/checkout with fetch-depth: 2 or more"
+            fi
+          else
+            BASE=$(git rev-parse --verify --quiet HEAD~1) || fail "no parent commit; use actions/checkout with fetch-depth: 2 or more"
+          fi
+        fi
+        code=0
+        greenwash check --base "$BASE" --head HEAD --format github || code=$?
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" = 1 ] && [ "$FAIL" = "false" ]; then exit 0; fi
+        exit "$code"

@@ -8,6 +8,9 @@ use crate::lang::{self, Lang, line, named_children, snippet, text};
 use crate::suite::{Assertion, Ctx, FileTests, Param, Row, TestCase, Uncollected};
 
 const LANG: Lang = Lang::Py;
+/// The rows of a table, whether each is marked skip or xfail, and the line and
+/// one-line text of each.
+type Table = (Vec<Row>, Vec<bool>, Vec<(usize, String)>);
 
 #[derive(Clone, Copy)]
 struct Helper<'t> {
@@ -550,9 +553,24 @@ impl<'a, 't> Py<'a, 't> {
             param = self.loop_param(body);
         }
 
-        let walker = Walker { py: self, methods, test_body: body, exc_vars: Default::default() };
+        let walker = Walker {
+            py: self,
+            methods,
+            test_body: body,
+            exc_vars: Default::default(),
+            helper_locals: Default::default(),
+        };
         let mut assertions = Vec::new();
         walker.walk(body, Ctx::default(), &mut assertions);
+        // The test's own locals come first, so they win over a helper's local of
+        // the same name; a fixture parameter is never replaced by a helper's local.
+        let mut locals = self.locals(body);
+        let test_params = param_names(def, src);
+        for (n, v) in walker.helper_locals.take() {
+            if !test_params.contains(&n) && !locals.iter().any(|(k, _)| *k == n) {
+                locals.push((n, v));
+            }
+        }
 
         // An `if` that can leave the test, placed before its first real check,
         // is a runtime skip. Decided by position, not by what earlier lines say.
@@ -581,7 +599,7 @@ impl<'a, 't> Py<'a, 't> {
             param,
             param_skips,
             early_return,
-            locals: self.locals(body),
+            locals,
             guarded,
         }
     }
@@ -717,17 +735,19 @@ impl<'a, 't> Py<'a, 't> {
     /// The rows of a literal table, and for each row whether it is marked skip or
     /// xfail: `pytest.param(..., marks=pytest.mark.skip)`, or the old
     /// `pytest.mark.xfail(...)(case)`, whose values are those of `case`.
-    fn rows(&self, table: Node<'t>, n_names: usize) -> Option<(Vec<Row>, Vec<bool>)> {
+    fn rows(&self, table: Node<'t>, n_names: usize) -> Option<Table> {
         let table = unparen(table);
         if !matches!(table.kind(), "list" | "tuple" | "set") {
             return None;
         }
         let mut rows = Vec::new();
         let mut skipped = Vec::new();
+        let mut src = Vec::new();
         for el in named_children(table) {
             if el.kind() == "comment" {
                 continue;
             }
+            src.push((line(el), snippet(el, self.src)));
             let (el, mut skip) = match self.old_style_mark(el) {
                 Some(case) => (case, true),
                 None => (el, false),
@@ -752,7 +772,7 @@ impl<'a, 't> Py<'a, 't> {
             }
             skipped.push(skip);
         }
-        Some((rows, skipped))
+        Some((rows, skipped, src))
     }
 
     /// `pytest.mark.skipif(...)(case)` or `pytest.mark.xfail(...)(case)`: the case.
@@ -771,7 +791,7 @@ impl<'a, 't> Py<'a, 't> {
     fn parametrize(&self, decorators: &[Node<'t>]) -> (Option<Param>, usize) {
         let mut names = Vec::new();
         let mut table = Vec::new();
-        let mut rows: Option<(Vec<Row>, Vec<bool>)> = None;
+        let mut rows: Option<Table> = None;
         let mut count = 0;
         let mut skips = 0;
         for d in decorators {
@@ -817,8 +837,8 @@ impl<'a, 't> Py<'a, 't> {
         if count == 0 {
             return (None, 0);
         }
-        let (rows, row_skipped) = rows.map_or((None, Vec::new()), |(r, s)| (Some(r), s));
-        (Some(Param { names, rows, row_skipped, table }), skips)
+        let (rows, row_skipped, row_src) = rows.map_or((None, Vec::new(), Vec::new()), |(r, s, l)| (Some(r), s, l));
+        (Some(Param { names, rows, row_skipped, row_src, table }), skips)
     }
 
     fn loop_param(&self, body: Node<'t>) -> Option<Param> {
@@ -842,8 +862,9 @@ impl<'a, 't> Py<'a, 't> {
                     }
                     names.reverse();
                     let table = self.resolve(right, Some(body));
-                    let (rows, row_skipped) = self.rows(table, names.len()).map_or((None, Vec::new()), |(r, s)| (Some(r), s));
-                    return Some(Param { names, rows, row_skipped, table: self.toks(table) });
+                    // The rows of a loop are not compared one by one: `row_src` stays empty.
+                    let (rows, row_skipped) = self.rows(table, names.len()).map_or((None, Vec::new()), |(r, s, _)| (Some(r), s));
+                    return Some(Param { names, rows, row_skipped, row_src: Vec::new(), table: self.toks(table) });
                 }
             }
             if matches!(n.kind(), "function_definition" | "class_definition") && n != body {
@@ -1161,6 +1182,10 @@ struct Walker<'w, 'a, 't> {
     /// Names bound by `with pytest.raises(E) as name`: checks on them are part
     /// of the exception check.
     exc_vars: std::cell::RefCell<Vec<String>>,
+    /// Local assignments of the helpers inlined into this test, with the
+    /// helper's parameters replaced by the call's arguments. Inlined checks
+    /// name these locals, so they resolve the way the test's own locals do.
+    helper_locals: std::cell::RefCell<Vec<(String, Vec<String>)>>,
 }
 
 impl<'w, 'a, 't> Walker<'w, 'a, 't> {
@@ -1461,13 +1486,28 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         }
         let (pos, _) = split_args(call, self.src());
         let mut inner = Vec::new();
-        let sub = Walker { py: self.py, methods: self.methods, test_body: h.body, exc_vars: Default::default() };
+        let sub = Walker {
+            py: self.py,
+            methods: self.methods,
+            test_body: h.body,
+            exc_vars: Default::default(),
+            helper_locals: Default::default(),
+        };
         sub.walk(h.body, Ctx { depth: ctx.depth + 1, ..Ctx::default() }, &mut inner);
         if inner.is_empty() {
             return None;
         }
         let binds: Vec<(String, Vec<String>)> =
             h.params.iter().zip(pos.iter()).map(|(p, a)| (p.clone(), self.py.toks(*a))).collect();
+        {
+            let mut mine = self.helper_locals.borrow_mut();
+            let nested = sub.helper_locals.take();
+            for (n, v) in self.py.locals(h.body).into_iter().chain(nested) {
+                if !h.params.contains(&n) && !mine.iter().any(|(k, _)| *k == n) {
+                    mine.push((n, substitute(&v, &binds)));
+                }
+            }
+        }
         for a in &mut inner {
             a.subject = substitute(&a.subject, &binds);
             a.expected = substitute(&a.expected, &binds);

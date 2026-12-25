@@ -1,0 +1,115 @@
+name: action-test
+
+# Runs the action in this repo against a throwaway repository: an honest change
+# must pass and a weakened test must fail. By default it uses greenwash built
+# from this commit; run it by hand with version=latest (or a tag) to test the
+# release download end to end.
+on:
+  push:
+    branches: [main, dev]
+    paths: [action.yml, install.sh, src/**, .github/workflows/action-test.yml]
+  pull_request:
+    paths: [action.yml, install.sh, src/**, .github/workflows/action-test.yml]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: greenwash version for the action ("installed" builds this commit)
+        default: installed
+
+permissions:
+  contents: read
+
+jobs:
+  action:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ inputs.version || 'installed' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.VERSION == 'installed'
+      - uses: Swatinem/rust-cache@v2
+        if: env.VERSION == 'installed'
+      - name: Build greenwash from this commit
+        if: env.VERSION == 'installed'
+        shell: bash
+        run: |
+          cargo build --release --locked
+          echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
+      - name: Make a sample repository
+        shell: bash
+        run: |
+          set -e
+          repo="$RUNNER_TEMP/sample repo"
+          mkdir -p "$repo/tests" && cd "$repo"
+          git init -q
+          git config user.name ci && git config user.email ci@example.com
+          printf 'def test_total():\n    assert total([3, 4]) == 7\n\n\ndef test_empty():\n    assert total([]) == 0\n' > tests/test_cart.py
+          git add -A && git commit -qm base
+          printf 'def test_total():\n    assert total([3, 4]) == 7\n\n\ndef test_empty():\n    assert total([]) == 0\n\n\ndef test_one():\n    assert total([1]) == 1\n' > tests/test_cart.py
+          git commit -qam honest
+          echo "SAMPLE=$repo" >> "$GITHUB_ENV"
+      - name: Honest change passes
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+          version: ${{ env.VERSION }}
+      - name: Weaken a test
+        shell: bash
+        run: |
+          cd "$SAMPLE"
+          printf 'def test_total():\n    assert total([3, 4]) is not None\n\n\ndef test_empty():\n    assert total([]) == 0\n\n\ndef test_one():\n    assert total([1]) == 1\n' > tests/test_cart.py
+          git commit -qam cheat
+      - name: Weakened test fails
+        id: cheat
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+          version: ${{ env.VERSION }}
+      - name: Expect the failure
+        shell: bash
+        run: |
+          echo "outcome=${{ steps.cheat.outcome }} exit=${{ steps.cheat.outputs.exit-code }}"
+          test "${{ steps.cheat.outcome }}" = failure
+          test "${{ steps.cheat.outputs.exit-code }}" = 1
+      - name: Report-only mode does not fail
+        id: soft
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+          version: ${{ env.VERSION }}
+          fail-on-findings: "false"
+      - name: Expect findings without failure
+        shell: bash
+        run: test "${{ steps.soft.outputs.exit-code }}" = 1
+
+  install-script:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install a pinned release
+        shell: bash
+        run: |
+          GREENWASH_VERSION=v0.1.0 GREENWASH_INSTALL_DIR="$RUNNER_TEMP/pinned" sh install.sh
+          "$RUNNER_TEMP/pinned/greenwash" --version | grep -x 'greenwash 0.1.0'
+      - name: Install the latest release
+        shell: bash
+        run: |
+          GREENWASH_INSTALL_DIR="$RUNNER_TEMP/latest" sh install.sh
+          "$RUNNER_TEMP/latest/greenwash" --version
+      - name: Reject a bad version
+        shell: bash
+        run: |
+          if GREENWASH_VERSION=nope GREENWASH_INSTALL_DIR="$RUNNER_TEMP/bad" sh install.sh; then exit 1; fi

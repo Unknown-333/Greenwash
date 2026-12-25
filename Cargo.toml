@@ -1,6 +1,6 @@
 [package]
 name = "greenwash"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Catches a coding agent that weakens tests to get a green build: deleted, skipped or loosened tests in Jest, Vitest, pytest and unittest. Deterministic, no LLM, with Claude Code hooks."

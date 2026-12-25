@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::analyze::analyze;
@@ -47,8 +47,29 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-/// Build the change between two folders.
+/// The reason `p` cannot be read as a folder, or `None` when it is one.
+fn not_a_folder(p: &Path) -> Option<String> {
+    match std::fs::metadata(p) {
+        Ok(m) if m.is_dir() => None,
+        Ok(_) => Some(format!("{} is a file, not a folder", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(format!("{} does not exist", p.display())),
+        Err(e) => Some(format!("cannot read {}: {e}", p.display())),
+    }
+}
+
+/// Build the change between two folders (`greenwash compare`). Both must be existing folders,
+/// so a mistyped path is an error and never reads as an empty folder that passes.
 pub fn load_dirs(before: &Path, after: &Path) -> Result<ChangeSet> {
+    let problems: Vec<String> = [before, after].into_iter().filter_map(not_a_folder).collect();
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    load_any(before, after)
+}
+
+/// Build the change between two folders; a missing folder counts as empty. Fixture cases use
+/// this: a case without `before/` adds every file, one without `after/` deletes every file.
+fn load_any(before: &Path, after: &Path) -> Result<ChangeSet> {
     let mut paths = BTreeSet::new();
     walk(before, before, &mut paths)?;
     walk(after, after, &mut paths)?;
@@ -79,7 +100,7 @@ pub fn run_case(dir: &Path) -> Result<CaseResult> {
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let exp_text = std::fs::read_to_string(dir.join("expected.json")).with_context(|| format!("{name}: expected.json"))?;
     let expected: Expected = serde_json::from_str(&exp_text).with_context(|| format!("{name}: bad expected.json"))?;
-    let cs = load_dirs(&dir.join("before"), &dir.join("after"))?;
+    let cs = load_any(&dir.join("before"), &dir.join("after"))?;
     let report = analyze(&cs);
     let caught = report
         .findings
