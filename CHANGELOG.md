@@ -7,6 +7,8 @@
 - `.greenwash.toml` with `ignore = [globs]` leaves test files out of `check`, the hooks and `compare`. It is read from the base revision, so a change cannot loosen its own check. Unknown keys and malformed files are tool errors.
 - Action: a pull request labeled `greenwash-allow` (input `allow-label`) passes despite findings, which are still annotated; the Markdown report goes to the job summary (input `summary`).
 - `--format sarif` (SARIF 2.1.0 for GitHub code scanning, with stable fingerprints) and `--format markdown` (job summaries and PR comments, with test names escaped). `--summary <file>` appends the Markdown report in the same run.
+- Plain tests merged into a `test.each` or `parametrize` table whose expected message is built from the parameter (template literal, f-string, `%`, `.format`, `+`) are no longer reported.
+- More tables are checked row by row: a table turned into plain tests that drops a row, tables written `as const`, `satisfies` or `Object.freeze([...])`, stacked `@pytest.mark.parametrize` marks (reordering is fine) and Python `for` loops over a literal list. A removed row is `deleted-test`; an edited one is a `changed-expected-value` warning.
 - Releases are built into a draft and published only when all 8 files are attached, so `install.sh`, `install.ps1` and the Action never see a release without downloads.
 
 ## 0.1.1 (2026-12-25)

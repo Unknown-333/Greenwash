@@ -34,6 +34,8 @@ Each check compares a commit with its parent (`greenwash check --base C^ --head 
 
 The real one: requests `e36f34597c` turned `assert r.request.headers["foo"] == headers_ok["foo"]` into the bare expression `valid_headers[key] == r.request.headers[key]`, which checks nothing.
 
+**v0.2.0 rules on the same 800 commits (release build).** Flagged commits per repo: vue 2, requests 10, flask 21, date-fns 7, jest 13, vitest 11, pytest 9, django 5 (78 in all, as in v0.1.1). jest `c94f28d0be` is no longer flagged: an `it.each` table became plain tests that keep every row's checks (the triage had called the old findings fair). vitest `39d73a26b8` is newly flagged: its `as const` table is now read, and three rows went out with the removed `skipPaths` feature (fair). The Mocha, Chai and `node:test` support changed no result in these repos; none of them uses Mocha, so its gain is measured only by the 37 tests in `tests/engine_mocha.rs`. All 800 checks: median 0.20 s, p95 0.40 s, max 1.46 s, 0 tool errors. Run back to back on jest and django, v0.1.1 and v0.2.0 took the same time (median 0.21 s and 0.19 s), so the higher median against the v0.1.1 row below is machine load. The 11 real weakenings and requests `071796d83f` are still caught.
+
 **v0.1.1 rules on the same 800 commits (release build).** Round 5 was tuned on flask, requests and jest; table rows were checked on all eight. Tuned data, like the table below it.
 
 | Repo | Flagged of 100 | Findings | v0.1.0 flagged | v0.1.0 findings |
@@ -81,7 +83,7 @@ Real weakenings found there: flask dropped the only test that the session cookie
 
 ### Checks
 
-`cargo test`: 196 tests pass (v0.1.0: 119). `cargo clippy --all-targets -- -D warnings`: clean. Both on Windows 11; CI runs both on Windows, Linux and macOS.
+`cargo test`: 304 tests pass (v0.1.1: 196, v0.1.0: 119). `cargo clippy --all-targets -- -D warnings`: clean. Both on Windows 11; CI runs both on Windows, Linux and macOS.
 
 ## Every miss and false alarm
 
@@ -98,7 +100,9 @@ Real weakenings found there: flask dropped the only test that the session cookie
 - flask `c24f8c81`, `84c72204`, `1e5dd430`: wrong pairings; each now pairs with the right test. `c24f8c81` is still flagged, now on `test_session_path`, for its real HttpOnly loss.
 - jest: 8 commits gave `unparsed-file` on newer TypeScript (`typeof import('…')` in type arguments, `` test.each<T>`…` ``, `Mock<<T>(x: T) => T>`, source-phase imports). Such a file is now parsed again with that syntax blanked out; 22 false results became 0.
 
-**Still not caught:** a table turned into plain tests that drops a row on the way; rows of tables written `[...] as const`, holding a spread, built in code, or from stacked `parametrize` marks; `for` loops with `self.subTest` are not compared row by row.
+**Fixed in v0.2.0:** a table turned into plain tests that drops a row; rows of tables written `as const`, `satisfies` or `Object.freeze`; stacked `parametrize` marks; Python loops over a literal list; and the held-out false alarm's pattern (an expected message built from the parameter with a template literal, f-string, `%`, `.format` or `+`), tested with new cases written from its description, not with the held-out files, which stay scored once.
+
+**Still not caught:** rows of tables that hold a spread or are built in code; loops over class attributes and JS `for…of` loops; a stacked `parametrize` mark that is added, removed or merged.
 
 **Real weakenings the tool does not see (from the triages):** changes that leave every assertion in place but stop them from testing what they did, for example flask `test_clean_pop`, where a setup change means the failing teardown handler never runs. Also removals that SPEC F3.1 allows because the same value is still checked at the same strength.
 
