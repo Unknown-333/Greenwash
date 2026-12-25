@@ -689,17 +689,16 @@ impl<'a, 't> Js<'a, 't> {
     fn ctx_skip(&self, f: Node, body: Node) -> Option<String> {
         let p = first_param(f)?;
         match p.kind() {
+            // A skip under a condition is conditional: the test still runs somewhere.
             "identifier" => {
-                let needle = format!("{}.skip(", text(p, self.src));
-                nospace(text(body, self.src)).contains(&needle).then_some(needle)
+                let callee = format!("{}.skip", text(p, self.src));
+                let conditional = frameworks::skip_call(body, self.src, &|c| c == callee)?;
+                Some(frameworks::skip_text(&format!("{callee}()"), conditional))
             }
             "object_pattern" => {
                 let local = named_children(p).into_iter().find_map(|c| skip_binding(c, self.src))?;
-                let toks = self.toks(body);
-                let called = (0..toks.len().saturating_sub(1)).any(|i| {
-                    toks[i] == local && toks[i + 1] == "(" && (i == 0 || !matches!(toks[i - 1].as_str(), "." | "?."))
-                });
-                called.then(|| format!("{local}("))
+                let conditional = frameworks::skip_call(body, self.src, &|c| c == local)?;
+                Some(frameworks::skip_text(&format!("{local}()"), conditional))
             }
             _ => None,
         }
