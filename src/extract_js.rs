@@ -29,6 +29,33 @@ struct Js<'a, 't> {
     consts: HashMap<String, Node<'t>>,
     /// How often each name is used in the file, not counting its declaration.
     refs: HashMap<String, usize>,
+    parents: Parents<'t>,
+}
+
+/// The parent of every node, read once per file. `Node::parent` walks down from the
+/// root past every earlier sibling on the way, and a syntax error can leave thousands
+/// of statements as siblings in one flat `ERROR` node: a call per assertion then made
+/// a 5 MB file take minutes.
+struct Parents<'t>(HashMap<usize, Node<'t>>);
+
+impl<'t> Parents<'t> {
+    fn new(root: Node<'t>) -> Self {
+        let mut map = HashMap::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                map.insert(ch.id(), n);
+                stack.push(ch);
+            }
+        }
+        Parents(map)
+    }
+
+    /// What `n.parent()` returns, in constant time.
+    fn of(&self, n: Node) -> Option<Node<'t>> {
+        self.0.get(&n.id()).copied()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -58,7 +85,7 @@ pub fn extract(path: &str, src: &str, root: Node, lang: Lang, error_line: Option
             *refs.entry(t.clone()).or_default() += 1;
         }
     }
-    let mut js = Js { src, path, lang, helpers: HashMap::new(), consts: HashMap::new(), refs };
+    let mut js = Js { src, path, lang, helpers: HashMap::new(), consts: HashMap::new(), refs, parents: Parents::new(root) };
     js.scan(root, &mut out);
     let top = Group { skip: frameworks::hook_skip(&js, root), ..Group::default() };
     js.visit(root, &top, &mut out);
@@ -153,9 +180,9 @@ fn import_bindings(stmt: Node, src: &str) -> Vec<String> {
 
 /// The local names a `require(...)` or `import(...)` result is bound to:
 /// `const { a, b } = require('./x')` gives `[a, b]`; a bare call gives none.
-fn required_names(call: Node, src: &str) -> Vec<String> {
+fn required_names<'t>(call: Node<'t>, src: &str, parents: &Parents<'t>) -> Vec<String> {
     let mut cur = call;
-    while let Some(p) = cur.parent() {
+    while let Some(p) = parents.of(cur) {
         match p.kind() {
             "member_expression" | "await_expression" | "parenthesized_expression" | "as_expression" | "non_null_expression" => cur = p,
             "variable_declarator" => {
@@ -371,7 +398,7 @@ impl<'a, 't> Js<'a, 't> {
                                 let spec = string_value(*a, src, self.lang);
                                 // `jest.mock('./x')` binds no name and comes with an import of its own.
                                 if !f.ends_with(".mock") {
-                                    out.import_names.push((spec.clone(), required_names(n, src)));
+                                    out.import_names.push((spec.clone(), required_names(n, src, &self.parents)));
                                 }
                                 out.imports.push(spec);
                             }
@@ -515,7 +542,7 @@ impl<'a, 't> Js<'a, 't> {
     /// block: two `describe` blocks may each declare their own `const cases`.
     fn scoped_value(&self, ident: Node<'t>) -> Option<Node<'t>> {
         let name = text(ident, self.src);
-        let mut cur = ident.parent();
+        let mut cur = self.parents.of(ident);
         while let Some(p) = cur {
             if matches!(p.kind(), "statement_block" | "program") {
                 for st in named_children(p) {
@@ -534,7 +561,7 @@ impl<'a, 't> Js<'a, 't> {
                     }
                 }
             }
-            cur = p.parent();
+            cur = self.parents.of(p);
         }
         None
     }
@@ -666,7 +693,7 @@ impl<'a, 't> Js<'a, 't> {
         let Some(name) = node.child_by_field_name("name").filter(|n| n.kind() == "identifier") else {
             return false;
         };
-        let exported = std::iter::successors(node.parent(), |p| p.parent()).take(2).any(|p| p.kind() == "export_statement");
+        let exported = std::iter::successors(self.parents.of(node), |p| self.parents.of(*p)).take(2).any(|p| p.kind() == "export_statement");
         value_is_fn && !exported && self.refs.get(text(name, self.src)).copied().unwrap_or(0) == 0
     }
 
@@ -678,7 +705,7 @@ impl<'a, 't> Js<'a, 't> {
                 return Some(a);
             }
             if by_name && a.kind() == "identifier" {
-                return self.helpers.get(text(a, self.src)).and_then(|(_, body)| body.parent());
+                return self.helpers.get(text(a, self.src)).and_then(|(_, body)| self.parents.of(*body));
             }
             None
         })
@@ -895,7 +922,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     return;
                 }
                 if let Some(ch) = self.chain(node)
-                    && node.parent().is_some_and(|p| p.kind() == "expression_statement") {
+                    && self.js.parents.of(node).is_some_and(|p| p.kind() == "expression_statement") {
                         let mut a = self.chain_assertion(node, ch, &[]);
                         a.apply_ctx(&ctx);
                         out.push(a);
@@ -1088,15 +1115,15 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
     }
 
     fn awaited(&self, call: Node) -> bool {
-        let mut cur = call;
-        while let Some(p) = cur.parent() {
+        let mut up = self.js.parents.of(call);
+        while let Some(p) = up {
             match p.kind() {
                 "await_expression" | "return_statement" => return true,
                 "arrow_function" => return true,
                 "expression_statement" => return false,
                 "variable_declarator" | "assignment_expression" => return true,
                 "statement_block" | "program" => return false,
-                _ => cur = p,
+                _ => up = self.js.parents.of(p),
             }
         }
         false
@@ -1317,7 +1344,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         if func.kind() == "identifier" {
             let name = text(func, src);
             if name == "expect" {
-                if call.parent().is_some_and(|p| p.kind() == "expression_statement") {
+                if js.parents.of(call).is_some_and(|p| p.kind() == "expression_statement") {
                     let mut a = js.mk("expect", 0, args.first().copied(), &[], false, call);
                     a.note = Some("expect() without a matcher".into());
                     return one(a);

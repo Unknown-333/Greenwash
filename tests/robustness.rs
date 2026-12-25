@@ -107,3 +107,14 @@ fn a_4000_term_concatenation_is_still_read() {
     let r = compare(&[("src/long.test.js", &test("it"))], &[("src/long.test.js", &test("it.skip"))], BUDGET);
     assert_eq!(rules(&r), vec!["disabled-test".to_string()], "{}", r.stdout);
 }
+
+/// A syntax error that leaves the whole file as siblings under one flat `ERROR` node (here a
+/// truncated file pasted 2,000 times): `Node::parent` walks past every earlier sibling, and
+/// was asked once per assertion. v0.2.0 needed 52 s in a debug build, 165 s for 5 MB.
+#[test]
+fn a_flat_syntax_error_node_is_read_in_linear_time() {
+    const CHUNK: &str = "import { Thing } from './thing';\n\ndescribe('thing', () => {\n  let t: Thing;\n  beforeEach(() => {\n    t = new Thing();\n  });\n  describe('works', () => {\n    test('resolves', () => {\n      expect(t.run()).resolves.toBe(1);\n      t.run().then(x => x);\n    });\n  });\n  describe('count', () => {\n    test('counts', () => {\n      t.co\n";
+    let after = CHUNK.repeat(2000);
+    let r = compare(&[("src/thing.test.ts", JS_ONE)], &[("src/thing.test.ts", &after)], BUDGET);
+    assert!(rules(&r).contains(&"unparsed-file".to_string()), "{}", r.stdout);
+}
