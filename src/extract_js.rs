@@ -15,6 +15,8 @@ const DONE_NAMES: &[&str] = &["done", "cb", "callback", "next"];
 /// Calls that hand a caught error on to the test runner.
 const ERROR_SINKS: &[&str] = &["done", "reject", "fail", "next", "cb", "callback"];
 const NEVER_RUNS: &str = "registered in code that never runs";
+/// Line and one-line text of each row of a table.
+type RowSrc = Vec<(usize, String)>;
 
 struct Js<'a, 't> {
     src: &'a str,
@@ -463,15 +465,55 @@ impl<'a, 't> Js<'a, 't> {
     fn param(&self, table: Option<Node<'t>>, params: &[String]) -> Option<Param> {
         let table = table?;
         let table = if table.kind() == "identifier" {
-            self.consts.get(text(table, self.src)).copied().unwrap_or(table)
+            self.scoped_value(table)
+                .or_else(|| self.consts.get(text(table, self.src)).copied())
+                .unwrap_or(table)
         } else {
             table
         };
-        let (names, rows) = match self.template_rows(table) {
-            Some((names, rows)) => (names, Some(rows)),
-            None => (params.to_vec(), self.rows(table, params.len())),
+        let (names, rows, row_src) = match self.template_rows(table) {
+            Some((names, rows, src)) => (names, Some(rows), src),
+            None => match self.rows(table, params.len()) {
+                Some((rows, src)) => (params.to_vec(), Some(rows), src),
+                None => (params.to_vec(), None, Vec::new()),
+            },
         };
-        Some(Param { names, rows, row_skipped: Vec::new(), table: self.toks(table) })
+        Some(Param { names, rows, row_skipped: Vec::new(), row_src, table: self.toks(table) })
+    }
+
+    /// The value of the variable `ident` names, declared in the nearest enclosing
+    /// block: two `describe` blocks may each declare their own `const cases`.
+    fn scoped_value(&self, ident: Node<'t>) -> Option<Node<'t>> {
+        let name = text(ident, self.src);
+        let mut cur = ident.parent();
+        while let Some(p) = cur {
+            if matches!(p.kind(), "statement_block" | "program") {
+                for st in named_children(p) {
+                    let decl = if st.kind() == "export_statement" { st.child_by_field_name("declaration") } else { Some(st) };
+                    let Some(decl) = decl.filter(|d| matches!(d.kind(), "lexical_declaration" | "variable_declaration")) else {
+                        continue;
+                    };
+                    for d in named_children(decl) {
+                        if d.kind() == "variable_declarator"
+                            && d.child_by_field_name("name").is_some_and(|n| n.kind() == "identifier" && text(n, self.src) == name)
+                            && let Some(v) = d.child_by_field_name("value")
+                            && !is_fn(v)
+                        {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            cur = p.parent();
+        }
+        None
+    }
+
+    /// The line and one-line text of the source lines from `start` to `end` (bytes).
+    fn line_src(&self, start: usize, end: usize, line: usize) -> (usize, String) {
+        let from = self.src[..start].rfind('\n').map_or(0, |i| i + 1);
+        let to = self.src[end..].find('\n').map_or(self.src.len(), |i| end + i);
+        (line, lang::snippet_str(&self.src[from..to]))
     }
 
     /// A tagged-template table:
@@ -483,7 +525,7 @@ impl<'a, 't> Js<'a, 't> {
     ///
     /// The header names the columns and the substitutions fill them row by row.
     /// `None` when the template does not have that shape.
-    fn template_rows(&self, table: Node) -> Option<(Vec<String>, Vec<Row>)> {
+    fn template_rows(&self, table: Node) -> Option<(Vec<String>, Vec<Row>, RowSrc)> {
         if table.kind() != "template_string" {
             return None;
         }
@@ -501,15 +543,26 @@ impl<'a, 't> Js<'a, 't> {
             .chunks(names.len())
             .map(|row| Row::Keyed(names.iter().cloned().zip(row.iter().cloned()).collect()))
             .collect();
-        Some((names, rows))
+        let src = subs
+            .chunks(names.len())
+            .map(|row| {
+                let (first, last) = (row[0], row[row.len() - 1]);
+                self.line_src(first.start_byte(), last.end_byte(), line(first))
+            })
+            .collect();
+        Some((names, rows, src))
     }
 
-    fn rows(&self, table: Node, n_names: usize) -> Option<Vec<Row>> {
+    fn rows(&self, table: Node, n_names: usize) -> Option<(Vec<Row>, RowSrc)> {
         if table.kind() != "array" {
             return None;
         }
         let mut rows = Vec::new();
+        let mut src = Vec::new();
         for el in named_children(table) {
+            if el.kind() != "comment" {
+                src.push((line(el), snippet(el, self.src)));
+            }
             match el.kind() {
                 "comment" => {}
                 "array" if n_names != 1 => rows.push(Row::Positional(
@@ -536,7 +589,7 @@ impl<'a, 't> Js<'a, 't> {
                 _ => rows.push(Row::Positional(vec![self.toks(el)])),
             }
         }
-        Some(rows)
+        Some((rows, src))
     }
 
     /// Find tests and groups. Code that never runs (`if (false) { ... }`, a
