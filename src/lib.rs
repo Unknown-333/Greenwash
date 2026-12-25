@@ -6,6 +6,7 @@ pub mod analyze;
 pub mod config;
 pub mod extract_js;
 pub mod extract_py;
+pub mod extract_rust;
 pub mod fixture;
 pub mod git;
 pub mod hooks;

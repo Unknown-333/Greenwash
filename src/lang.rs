@@ -8,6 +8,7 @@ pub enum Lang {
     Ts,
     Tsx,
     Py,
+    Rust,
 }
 
 impl Lang {
@@ -21,6 +22,7 @@ impl Lang {
             Lang::Ts => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Lang::Py => tree_sitter_python::LANGUAGE.into(),
+            Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
         }
     }
 }
@@ -38,6 +40,7 @@ pub fn lang_of(path: &str) -> Option<Lang> {
         "js" | "jsx" | "mjs" | "cjs" => Some(Lang::Js),
         "ts" | "mts" | "cts" => Some(Lang::Ts),
         "tsx" => Some(Lang::Tsx),
+        "rs" => Some(Lang::Rust),
         _ => None,
     }
 }
@@ -47,6 +50,9 @@ pub fn is_test_file(path: &str) -> bool {
     let Some(lang) = lang_of(path) else {
         return false;
     };
+    if lang == Lang::Rust {
+        return crate::extract_rust::is_test_file(path);
+    }
     let name = file_name(path);
     if lang.is_py() {
         let lower = name.to_ascii_lowercase();
@@ -129,7 +135,7 @@ fn parse_with(lang: Lang, text: &str) -> Option<Parsed> {
 /// then points at that error rather than at the blanked syntax.
 pub fn parse(lang: Lang, text: &str) -> Option<Parsed> {
     let first = parse_with(lang, text)?;
-    if first.error_line.is_none() || lang.is_py() {
+    if first.error_line.is_none() || lang.is_py() || lang == Lang::Rust {
         return Some(first);
     }
     if lang == Lang::Js

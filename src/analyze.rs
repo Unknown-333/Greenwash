@@ -8,7 +8,7 @@ use crate::suite::{
     Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
     table_has_with_locals,
 };
-use crate::{extract_js, extract_py};
+use crate::{extract_js, extract_py, extract_rust};
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
 pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
@@ -18,6 +18,7 @@ pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
     let root = parsed.tree.root_node();
     Ok(match lang {
         Lang::Py => extract_py::extract(path, &text, root, parsed.error_line),
+        Lang::Rust => extract_rust::extract(path, &text, root, parsed.error_line),
         _ => extract_js::extract(path, &text, root, parsed.lang, parsed.error_line),
     })
 }
@@ -45,6 +46,9 @@ pub fn analyze(cs: &ChangeSet) -> Report {
 
     for fc in &cs.files {
         let is_test = is_test_file(&fc.path);
+        if is_test && fc.before.is_some() && fc.after.is_none() && extract_rust::hosts_unit_tests(&fc.path) {
+            deleted_sources.push(fc.path.clone());
+        }
         if !is_test {
             match (&fc.before, &fc.after) {
                 (Some(_), None) => deleted_sources.push(fc.path.clone()),
@@ -1651,6 +1655,9 @@ fn deletion_reason(bt: &TestCase, after_files: &[FileTests], added_other: &[(Str
 /// (when the import names are known), so one honest source deletion cannot
 /// excuse an unrelated deleted test in the same file.
 fn deleted_with_source(bt: &TestCase, uses: &[String], before_files: &[FileTests], deleted: &[String]) -> bool {
+    if let Some(v) = extract_rust::deleted_with_source(bt, deleted) {
+        return v;
+    }
     let same_family = |d: &str| match (lang::lang_of(d), lang::lang_of(&bt.file)) {
         (Some(x), Some(y)) => x.is_py() == y.is_py(),
         _ => false,
