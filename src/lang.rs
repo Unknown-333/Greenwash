@@ -61,6 +61,13 @@ pub fn is_test_file(path: &str) -> bool {
     }
     let mut dirs: Vec<&str> = path.split('/').collect();
     dirs.pop();
+    // Mocha's default spec `./test/*.{js,cjs,mjs}`: a plain script directly in a
+    // `test` folder (of the repository or of a package). Not its subfolders:
+    // Mocha needs `--recursive` for those, and they hold fixtures and helpers.
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if matches!(ext.as_str(), "js" | "cjs" | "mjs") && dirs.last() == Some(&"test") {
+        return true;
+    }
     dirs.contains(&"__tests__")
 }
 
