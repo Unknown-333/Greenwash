@@ -2040,6 +2040,11 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             return None;
         }
         let rest: Vec<Node> = a.iter().enumerate().filter(|(i, _)| *i != t_at).map(|(_, x)| *x).collect();
+        // `assertNoErr(t, err)`, `checkNoError(t, err)`, `assertNil(t, x)`: the
+        // name says what it checks, as `require.NoError` and `assert.Nil` do.
+        if (lower.contains("noerr") || lower.ends_with("nil") && !lower.contains("notnil")) && !rest.is_empty() {
+            return Some(vec![self.mk("none", 3, Some(rest[0]), &[], false, call)]);
+        }
         let family = func_text(call, src);
         if lower.contains("equal") && !lower.contains("not") && rest.len() >= 2 {
             return Some(vec![self.mk("eq", 3, Some(rest[1]), &rest[..1], true, call)]);

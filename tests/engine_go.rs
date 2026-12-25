@@ -500,25 +500,6 @@ fn broken_syntax_is_unparsed() {
     clean(&base, &base.replace("want 90", "want 90 (sum)"));
 }
 
-#[test]
-#[ignore]
-fn dump_file() {
-    let path = std::env::var("GW_DUMP").expect("GW_DUMP");
-    let want = std::env::var("GW_TEST").unwrap_or_default();
-    let src = std::fs::read_to_string(&path).expect("read");
-    let ft = parse_file(&path.replace('\\', "/"), src.as_bytes()).expect("parse");
-    for t in ft.tests.iter().filter(|t| want.is_empty() || t.full.contains(&want)) {
-        eprintln!("{} L{} skip={:?} er={:?} guarded={}", t.full, t.line, t.skip, t.early_return, t.guarded);
-        if let Some(p) = &t.param {
-            eprintln!("   param names={:?} rows={} src={}", p.names, p.rows.as_ref().map_or(0, |r| r.len()), p.row_src.len());
-        }
-        for a in &t.assertions {
-            eprintln!("   {} L{} {:?} {:?} {:?} | {}", a.family, a.level, a.subject, a.expected, a.note, a.text);
-        }
-        eprintln!("   locals {:?}", t.locals);
-    }
-}
-
 // 8. Found in the history sweep of testify and cobra.
 
 #[test]
@@ -592,6 +573,14 @@ fn each_reassigned_error_is_its_own_check() {
     expect(&edit(&base, &after), &["weakened-assertion TestSteps"]);
     let req = base.replace("\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n", "\trequire.NoError(t, err)\n");
     clean(&base, &req);
+}
+
+#[test]
+fn no_error_helper_from_another_file_is_a_no_error_check() {
+    let base = file("func TestCreate(t *testing.T) {\n\tif err := Create(); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n");
+    clean(&base, &file("func TestCreate(t *testing.T) {\n\tassertNoErr(t, Create())\n}\n"));
+    clean(&base, &file("func TestCreate(t *testing.T) {\n\ttestutil.CheckNoError(t, Create())\n}\n"));
+    expect(&edit(&base, &file("func TestCreate(t *testing.T) {\n\tCreate()\n}\n")), &["weakened-assertion TestCreate"]);
 }
 
 #[test]
