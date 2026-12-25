@@ -37,24 +37,30 @@ struct Js<'a, 't> {
 }
 
 /// Parent lookups. `Node::parent` walks down from the root past every earlier sibling on
-/// the way. tree-sitter keeps long lists balanced, so that is cheap, except in a tree with
-/// a syntax error: there thousands of statements can be siblings in one flat `ERROR` node,
-/// and a lookup per assertion made a 5 MB file take minutes. Such a tree gets a table of
-/// every node's parent, read once.
+/// the way. tree-sitter keeps long lists balanced, so that is cheap, except where error
+/// recovery left thousands of statements as siblings in one flat `ERROR` node: a lookup
+/// per assertion then made a 5 MB file take minutes. Such a tree gets a table of every
+/// named node's parent, read once.
 struct Parents<'t>(Option<HashMap<usize, Node<'t>>>);
 
 impl<'t> Parents<'t> {
     fn new(root: Node<'t>) -> Self {
-        if !root.has_error() {
+        if !has_flat_error(root) {
             return Parents(None);
         }
+        // Named nodes only: no reader asks for the parent of a `(` or a `;`, and they are
+        // about half of all nodes.
         let mut map = HashMap::new();
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
             let mut c = n.walk();
             for ch in n.children(&mut c) {
-                map.insert(ch.id(), n);
-                stack.push(ch);
+                if ch.is_named() {
+                    map.insert(ch.id(), n);
+                }
+                if ch.child_count() > 0 {
+                    stack.push(ch);
+                }
             }
         }
         Parents(Some(map))
@@ -63,10 +69,24 @@ impl<'t> Parents<'t> {
     /// What `n.parent()` returns.
     fn of(&self, n: Node<'t>) -> Option<Node<'t>> {
         match &self.0 {
-            Some(map) => map.get(&n.id()).copied(),
-            None => n.parent(),
+            Some(map) if n.is_named() => map.get(&n.id()).copied(),
+            _ => n.parent(),
         }
     }
+}
+
+/// Whether an `ERROR` node of the tree holds more than 64 nodes side by side. Only the
+/// nodes on the way to an error are visited.
+fn has_flat_error(root: Node) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.is_error() && n.child_count() > 64 {
+            return true;
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c).filter(|ch| ch.has_error()));
+    }
+    false
 }
 
 #[derive(Clone, Default)]
