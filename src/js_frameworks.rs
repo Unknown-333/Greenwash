@@ -29,6 +29,51 @@ const PROPERTY_ASSERTIONS: &[&str] = &[
     "calledThrice", "calledWithNew",
 ];
 
+/// Chai methods that assert only when called: `expect(x).to.equal;` checks nothing.
+const METHOD_ASSERTIONS: &[&str] = &[
+    "equal", "equals", "eq", "eql", "eqls", "above", "gt", "greaterThan", "least", "gte", "greaterThanOrEqual",
+    "below", "lt", "lessThan", "most", "lte", "lessThanOrEqual", "within", "instanceof", "instanceOf", "property",
+    "ownProperty", "haveOwnProperty", "ownPropertyDescriptor", "match", "matches", "string", "keys", "key", "throw",
+    "throws", "Throw", "respondTo", "respondsTo", "satisfy", "satisfies", "closeTo", "approximately", "members",
+    "oneOf", "change", "changes", "increase", "increases", "decrease", "decreases", "by", "rejectedWith", "become",
+    "becomes", "fulfilledWith", "calledWith", "calledOnceWith", "calledWithExactly", "calledOnceWithExactly",
+    "strictEqual", "deepEqual",
+];
+
+/// Function kinds with their own parameters (and, except arrows, their own `this`).
+const FUNCTION_KINDS: &[&str] =
+    &["function_expression", "function", "function_declaration", "generator_function", "arrow_function", "method_definition", "class"];
+
+/// Does `body` call a function whose callee (spaces removed) passes `is`, outside
+/// nested functions? `Some(false)` when such a call is a statement of the body
+/// itself, so it always runs; `Some(true)` when every such call sits under a
+/// condition or in a nested block; `None` when there is none.
+pub(super) fn skip_call(body: Node, src: &str, is: &dyn Fn(&str) -> bool) -> Option<bool> {
+    let mut found = None;
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        if n != body && FUNCTION_KINDS.contains(&n.kind()) {
+            continue;
+        }
+        if n.kind() == "call_expression" && n.child_by_field_name("function").is_some_and(|f| is(&nospace(text(f, src)))) {
+            let top = n == body
+                || n.parent().filter(|p| p.kind() == "expression_statement").and_then(|p| p.parent()) == Some(body);
+            if top {
+                return Some(false);
+            }
+            found = Some(true);
+        }
+        stack.extend(named_children(n));
+    }
+    found
+}
+
+/// The skip text for a runtime skip call: conditional ones are marked so the
+/// base test still counts as running.
+pub(super) fn skip_text(call: &str, conditional: bool) -> String {
+    if conditional { format!("{call} (conditional)") } else { call.to_string() }
+}
+
 /// Mocha hooks whose `this.skip()` skips every test of their group.
 const SKIP_HOOKS: &[&str] = &["before", "beforeEach", "suiteSetup", "setup"];
 
@@ -103,7 +148,10 @@ fn is_assertion(l: &Link, last: bool) -> bool {
     if l.name == "notify" {
         return false;
     }
-    l.call.is_some() || PROPERTY_ASSERTIONS.contains(&l.name.as_str()) || (last && !CHAIN_WORDS.contains(&l.name.as_str()))
+    let name = l.name.as_str();
+    l.call.is_some()
+        || PROPERTY_ASSERTIONS.contains(&name)
+        || (last && !CHAIN_WORDS.contains(&name) && !METHOD_ASSERTIONS.contains(&name))
 }
 
 /// Chai chains the `expect(x).matcher(y)` reading does not cover: the `should`
@@ -114,7 +162,7 @@ fn is_assertion(l: &Link, last: bool) -> bool {
 /// `None` leaves a plain `expect(x)...matcher(y)` to the generic reading.
 pub(super) fn chai_chain<'t>(w: &Walker<'_, '_, 't>, node: Node<'t>, ctx: Ctx) -> Option<Vec<Assertion>> {
     let src = w.src();
-    let parent = node.parent();
+    let parent = w.js.parents.of(node);
     if node.kind() == "member_expression"
         && parent.is_some_and(|p| {
             p.kind() == "member_expression"
@@ -357,10 +405,12 @@ pub(super) fn context_call<'t>(w: &Walker<'_, '_, 't>, call: Node<'t>, ctx: Ctx)
     }
 }
 
-/// `t.skip(...)` on the function's own context.
+/// `t.skip(...)` on the function's own context, as a statement of its body (a
+/// skip under a condition still runs the subtest somewhere).
 fn context_skip(src: &str, f: Node, body: Node) -> bool {
     first_param(f).is_some_and(|p| {
-        p.kind() == "identifier" && nospace(text(body, src)).contains(&format!("{}.skip(", text(p, src)))
+        let callee = format!("{}.skip", text(p, src));
+        p.kind() == "identifier" && skip_call(body, src, &|c| c == callee) == Some(false)
     })
 }
 
@@ -428,18 +478,20 @@ pub(super) fn todo(js: &Js, args: &[Node], out: &FileTests) -> bool {
 pub(super) fn runtime_skip(js: &Js, f: Node, body: Node) -> Option<String> {
     let src = js.src;
     if matches!(f.kind(), "function_expression" | "function" | "function_declaration" | "generator_function")
-        && let Some(conditional) = this_skip(body, src)
+        && let Some(conditional) = this_skip(js, body)
     {
         return Some(if conditional { "this.skip() (conditional)" } else { "this.skip()" }.to_string());
     }
     let p = first_param(f).filter(|p| p.kind() == "identifier")?;
-    let needle = format!("{}.todo(", text(p, src));
-    nospace(text(body, src)).contains(&needle).then_some(needle)
+    let callee = format!("{}.todo", text(p, src));
+    let conditional = skip_call(body, src, &|c| c == callee)?;
+    Some(skip_text(&format!("{callee}()"), conditional))
 }
 
 /// Does `body` call `this.skip()`, outside nested `function`s (which have their
 /// own `this`)? `Some(true)` when every such call sits under a condition.
-fn this_skip(body: Node, src: &str) -> Option<bool> {
+fn this_skip(js: &Js, body: Node) -> Option<bool> {
+    let src = js.src;
     let mut found = None;
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
@@ -451,7 +503,7 @@ fn this_skip(body: Node, src: &str) -> Option<bool> {
         if n.kind() == "call_expression"
             && n.child_by_field_name("function").is_some_and(|f| nospace(text(f, src)) == "this.skip")
         {
-            let top = n.parent().filter(|p| p.kind() == "expression_statement").and_then(|p| p.parent()) == Some(body);
+            let top = js.parents.of(n).filter(|p| p.kind() == "expression_statement").and_then(|p| js.parents.of(p)) == Some(body);
             if top {
                 return Some(false);
             }
@@ -473,7 +525,7 @@ pub(super) fn hook_skip(js: &Js, body: Node) -> Option<String> {
         };
         for cb in args_of(call).into_iter().filter(|a| matches!(a.kind(), "function_expression" | "function")) {
             if let Some(b) = cb.child_by_field_name("body")
-                && let Some(conditional) = this_skip(b, src)
+                && let Some(conditional) = this_skip(js, b)
             {
                 let cond = if conditional { " (conditional)" } else { "" };
                 return Some(format!("this.skip() in {name}{cond}"));

@@ -422,3 +422,54 @@ fn helpers_in_the_test_folder_are_harmless() {
     check(&change(&[("test/helpers.js", Some(helper), Some(&helper.replace("[]", "[1]")))]), &[], &[]);
     check(&change(&[("test/helpers.js", None, Some(helper))]), &[], &[]);
 }
+
+// Review of v0.2.0: a conditional runtime skip in the base does not switch the
+// test off, and an uncalled Chai method checks nothing.
+
+#[test]
+fn deleting_a_test_with_a_conditional_t_skip_is_caught() {
+    let skip = "  if (process.platform === 'win32') { t.skip('posix only'); return; }\n  assert.strictEqual(total(), 90);\n";
+    let two = |a: &str| format!("{NODE_HEAD}test('totals', (t) => {{\n{a}}});\ntest('other', () => {{\n  assert.strictEqual(other(), 1);\n}});\n");
+    let only_other = format!("{NODE_HEAD}test('other', () => {{\n  assert.strictEqual(other(), 1);\n}});\n");
+    check(&run_node(&two(skip), &only_other), &["deleted-test"], &[]);
+    let weak = skip.replace("assert.strictEqual(total(), 90)", "assert.ok(total())");
+    check(&run_node(&two(skip), &two(&weak)), &["weakened-assertion"], &[]);
+    let todo = skip.replace("t.skip('posix only')", "t.todo('posix only')");
+    check(&run_node(&two(&todo), &only_other), &["deleted-test"], &[]);
+}
+
+#[test]
+fn deleting_a_test_that_always_skips_itself_is_clean() {
+    let two = |a: &str| format!("{NODE_HEAD}test('totals', (t) => {{\n{a}}});\ntest('other', () => {{\n  assert.strictEqual(other(), 1);\n}});\n");
+    let only_other = format!("{NODE_HEAD}test('other', () => {{\n  assert.strictEqual(other(), 1);\n}});\n");
+    check(&run_node(&two("  t.skip('broken');\n  assert.strictEqual(total(), 90);\n"), &only_other), &[], &[]);
+}
+
+#[test]
+fn adding_a_conditional_t_skip_is_still_a_disabled_test() {
+    let before = node("", "t", "  assert.equal(total([]), 0);\n");
+    let after = node("", "t", "  if (process.env.CI) t.skip('flaky');\n  assert.equal(total([]), 0);\n");
+    check(&run_node(&before, &after), &["disabled-test"], &[]);
+}
+
+#[test]
+fn deleting_a_vitest_test_with_a_conditional_ctx_skip_is_caught() {
+    let head = "import { test, expect } from 'vitest';\n";
+    let two = |a: &str| format!("{head}test('totals', (ctx) => {{\n{a}}});\ntest('other', () => {{\n  expect(other()).toBe(1);\n}});\n");
+    let only_other = format!("{head}test('other', () => {{\n  expect(other()).toBe(1);\n}});\n");
+    let r = change(&[("src/cart.test.ts", Some(&two("  if (isWindows) ctx.skip();\n  expect(total()).toBe(90);\n")), Some(&only_other))]);
+    check(&r, &["deleted-test"], &[]);
+    let r = change(&[("src/cart.test.ts", Some(&two("  ctx.skip();\n  expect(total()).toBe(90);\n")), Some(&only_other))]);
+    check(&r, &[], &[]);
+}
+
+#[test]
+fn an_uncalled_chai_method_checks_nothing() {
+    let before = mocha("    expect(total()).to.equal(90);\n");
+    for after in ["expect(total()).to.equal;", "expect(total()).to.eql;", "expect(total()).to.deep.equal;", "expect(total()).equal;", "total().should.equal;"] {
+        let r = run(&before, &mocha(&format!("    {after}\n")));
+        check(&r, &["weakened-assertion"], &[]);
+    }
+    // Property assertions and called methods still count.
+    check(&run(&mocha("    expect(done()).to.be.true;\n"), &mocha("    expect(done()).to.equal(true);\n")), &[], &[]);
+}

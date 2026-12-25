@@ -4,75 +4,106 @@ name: release
 # binary is attached, so `install.sh`, `install.ps1` and the action never see a
 # "latest" release without downloads.
 #
-# Start it by pushing a tag (`git push origin v0.2.0`) or by running it by hand
+# Start it by pushing a tag (`git push origin v0.2.1`) or by running it by hand
 # with a tag and the commit to release (the tag is created when the release is
 # published). The release notes are the tag's section of CHANGELOG.md.
+#
+# Only the `draft` and `publish` jobs can write to the repository. The build
+# jobs, which run `cargo test` and third-party build scripts, get a read-only
+# token that is not saved in the checkout.
 on:
   push:
     tags: ["v[0-9]*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, for example v0.2.0"
+        description: "Release tag, for example v0.2.1"
         required: true
       target:
-        description: "Commit to release when the tag does not exist yet (default: the tag)"
+        description: "Commit or branch to release when the tag does not exist yet (default: the tag)"
         required: false
         default: ""
-  # Fallback for a release published by hand in the web UI: binaries are added
-  # to it (it is visible before they arrive).
+  # Fallback for a release published by hand in the web UI: missing binaries are
+  # added to it (it is visible before they arrive). Files already attached to a
+  # published release are never replaced.
   release:
     types: [published]
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
 
 env:
   TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
-  REF: ${{ inputs.target || github.event.release.tag_name || inputs.tag || github.ref_name }}
 
 jobs:
   draft:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      skip: ${{ steps.release.outputs.skip }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.REF }}
-      - name: Check the version
+          ref: ${{ inputs.target || env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the commit and check the version
+        id: resolve
         shell: bash
         run: |
           set -eu
           case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::not a release tag: $TAG"; exit 1 ;; esac
+          sha=$(git rev-parse HEAD)
+          if tagged=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
+            if [ "$tagged" != "$sha" ]; then
+              echo "::error::tag $TAG points at $tagged, not at the commit to release ($sha)"
+              exit 1
+            fi
+          fi
           crate=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
           if [ "v$crate" != "$TAG" ]; then
             echo "::error::Cargo.toml says version $crate but the tag is $TAG"
             exit 1
           fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Create a draft release
+        id: release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET: ${{ inputs.target }}
+          SHA: ${{ steps.resolve.outputs.sha }}
         run: |
           set -eu
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG exists; binaries will be added to it"
+          if info=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets 2>err.txt); then
+            draft=$(printf '%s' "$info" | jq -r .isDraft)
+            count=$(printf '%s' "$info" | jq '.assets | length')
+            if [ "$draft" = false ] && [ "$count" -ge 8 ]; then
+              echo "$TAG is published with all files; nothing to do"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "release $TAG exists (draft=$draft, $count files); missing binaries will be added"
+            fi
             exit 0
+          fi
+          if ! grep -qi "not found" err.txt; then
+            cat err.txt
+            echo "::error::could not look up release $TAG"
+            exit 1
           fi
           version="${TAG#v}"
           awk -v v="$version" '$0 ~ "^## " v "( |$)" {f=1; next} /^## / {if (f) exit} f' CHANGELOG.md > notes.md
           [ -s notes.md ] || echo "See CHANGELOG.md." > notes.md
-          if [ -n "$TARGET" ]; then
-            gh release create "$TAG" --draft --target "$TARGET" --title "greenwash $TAG" --notes-file notes.md
-          else
-            gh release create "$TAG" --draft --verify-tag --title "greenwash $TAG" --notes-file notes.md
-          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$SHA" --title "greenwash $TAG" --notes-file notes.md
 
   build:
     needs: draft
+    if: needs.draft.outputs.skip != 'true'
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -93,7 +124,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.REF }}
+          ref: ${{ needs.draft.outputs.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -120,32 +152,58 @@ jobs:
           cp "target/${{ matrix.target }}/release/greenwash" README.md LICENSE "$name"/
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-      - name: Upload
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" greenwash-*.${{ matrix.archive }} greenwash-*.${{ matrix.archive }}.sha256 --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: greenwash-${{ matrix.target }}
+          path: |
+            greenwash-*.${{ matrix.archive }}
+            greenwash-*.${{ matrix.archive }}.sha256
+          if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [draft, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Check every binary is attached, then publish
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach the binaries, then publish
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          cd dist
+          want=""
           for t in x86_64-pc-windows-msvc.zip x86_64-unknown-linux-gnu.tar.gz aarch64-apple-darwin.tar.gz x86_64-apple-darwin.tar.gz; do
-            for f in "greenwash-$TAG-$t" "greenwash-$TAG-$t.sha256"; do
-              printf '%s\n' "$have" | grep -qxF "$f" || { echo "::error::missing $f"; exit 1; }
-            done
+            want="$want greenwash-$TAG-$t greenwash-$TAG-$t.sha256"
           done
-          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          for f in $want; do [ -f "$f" ] || { echo "::error::build did not produce $f"; exit 1; }; done
+          info=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)
+          draft=$(printf '%s' "$info" | jq -r .isDraft)
+          have=$(printf '%s' "$info" | jq -r '.assets[].name')
           if [ "$draft" = true ]; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
-            echo "published $TAG"
+            # Nobody can download a draft's files yet, so replacing them is safe.
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" $want --clobber
           else
-            echo "$TAG was already published; binaries attached"
+            # Never replace a file people may already have downloaded and checked.
+            for f in $want; do
+              printf '%s\n' "$have" | grep -qxF "$f" || gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$f"
+            done
+          fi
+          have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for f in $want; do
+            printf '%s\n' "$have" | grep -qxF "$f" || { echo "::error::missing $f"; exit 1; }
+          done
+          if [ "$draft" = true ]; then
+            # Mark it latest only when no published release has a higher version (a backport is not latest).
+            highest=$( { gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft --jq '.[] | select(.isDraft | not) | .tagName'; echo "$TAG"; } | sort -V | tail -n 1)
+            if [ "$highest" = "$TAG" ]; then latest=true; else latest=false; fi
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$latest"
+            echo "published $TAG (latest: $latest)"
+          else
+            echo "$TAG was already published; missing binaries attached"
           fi

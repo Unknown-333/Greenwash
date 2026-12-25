@@ -8,6 +8,9 @@ pub enum Lang {
     Ts,
     Tsx,
     Py,
+    Java,
+    Go,
+    Rust,
 }
 
 impl Lang {
@@ -21,6 +24,9 @@ impl Lang {
             Lang::Ts => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Lang::Py => tree_sitter_python::LANGUAGE.into(),
+            Lang::Java => tree_sitter_java::LANGUAGE.into(),
+            Lang::Go => tree_sitter_go::LANGUAGE.into(),
+            Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
         }
     }
 }
@@ -38,6 +44,9 @@ pub fn lang_of(path: &str) -> Option<Lang> {
         "js" | "jsx" | "mjs" | "cjs" => Some(Lang::Js),
         "ts" | "mts" | "cts" => Some(Lang::Ts),
         "tsx" => Some(Lang::Tsx),
+        "java" => Some(Lang::Java),
+        "go" => Some(Lang::Go),
+        "rs" => Some(Lang::Rust),
         _ => None,
     }
 }
@@ -47,7 +56,16 @@ pub fn is_test_file(path: &str) -> bool {
     let Some(lang) = lang_of(path) else {
         return false;
     };
+    if lang == Lang::Rust {
+        return crate::extract_rust::is_test_file(path);
+    }
     let name = file_name(path);
+    if lang == Lang::Java {
+        return crate::extract_java::is_test_file(path);
+    }
+    if lang == Lang::Go {
+        return crate::extract_go::is_go_test_file(path);
+    }
     if lang.is_py() {
         let lower = name.to_ascii_lowercase();
         let stem = &lower[..lower.len() - 3];
@@ -75,6 +93,12 @@ pub fn is_test_file(path: &str) -> bool {
 pub fn tested_stem(path: &str) -> Option<String> {
     let name = file_name(path);
     let lang = lang_of(name)?;
+    if lang == Lang::Java {
+        return crate::extract_java::tested_stem(name);
+    }
+    if lang == Lang::Go {
+        return name.strip_suffix("_test.go").map(str::to_string);
+    }
     if lang.is_py() {
         let stem = name.strip_suffix(".py")?;
         if let Some(s) = stem.strip_prefix("test_") {
@@ -128,8 +152,14 @@ fn parse_with(lang: Lang, text: &str) -> Option<Parsed> {
 /// is forgiven: a real syntax error anywhere else still sets `error_line`, which
 /// then points at that error rather than at the blanked syntax.
 pub fn parse(lang: Lang, text: &str) -> Option<Parsed> {
+    // tree-sitter-python's scanner writes past its 1,024-byte state buffer on a very
+    // deep indent stack, which aborts the process. Never hand it such a file.
+    if lang.is_py() && too_many_indents(text) {
+        return None;
+    }
     let first = parse_with(lang, text)?;
-    if first.error_line.is_none() || lang.is_py() {
+    // The retries below fix JavaScript and TypeScript syntax only.
+    if first.error_line.is_none() || !matches!(lang, Lang::Js | Lang::Ts | Lang::Tsx) {
         return Some(first);
     }
     if lang == Lang::Js
@@ -144,6 +174,48 @@ pub fn parse(lang: Lang, text: &str) -> Option<Parsed> {
         return Some(third);
     }
     Some(first)
+}
+
+/// Python allows 100 indent levels. The scanner's state holds at most 383, so
+/// 300 distinct indent widths is past any real file and still below the limit.
+pub const MAX_INDENT_WIDTHS: usize = 300;
+
+/// Do lines of `text` start at more than `MAX_INDENT_WIDTHS` different widths?
+/// The indent stack is strictly increasing, so it cannot get deeper than the number
+/// of distinct widths. Widths are counted as the scanner counts them: a tab is 8, a
+/// form feed or carriage return resets, a backslash-newline carries on.
+pub fn too_many_indents(text: &str) -> bool {
+    let mut widths = std::collections::HashSet::new();
+    let mut bytes = text.bytes().peekable();
+    let (mut width, mut at_start) = (0u32, true);
+    while let Some(b) = bytes.next() {
+        if !at_start {
+            if b == b'\n' {
+                (width, at_start) = (0, true);
+            }
+            continue;
+        }
+        match b {
+            b' ' => width = width.saturating_add(1),
+            b'\t' => width = width.saturating_add(8),
+            b'\n' | b'\r' | b'\x0c' => width = 0,
+            b'\\' if matches!(bytes.peek(), Some(b'\n' | b'\r')) => {
+                if bytes.next() == Some(b'\r') {
+                    bytes.next_if_eq(&b'\n');
+                }
+            }
+            // A comment never opens a block.
+            b'#' => at_start = false,
+            _ => {
+                widths.insert(width);
+                if widths.len() > MAX_INDENT_WIDTHS {
+                    return true;
+                }
+                at_start = false;
+            }
+        }
+    }
+    false
 }
 
 /// `text` with syntax that tree-sitter-javascript 0.25 and tree-sitter-typescript
@@ -493,16 +565,27 @@ pub fn snippet(node: Node, src: &str) -> String {
 }
 
 pub fn snippet_str(s: &str) -> String {
+    // Words joined by one space. Reading stops at the 161st character: only 157 are shown,
+    // and a snippet per level of a deep tree must not cost the size of the tree each time.
     let mut out = String::new();
-    for word in s.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
+    let mut count = 0usize;
+    let mut gap = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            gap = true;
+            continue;
         }
-        out.push_str(word);
-    }
-    if out.chars().count() > 160 {
-        let cut: String = out.chars().take(157).collect();
-        return format!("{cut}...");
+        if gap && count > 0 {
+            out.push(' ');
+            count += 1;
+        }
+        gap = false;
+        out.push(c);
+        count += 1;
+        if count > 160 {
+            let cut: String = out.chars().take(157).collect();
+            return format!("{cut}...");
+        }
     }
     out
 }

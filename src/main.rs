@@ -59,7 +59,7 @@ With --agent, writes that agent's project file instead (same rules):
 #[command(
     name = "greenwash",
     version,
-    about = "Catch changes that weaken a test suite (Jest, Vitest, pytest, unittest).",
+    about = "Catch changes that weaken a test suite (Jest, Vitest, Mocha, node:test, pytest, unittest, Go, Rust, JUnit).",
     after_help = ROOT_HELP
 )]
 struct Cli {

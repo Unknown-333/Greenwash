@@ -1,5 +1,5 @@
 name: greenwash
-description: Fail a pull request that deletes, skips or loosens tests (Jest, Vitest, pytest, unittest). Deterministic, no LLM.
+description: Fail a pull request that deletes, skips or loosens tests (JavaScript, TypeScript, Python, Go, Rust, Java). Deterministic, no LLM.
 author: Unknown-333
 branding:
   icon: check-circle

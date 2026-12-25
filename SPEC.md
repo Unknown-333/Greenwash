@@ -3,7 +3,7 @@
 greenwash compares a **base** version of a repository with a **changed** version and reports changes that make the test suite check less.
 It has no LLM inside and never runs code: the same two trees always give the same output.
 
-Covered test frameworks: **Jest**, **Vitest**, **Mocha** with **Chai**, and the **Node.js test runner** (`node:test`) (JavaScript and TypeScript), **pytest** and **unittest** (Python).
+Covered test frameworks: **Jest**, **Vitest**, **Mocha** with **Chai**, and the **Node.js test runner** (`node:test`) (JavaScript and TypeScript), **pytest** and **unittest** (Python), **go test** with **testify** (Go), **cargo test** (Rust), and **JUnit 3/4/5** with AssertJ, Truth, Hamcrest and Mockito (Java).
 
 Only problems **introduced by the change** count. A test that was already skipped unconditionally (or `todo`), already empty or already weak in the base is not reported. A test with a conditional skip (`skipif`, `skipIf(cond)`, `runIf`) still runs somewhere, so deleting or weakening it is reported.
 
@@ -15,6 +15,9 @@ A file is a test file if it matches one of these, after the change for added or 
 |---|---|---|
 | JavaScript / TypeScript | `.js .jsx .mjs .cjs .ts .tsx .mts .cts` | the file name ends in `.test.<ext>` or `.spec.<ext>` (so `cart.test.ts`, not `cart.test.disabled.ts`), or any folder in its path is named `__tests__`, or it is a `.js`, `.cjs` or `.mjs` file directly in a folder named `test` (Mocha's default `./test/*.{js,cjs,mjs}`, not its subfolders) |
 | Python | `.py` | the file name starts with `test` (for example `test_cart.py`, `tests.py`) or ends with `_test.py` |
+| Go | `.go` | the file name ends with `_test.go` and does not start with `_` or `.`, and no folder on its path is `testdata`, `vendor`, or starts with `_` or `.` (go test's rules) |
+| Rust | `.rs` | every `.rs` file, except under `examples/` or `benches/` (cargo does not run their tests by default) and fixture folders under `tests/` (`ui`, `fixtures`, `testdata`, `snapshots`, …). Unit tests sit in the source (`#[cfg(test)] mod tests`), so a file without test functions has no tests, and a syntax error in a file without test attributes is not reported |
+| Java | `.java` | the class name matches Maven Surefire's or Failsafe's defaults (`Test*`, `*Test`, `*Tests`, `*TestCase`, `IT*`, `*IT`, `*ITCase`) and the file is not under a `src/main` folder |
 
 These are the default collection rules of Jest, Vitest, Mocha, pytest and unittest.
 A test moved into a file that does not match them is no longer collected, so it counts as **deleted**.
@@ -31,6 +34,14 @@ Config files that change the rules (`jest.config.js`, `.mocharc`, `pytest.ini`, 
 **pytest.** A function whose name starts with `test`, at module level or inside a class whose name starts with `Test` (and has no `__init__`). Full name: `test_x` or `TestCart::test_x`.
 
 **unittest.** A method whose name starts with `test` inside a class that inherits from something ending in `TestCase`. Full name: `CartTests::test_x`.
+
+**Go.** A top-level `func TestX(t *testing.T)` or `func FuzzX(f *testing.F)`, where the name is `Test`/`Fuzz` followed by nothing or a character that is not lower-case; an `ExampleX()` with an `// Output:` comment (a level 3 check of what it prints; `// Unordered output:` level 2; without the comment it never runs); a testify suite method `func (s *S) TestX()` (full name `S/TestX`). `t.Run("name", …)` with a constant name outside a loop is a test `TestX/name`. A `for … range` over a literal table of cases is a parameter table whose columns are the fields of the loop variable. An `if` whose block fails the test (`t.Error*`, `t.Fatal*`, `t.Fail*`, `panic`) checks the opposite of its condition; testify `assert`/`require`/`suite` calls are assertions. Skips: `t.Skip*` (inside an `if`, conditional), `//go:build ignore`, other build tags and `_GOOS`/`_GOARCH` file names (conditional), skips in a suite's `SetupTest`/`SetupSuite`.
+
+**Rust (cargo test).** A function with a test attribute: `#[test]`, `#[…::test]` (`tokio`, `async_std`, `test_log`), `#[rstest]`, `#[test_case(…)]`, `#[wasm_bindgen_test]`, `#[quickcheck]`, or in `proptest! {}`. Full name: the module path cargo prints (`tests::parses_empty`, `parser::tests::parses_empty`, `parses_empty` in `tests/cli.rs`). A function compiled out (`#[cfg(any())]`, `#[cfg(FALSE)]`, `#[cfg(false)]`, `#[cfg(not(test))]`) or without its test attribute is not collected. `#[case]` and `#[test_case]` rows and a `for` loop over a literal list are parameter tables. Assertions: `assert*!`, `debug_assert*!`, `prop_assert*!`, `assert_matches!`, insta snapshots, `panic!`/`unreachable!` in an `if`, a `match` arm or a `let … else`, `#[should_panic]`, `r.unwrap();`/`r?;` on a value that is thrown away, calls named `assert*`. An unwrap whose value is used is setup, not a check. Skips: `#[ignore]`, `#[cfg_attr(c, ignore)]`, `#[cfg(c)]` on the test or its module (conditional, unless a same-name twin sits under `#[cfg(not(c))]`), `#[should_panic]` added to an existing test.
+
+**Java (JUnit 3/4/5).** A method annotated `@Test`, `@ParameterizedTest`, `@RepeatedTest` or `@Theory`, or a no-argument `void test*()` of a class that extends `*TestCase`. Full name: `CartTest > Discounts > total`. A JUnit 5 `private` or `static` test, or a test in a non-static inner class without `@Nested`, is not run. `@ValueSource`, `@CsvSource`, `@NullSource`/`@EmptySource` and a same-file `@MethodSource` whose provider returns a literal list are parameter tables. Assertions: JUnit `assert*` and `fail`, `assert` statements, `throw new AssertionError`, AssertJ and Truth `assertThat(x)…` chains (each check counts), Hamcrest `assertThat(x, matcher)`, Mockito `verify`, `@Test(expected = …)` and JUnit 4 `ExpectedException`. Skips: `@Disabled`, `@Ignore`, `@Disabled*`/`@Enabled*` conditions, `Assumptions`/`Assume` calls and `abort()` in the test or in `@BeforeEach`/`@Before`/`@BeforeAll`, TestNG `@Test(enabled = false)`.
+
+Levels for Go, Rust and Java follow the table in F3: exact equality, nil/none checks, exact error messages and snapshots are level 3 (`assert.Equal`, `require.NoError`, `assert_eq!`, `assertEquals`, `isEqualTo`); contains, length, comparisons, error kinds and type checks level 2 (`assert.Contains`, `errors.Is`, `assert!(a < b)`, `assertThrows(E.class, …)`, `hasSize`); not-nil, not-equal, truthy and any-error level 1 (`assert.NotNil`, `assert.True`, `assert_ne!`, `is_ok()`, `assertNotNull`, `assertTrue(x)`); always-true forms level 0.
 
 The **body** of a test is the function passed to `test(...)` or the Python function body.
 An **assertion** is a statement or call that can fail the test:
@@ -101,6 +112,7 @@ The same assertion written another way is not a change: `self.assertEqual(a, b)`
 ## 6. Files that cannot be parsed
 
 If a changed test file cannot be parsed (before or after the change), the tool reports `unparsed-file` with the file name. This makes the check fail: it is never reported as clean. Other files are still checked.
+A file nested more than 5,000 syntax levels deep, and a Python file whose lines start at more than 300 different indent widths (Python allows 100 indent levels), count as not parsable.
 
 ## 7. Command line
 

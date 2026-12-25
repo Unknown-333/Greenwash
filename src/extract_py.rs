@@ -23,7 +23,13 @@ struct Py<'a, 't> {
     path: &'a str,
     helpers: HashMap<String, (Vec<String>, Node<'t>)>,
     assigns: HashMap<String, Node<'t>>,
+    /// For each test body (by node id), read once: per name, how often it is followed by
+    /// `(` and how often it occurs. A test with thousands of local functions asked for each.
+    body_names: std::cell::RefCell<HashMap<usize, NameCounts>>,
 }
+
+/// Per name: how often it is followed by `(`, and how often it occurs.
+type NameCounts = HashMap<String, (usize, usize)>;
 
 fn nospace(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
@@ -34,7 +40,7 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
     out.error_line = error_line;
     collect_comments(root, src, &mut out.comments);
 
-    let mut py = Py { src, path, helpers: HashMap::new(), assigns: HashMap::new() };
+    let mut py = Py { src, path, helpers: HashMap::new(), assigns: HashMap::new(), body_names: Default::default() };
     let top = named_children(root);
     let mut module_skip: Option<String> = None;
     let mut unittest_bases: HashSet<String> = HashSet::new();
@@ -963,8 +969,18 @@ impl<'a, 't> Py<'a, 't> {
                 let l = cond.child_by_field_name("left");
                 let r = cond.child_by_field_name("right");
                 if op == "and" {
+                    // `a and b and c ...` nests one level per term: take the terms left to
+                    // right with a loop, so the checks found so far are not copied once per level.
                     let mut v = Vec::new();
-                    for side in [l, r].into_iter().flatten() {
+                    let mut sides: Vec<Node> = [r, l].into_iter().flatten().collect();
+                    while let Some(side) = sides.pop() {
+                        let s = unparen(side);
+                        if s.kind() == "boolean_operator"
+                            && s.child_by_field_name("operator").is_some_and(|o| text(o, src) == "and")
+                        {
+                            sides.extend([s.child_by_field_name("right"), s.child_by_field_name("left")].into_iter().flatten());
+                            continue;
+                        }
                         v.extend(self.condition(side, at));
                     }
                     return v;
@@ -1387,10 +1403,20 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
     }
 
     fn call_count(&self, name: &str) -> usize {
-        let toks = self.py.toks(self.test_body);
-        let n = toks.windows(2).filter(|w| w[0] == name && w[1] == "(").count();
+        let mut cache = self.py.body_names.borrow_mut();
+        let names = cache.entry(self.test_body.id()).or_insert_with(|| {
+            let toks = self.py.toks(self.test_body);
+            let mut names = NameCounts::new();
+            for (i, t) in toks.iter().enumerate() {
+                let e = names.entry(t.clone()).or_default();
+                e.0 += usize::from(toks.get(i + 1).is_some_and(|x| x == "("));
+                e.1 += 1;
+            }
+            names
+        });
+        let (n, total) = names.get(name).copied().unwrap_or((0, 0));
         // The `def name(` itself is one of them.
-        n.saturating_sub(1) + toks.windows(1).filter(|w| w[0] == name).count().saturating_sub(n.max(1)).min(1)
+        n.saturating_sub(1) + total.saturating_sub(n.max(1)).min(1)
     }
 
     fn const_bool(&self, cond: Node) -> (bool, bool) {

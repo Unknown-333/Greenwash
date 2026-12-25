@@ -1,9 +1,9 @@
 [package]
 name = "greenwash"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Catches a coding agent that weakens tests to get a green build: deleted, skipped or loosened tests in Jest, Vitest, pytest and unittest. Deterministic, no LLM, with Claude Code hooks."
+description = "Catches a coding agent that weakens tests to get a green build: deleted, skipped or loosened tests in JavaScript, TypeScript, Python, Go, Rust and Java. Deterministic, no LLM, with hooks for Claude Code and other agents."
 license = "MIT"
 repository = "https://github.com/Unknown-333/Greenwash"
 homepage = "https://github.com/Unknown-333/Greenwash"
@@ -19,8 +19,11 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 similar = "3.3.0"
 tree-sitter = "0.27"
+tree-sitter-java = "0.23"
+tree-sitter-go = "0.25"
 tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 
 [dev-dependencies]
