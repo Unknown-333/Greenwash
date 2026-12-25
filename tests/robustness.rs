@@ -118,3 +118,18 @@ fn a_flat_syntax_error_node_is_read_in_linear_time() {
     let r = compare(&[("src/thing.test.ts", JS_ONE)], &[("src/thing.test.ts", &after)], BUDGET);
     assert!(rules(&r).contains(&"unparsed-file".to_string()), "{}", r.stdout);
 }
+
+/// Each local function asked how often the test calls it, and every ask tokenized the whole
+/// test body again. 3,000 of them took v0.2.0 150 s (JS) and 80 s (Python) in a debug build.
+#[test]
+fn thousands_of_local_functions_in_one_test() {
+    let js: String = (0..3000).map(|i| format!("  function f{i}() {{ expect(g({i})).toBe({i}); }}\n")).collect();
+    let js = format!("it('t', () => {{\n{js}  f0();\n}});\n");
+    let py: String = (0..3000).map(|i| format!("    def f{i}():\n        assert g({i}) == {i}\n")).collect();
+    let py = format!("def test_t():\n{py}    f0()\n");
+    let r = compare(&[("src/local.test.js", &js)], &[("src/local.test.js", &js.replace("it('t'", "it.skip('t'"))], BUDGET);
+    assert_eq!(rules(&r), vec!["disabled-test".to_string()], "{}", r.stdout);
+    let skipped = format!("import pytest\n\n\n@pytest.mark.skip\n{py}");
+    let r = compare(&[("tests/test_local.py", &py)], &[("tests/test_local.py", &skipped)], BUDGET);
+    assert_eq!(rules(&r), vec!["disabled-test".to_string()], "{}", r.stdout);
+}

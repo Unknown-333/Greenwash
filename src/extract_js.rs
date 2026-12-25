@@ -1,5 +1,6 @@
 //! Tests and assertions in Jest and Vitest files.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use tree_sitter::Node;
@@ -30,6 +31,9 @@ struct Js<'a, 't> {
     /// How often each name is used in the file, not counting its declaration.
     refs: HashMap<String, usize>,
     parents: Parents<'t>,
+    /// `references` of each test body (by node id), read once: a test with thousands of
+    /// local functions asked for each of them.
+    body_refs: RefCell<HashMap<usize, HashMap<String, usize>>>,
 }
 
 /// The parent of every node, read once per file. `Node::parent` walks down from the
@@ -78,14 +82,17 @@ type Flat<'t> = (String, Vec<String>, Option<Node<'t>>);
 pub fn extract(path: &str, src: &str, root: Node, lang: Lang, error_line: Option<usize>) -> FileTests {
     let mut out = FileTests::empty(path, lang);
     out.error_line = error_line;
-    let mut refs: HashMap<String, usize> = HashMap::new();
-    let toks = lang::tokens(root, src, lang);
-    for (i, t) in toks.iter().enumerate() {
-        if !declared_at(&toks, i) {
-            *refs.entry(t.clone()).or_default() += 1;
-        }
-    }
-    let mut js = Js { src, path, lang, helpers: HashMap::new(), consts: HashMap::new(), refs, parents: Parents::new(root) };
+    let refs = references(&lang::tokens(root, src, lang));
+    let mut js = Js {
+        src,
+        path,
+        lang,
+        helpers: HashMap::new(),
+        consts: HashMap::new(),
+        refs,
+        parents: Parents::new(root),
+        body_refs: RefCell::new(HashMap::new()),
+    };
     js.scan(root, &mut out);
     let top = Group { skip: frameworks::hook_skip(&js, root), ..Group::default() };
     js.visit(root, &top, &mut out);
@@ -97,9 +104,15 @@ fn declared_at(toks: &[String], i: usize) -> bool {
     i > 0 && matches!(toks[i - 1].as_str(), "function" | "const" | "let" | "var")
 }
 
-/// How often `name` is used in `toks`, not counting where it is declared.
-fn references(toks: &[String], name: &str) -> usize {
-    (0..toks.len()).filter(|&i| toks[i] == name && !declared_at(toks, i)).count()
+/// How often each name is used in `toks`, not counting where it is declared.
+fn references(toks: &[String]) -> HashMap<String, usize> {
+    let mut refs: HashMap<String, usize> = HashMap::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !declared_at(toks, i) {
+            *refs.entry(t.clone()).or_default() += 1;
+        }
+    }
+    refs
 }
 
 fn unparen(mut n: Node) -> Node {
@@ -1002,7 +1015,11 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         if name.is_empty() {
             return 1;
         }
-        references(&lang::tokens(self.test_body, self.src(), self.js.lang), name)
+        let mut cache = self.js.body_refs.borrow_mut();
+        let refs = cache
+            .entry(self.test_body.id())
+            .or_insert_with(|| references(&lang::tokens(self.test_body, self.src(), self.js.lang)));
+        refs.get(name).copied().unwrap_or(0)
     }
 
     /// `if (true) return;` ends the test as surely as a bare `return`.
