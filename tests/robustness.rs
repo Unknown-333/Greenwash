@@ -133,3 +133,15 @@ fn thousands_of_local_functions_in_one_test() {
     let r = compare(&[("tests/test_local.py", &py)], &[("tests/test_local.py", &skipped)], BUDGET);
     assert_eq!(rules(&r), vec!["disabled-test".to_string()], "{}", r.stdout);
 }
+
+/// `assert a and b and ...` gives one check per term, and each check copied the snippet of
+/// the whole statement (and the checks found so far) once per level: 4,000 terms of 400
+/// characters took v0.2.0 102 s in a debug build.
+#[test]
+fn a_long_and_chain_with_long_terms() {
+    let cond = (0..4000).map(|i| format!("v{}{i}", "x".repeat(400))).collect::<Vec<_>>().join(" and ");
+    let before = format!("def test_t():\n    assert {cond}\n");
+    let after = format!("def test_t():\n    assert {cond} or True\n");
+    let r = compare(&[("tests/test_and.py", &before)], &[("tests/test_and.py", &after)], BUDGET);
+    assert!(rules(&r).contains(&"weakened-assertion".to_string()), "{}", r.stdout);
+}

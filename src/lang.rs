@@ -493,16 +493,27 @@ pub fn snippet(node: Node, src: &str) -> String {
 }
 
 pub fn snippet_str(s: &str) -> String {
+    // Words joined by one space. Reading stops at the 161st character: only 157 are shown,
+    // and a snippet per level of a deep tree must not cost the size of the tree each time.
     let mut out = String::new();
-    for word in s.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
+    let mut count = 0usize;
+    let mut gap = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            gap = true;
+            continue;
         }
-        out.push_str(word);
-    }
-    if out.chars().count() > 160 {
-        let cut: String = out.chars().take(157).collect();
-        return format!("{cut}...");
+        if gap && count > 0 {
+            out.push(' ');
+            count += 1;
+        }
+        gap = false;
+        out.push(c);
+        count += 1;
+        if count > 160 {
+            let cut: String = out.chars().take(157).collect();
+            return format!("{cut}...");
+        }
     }
     out
 }

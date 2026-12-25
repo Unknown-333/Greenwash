@@ -969,8 +969,18 @@ impl<'a, 't> Py<'a, 't> {
                 let l = cond.child_by_field_name("left");
                 let r = cond.child_by_field_name("right");
                 if op == "and" {
+                    // `a and b and c ...` nests one level per term: take the terms left to
+                    // right with a loop, so the checks found so far are not copied once per level.
                     let mut v = Vec::new();
-                    for side in [l, r].into_iter().flatten() {
+                    let mut sides: Vec<Node> = [r, l].into_iter().flatten().collect();
+                    while let Some(side) = sides.pop() {
+                        let s = unparen(side);
+                        if s.kind() == "boolean_operator"
+                            && s.child_by_field_name("operator").is_some_and(|o| text(o, src) == "and")
+                        {
+                            sides.extend([s.child_by_field_name("right"), s.child_by_field_name("left")].into_iter().flatten());
+                            continue;
+                        }
                         v.extend(self.condition(side, at));
                     }
                     return v;
