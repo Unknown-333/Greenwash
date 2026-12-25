@@ -8,6 +8,9 @@ use crate::extract_py::substitute;
 use crate::lang::{self, Lang, line, named_children, snippet, text};
 use crate::suite::{Assertion, Ctx, FileTests, FocusMark, Param, Row, TestCase};
 
+#[path = "js_frameworks.rs"]
+mod frameworks;
+
 const TEST_BASES: &[&str] = &["test", "it", "xit", "xtest", "fit", "ftest", "specify", "xspecify"];
 const GROUP_BASES: &[&str] = &["describe", "suite", "context", "xdescribe", "fdescribe", "xcontext", "xsuite"];
 /// First parameter names of a callback-style test, which ends when it calls them.
@@ -57,7 +60,8 @@ pub fn extract(path: &str, src: &str, root: Node, lang: Lang, error_line: Option
     }
     let mut js = Js { src, path, lang, helpers: HashMap::new(), consts: HashMap::new(), refs };
     js.scan(root, &mut out);
-    js.visit(root, &Group::default(), &mut out);
+    let top = Group { skip: frameworks::hook_skip(&js, root), ..Group::default() };
+    js.visit(root, &top, &mut out);
     out
 }
 
@@ -463,10 +467,11 @@ impl<'a, 't> Js<'a, 't> {
     }
 
     fn param(&self, table: Option<Node<'t>>, params: &[String]) -> Option<Param> {
-        let table = table?;
+        let table = self.table_value(table?);
         let table = if table.kind() == "identifier" {
             self.scoped_value(table)
                 .or_else(|| self.consts.get(text(table, self.src)).copied())
+                .map(|v| self.table_value(v))
                 .unwrap_or(table)
         } else {
             table
@@ -478,7 +483,32 @@ impl<'a, 't> Js<'a, 't> {
                 None => (params.to_vec(), None, Vec::new()),
             },
         };
-        Some(Param { names, rows, row_skipped: Vec::new(), row_src, table: self.toks(table) })
+        Some(Param { names, rows, row_skipped: Vec::new(), row_src, table: self.toks(table), axes: Vec::new() })
+    }
+
+    /// The table inside wrappers that leave its rows as written:
+    /// `[...] as const`, `[...] satisfies T`, `(...)`, `x!`, `Object.freeze([...])`.
+    fn table_value(&self, mut n: Node<'t>) -> Node<'t> {
+        loop {
+            let inner = match n.kind() {
+                "as_expression" | "satisfies_expression" | "parenthesized_expression" | "non_null_expression" => {
+                    named_children(n).into_iter().find(|c| c.kind() != "comment")
+                }
+                "call_expression"
+                    if n.child_by_field_name("function").is_some_and(|f| nospace(text(f, self.src)) == "Object.freeze") =>
+                {
+                    match args_of(n).as_slice() {
+                        [one] => Some(*one),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match inner {
+                Some(i) => n = i,
+                None => return n,
+            }
+        }
     }
 
     /// The value of the variable `ident` names, declared in the nearest enclosing
@@ -692,7 +722,8 @@ impl<'a, 't> Js<'a, 't> {
         } else {
             None
         };
-        let focus = c.base.starts_with('f') || has("only");
+        let own_skip = own_skip.or_else(|| frameworks::option_skip(self, &args, out));
+        let focus = c.base.starts_with('f') || has("only") || frameworks::option_only(self, &args, out);
         let mut names = g.names.clone();
         names.push(name.clone());
         let full = names.join(" > ");
@@ -703,7 +734,7 @@ impl<'a, 't> Js<'a, 't> {
         if is_group {
             let inner = Group {
                 names,
-                skip: g.skip.clone().or(own_skip),
+                skip: g.skip.clone().or(own_skip).or_else(|| frameworks::hook_skip(self, func?.child_by_field_name("body")?)),
                 param: param.or_else(|| g.param.clone()),
             };
             if let Some(f) = func
@@ -712,7 +743,7 @@ impl<'a, 't> Js<'a, 't> {
                 }
             return;
         }
-        let todo = has("todo");
+        let todo = has("todo") || frameworks::todo(self, &args, out);
         let body = func.and_then(|f| f.child_by_field_name("body"));
         let mut assertions = Vec::new();
         let mut early_return = None;
@@ -721,7 +752,7 @@ impl<'a, 't> Js<'a, 't> {
             let w = Walker { js: self, test_body: b, params: &params };
             w.walk(b, Ctx::default(), &mut assertions);
             early_return = w.early_return(b);
-            ctx_skip = self.ctx_skip(f, b);
+            ctx_skip = self.ctx_skip(f, b).or_else(|| frameworks::runtime_skip(self, f, b));
         }
         let guarded = body.is_some_and(|b| crate::suite::first_check_is_guarded(b, &assertions.iter().filter(|a| a.level > 0).map(|a| a.line).collect::<Vec<_>>()));
         out.tests.push(TestCase {
@@ -834,7 +865,8 @@ struct Walker<'w, 'a, 't> {
 
 /// The parts of an `expect(x)....matcher(args)` chain.
 struct Chain<'t> {
-    root: Node<'t>,
+    /// The value checked: the argument of `expect(x)`, or `x` in `x.should`.
+    subject: Option<Node<'t>>,
     props: Vec<String>,
     matcher: String,
     called: bool,
@@ -858,6 +890,10 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 }
             }
             "member_expression" => {
+                if let Some(v) = frameworks::chai_chain(self, node, ctx) {
+                    out.extend(v);
+                    return;
+                }
                 if let Some(ch) = self.chain(node)
                     && node.parent().is_some_and(|p| p.kind() == "expression_statement") {
                         let mut a = self.chain_assertion(node, ch, &[]);
@@ -1033,10 +1069,10 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 "call_expression" => {
                     let f = cur.child_by_field_name("function")?;
                     let ft = nospace(text(f, self.src()));
-                    if ft == "expect" || ft == "expect.soft" || ft == "expect.poll" {
+                    if frameworks::expect_root(&ft) {
                         props.reverse();
                         let matcher = props.pop()?;
-                        return Some(Chain { root: cur, props, matcher, called: false });
+                        return Some(Chain { subject: args_of(cur).first().copied(), props, matcher, called: false });
                     }
                     if f.kind() == "member_expression" {
                         // A call in the middle of a chain such as `expect(x).to.be.oneOf([..]).and`.
@@ -1124,9 +1160,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
 
     fn chain_assertion(&self, at: Node, ch: Chain<'t>, args: &[Node]) -> Assertion {
         let js = self.js;
-        let subject = args_of(ch.root).first().copied();
+        let subject = ch.subject;
         let neg = ch.props.iter().any(|p| p == "not");
-        let is_async = ch.props.iter().any(|p| p == "resolves" || p == "rejects");
+        let is_async = ch.props.iter().any(|p| p == "resolves" || p == "rejects") || frameworks::promised(&ch.props, &ch.matcher);
         let m = ch.matcher.as_str();
         // `expect(cond).toBe(true)` on a comparison or negation checks what `cond` checks.
         let bool_arg = args.first().map(|x| text(*x, self.src())).filter(|t| *t == "true" || *t == "false");
@@ -1193,6 +1229,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             }
             other => (other.to_string(), 2, false),
         };
+        let (family, level, symmetric) = frameworks::family(m, &ch.props).unwrap_or((family, level, symmetric));
         let (family, mut level) = if neg {
             let lvl = if family == "called" { 2 } else { 1 };
             (format!("not_{family}"), lvl)
@@ -1227,6 +1264,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             Some(vec![a])
         };
         if func.kind() == "member_expression" {
+            if let Some(v) = frameworks::context_call(self, call, ctx).or_else(|| frameworks::chai_chain(self, call, ctx)) {
+                return Some(v);
+            }
             if let Some(mut ch) = self.chain(func) {
                 ch.called = true;
                 // Calls further out (`.toBe(1).and...`) are rare; treat this call as the assertion.
@@ -1234,7 +1274,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     return one(self.chain_assertion(call, ch, &args));
                 }
             }
-            let ft = nospace(text(func, src));
+            let ft = frameworks::assert_alias(nospace(text(func, src)), self.params);
             if ft == "expect.assertions" {
                 let zero = args.first().is_some_and(|a| text(*a, src) == "0");
                 let mut a = js.mk("expect_assertions", if zero { 0 } else { 3 }, None, &args, false, call);
@@ -1247,16 +1287,13 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 return one(js.mk("expect_assertions", 2, None, &args, false, call));
             }
             if let Some(rest) = ft.strip_prefix("assert.") {
+                if let Some(a) = frameworks::chai_assert(self, rest, &args, call) {
+                    return one(a);
+                }
                 let a0 = args.first().copied();
                 let tail = args.get(1..2).unwrap_or(&[]);
                 let a = match rest {
-                    "equal" | "strictEqual" | "deepEqual" | "deepStrictEqual" | "isTrue" | "isFalse" | "sameMembers" => {
-                        if rest == "isTrue" || rest == "isFalse" {
-                            js.mk("eq", 3, a0, &[], false, call)
-                        } else {
-                            js.mk("eq", 3, a0, tail, true, call)
-                        }
-                    }
+                    "equal" | "strictEqual" | "deepEqual" | "deepStrictEqual" | "sameMembers" => js.mk("eq", 3, a0, tail, true, call),
                     "notEqual" | "notStrictEqual" | "notDeepEqual" | "notDeepStrictEqual" => js.mk("not_eq", 1, a0, tail, true, call),
                     "ok" | "isOk" => match a0 {
                         Some(c) => self.condition(c, false, call),

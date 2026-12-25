@@ -789,10 +789,7 @@ impl<'a, 't> Py<'a, 't> {
     }
 
     fn parametrize(&self, decorators: &[Node<'t>]) -> (Option<Param>, usize) {
-        let mut names = Vec::new();
-        let mut table = Vec::new();
-        let mut rows: Option<Table> = None;
-        let mut count = 0;
+        let mut marks: Vec<Param> = Vec::new();
         let mut skips = 0;
         for d in decorators {
             let Some(expr) = named_children(*d).into_iter().next() else { continue };
@@ -825,47 +822,30 @@ impl<'a, 't> Py<'a, 't> {
             // Count every skip or xfail mark in the table, in any syntax: the old
             // `pytest.mark.skipif(...)(case)` and `pytest.param(..., marks=...)` alike.
             skips += t.matches("mark.skip").count() + t.matches("mark.xfail").count();
-            table.extend(self.toks(av));
-            if count == 0 {
-                rows = self.rows(av, these.len());
-            } else {
-                rows = None;
-            }
-            names.extend(these);
-            count += 1;
+            let rows = self.rows(av, these.len());
+            let (rows, row_skipped, row_src) = rows.map_or((None, Vec::new(), Vec::new()), |(r, s, l)| (Some(r), s, l));
+            marks.push(Param { names: these, rows, row_skipped, row_src, table: self.toks(av), axes: Vec::new() });
         }
-        if count == 0 {
-            return (None, 0);
+        if marks.len() <= 1 {
+            return (marks.pop(), skips);
         }
-        let (rows, row_skipped, row_src) = rows.map_or((None, Vec::new(), Vec::new()), |(r, s, l)| (Some(r), s, l));
-        (Some(Param { names, rows, row_skipped, row_src, table }), skips)
+        // Stacked marks run every combination of their values.
+        let names = marks.iter().flat_map(|m| m.names.clone()).collect();
+        let table = marks.iter().flat_map(|m| m.table.clone()).collect();
+        let (rows, row_skipped) = match combinations(&marks) {
+            Some((r, s)) => (Some(r), s),
+            None => (None, Vec::new()),
+        };
+        (Some(Param { names, rows, row_skipped, row_src: Vec::new(), table, axes: marks }), skips)
     }
 
     fn loop_param(&self, body: Node<'t>) -> Option<Param> {
+        // Every `for` loop that holds a check; the first one met is the table.
+        let mut loops = Vec::new();
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
-            if n.kind() == "for_statement" {
-                let block = n.child_by_field_name("body");
-                if block.is_some_and(|b| has_assertion_syntax(b, self.src)) {
-                    let left = n.child_by_field_name("left")?;
-                    let right = n.child_by_field_name("right")?;
-                    let mut names = Vec::new();
-                    let mut st = vec![left];
-                    while let Some(x) = st.pop() {
-                        if x.kind() == "identifier" {
-                            names.push(text(x, self.src).to_string());
-                        }
-                        let mut c = x.walk();
-                        for ch in x.children(&mut c) {
-                            st.push(ch);
-                        }
-                    }
-                    names.reverse();
-                    let table = self.resolve(right, Some(body));
-                    // The rows of a loop are not compared one by one: `row_src` stays empty.
-                    let (rows, row_skipped) = self.rows(table, names.len()).map_or((None, Vec::new()), |(r, s, _)| (Some(r), s));
-                    return Some(Param { names, rows, row_skipped, row_src: Vec::new(), table: self.toks(table) });
-                }
+            if n.kind() == "for_statement" && n.child_by_field_name("body").is_some_and(|b| has_assertion_syntax(b, self.src)) {
+                loops.push(n);
             }
             if matches!(n.kind(), "function_definition" | "class_definition") && n != body {
                 continue;
@@ -875,7 +855,43 @@ impl<'a, 't> Py<'a, 't> {
                 stack.push(ch);
             }
         }
-        None
+        let n = *loops.first()?;
+        let left = n.child_by_field_name("left")?;
+        let right = n.child_by_field_name("right")?;
+        let mut names = Vec::new();
+        let mut st = vec![left];
+        while let Some(x) = st.pop() {
+            if x.kind() == "identifier" {
+                names.push(text(x, self.src).to_string());
+            }
+            let mut c = x.walk();
+            for ch in x.children(&mut c) {
+                st.push(ch);
+            }
+        }
+        names.reverse();
+        let table = self.resolve(right, Some(body));
+        let (rows, row_skipped, row_src) = self.rows(table, names.len()).map_or((None, Vec::new(), Vec::new()), |(r, s, l)| (Some(r), s, l));
+        // The rows are compared one by one only for the one loop of the test, over a
+        // literal list written in the test or once at module level and never changed.
+        let row_src = if loops.len() == 1 && self.fixed_list(right, body) { row_src } else { Vec::new() };
+        Some(Param { names, rows, row_skipped, row_src, table: self.toks(table), axes: Vec::new() })
+    }
+
+    /// Is the iterable of a loop in the test `body` a literal list, or a name
+    /// assigned once (in the test, or else in the file) that no code changes?
+    fn fixed_list(&self, right: Node<'t>, body: Node<'t>) -> bool {
+        let r = unparen(right);
+        if matches!(r.kind(), "list" | "tuple" | "set") {
+            return true;
+        }
+        if r.kind() != "identifier" {
+            return false;
+        }
+        let name = text(r, self.src);
+        let in_test = squeeze(text(body, self.src));
+        let scope = if assignments(&in_test, name) > 0 { in_test } else { squeeze(self.src) };
+        assignments(&scope, name) == 1 && !mutated(&scope, name)
     }
 
     /// Build an assertion. For symmetric checks the literal side becomes `expected`.
@@ -1662,6 +1678,60 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             }
         }
     }
+}
+
+/// Every combination of the rows of stacked `parametrize` marks, as rows of their
+/// names joined in order, and whether each is marked skip or xfail (one of its
+/// parts is). `None` when a mark's table is not a literal or there are too many.
+fn combinations(marks: &[Param]) -> Option<(Vec<Row>, Vec<bool>)> {
+    const MAX: usize = 256;
+    let mut out: Vec<(Vec<Vec<String>>, bool)> = vec![(Vec::new(), false)];
+    for m in marks {
+        let rows = m.rows.as_ref()?;
+        let mut next = Vec::new();
+        for (vals, skip) in &out {
+            for (i, r) in rows.iter().enumerate() {
+                let Row::Positional(v) = r else { return None };
+                if v.len() != m.names.len() || next.len() >= MAX {
+                    return None;
+                }
+                let mut joined = vals.clone();
+                joined.extend(v.iter().cloned());
+                next.push((joined, *skip || m.row_skipped.get(i).copied().unwrap_or(false)));
+            }
+        }
+        out = next;
+    }
+    let skipped = out.iter().map(|(_, s)| *s).collect();
+    Some((out.into_iter().map(|(v, _)| Row::Positional(v)).collect(), skipped))
+}
+
+/// Source text without spaces and tabs; line breaks are kept.
+fn squeeze(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, ' ' | '\t' | '\r')).collect()
+}
+
+/// `name = ...` assignments in `squeeze`d source text (not `==`, and not a
+/// keyword argument or attribute of the same name).
+fn assignments(flat: &str, name: &str) -> usize {
+    let b = flat.as_bytes();
+    let pat = format!("{name}=");
+    flat.match_indices(&pat)
+        .filter(|(i, _)| {
+            let before = if *i == 0 { b'\n' } else { b[i - 1] };
+            let after = b.get(i + pat.len()).copied().unwrap_or(b' ');
+            !(before.is_ascii_alphanumeric() || matches!(before, b'_' | b'.' | b'(' | b',' | b'=' | b'!' | b'<' | b'>'))
+                && after != b'='
+        })
+        .count()
+}
+
+/// Does `squeeze`d source text change the list `name` in place (or index it)?
+fn mutated(flat: &str, name: &str) -> bool {
+    [".append(", ".extend(", ".insert(", ".remove(", ".pop(", ".clear(", ".add(", ".update(", ".discard(", ".sort(", ".reverse(", "+=", "-=", "|=", "*=", "["]
+        .iter()
+        .any(|m| flat.contains(&format!("{name}{m}")))
+        || flat.contains(&format!("del{name}"))
 }
 
 pub fn substitute(toks: &[String], binds: &[(String, Vec<String>)]) -> Vec<String> {

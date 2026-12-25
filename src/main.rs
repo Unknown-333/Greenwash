@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 use greenwash::model::{Item, Report};
-use greenwash::{analyze, fixture, git::Repo, hooks, report};
+use greenwash::{agents, analyze, config, fixture, git::Repo, hooks, report};
 
 const ROOT_HELP: &str = "\
 Examples:
@@ -14,6 +14,7 @@ Examples:
   greenwash check --base main         everything since main
   greenwash check --base A --head B   two commits
   greenwash init                      add the Claude Code hooks to this project
+  greenwash init --agent cursor       add the hooks for another agent (see init --help)
 
 Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.
 Rules and details: https://github.com/Unknown-333/Greenwash";
@@ -44,7 +45,15 @@ Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.";
 const INIT_HELP: &str = "\
 Writes .claude/settings.json at the git root (never the user-wide file), keeps existing
 hooks, saves a backup before changing the file, and changes nothing when run again.
-Run it inside the git checkout of your project.";
+Run it inside the git checkout of your project.
+
+With --agent, writes that agent's project file instead (same rules):
+  claude   .claude/settings.json          SessionStart, Stop
+  codex    .codex/hooks.json              SessionStart, Stop
+  copilot  .github/hooks/greenwash.json   sessionStart, agentStop
+  cursor   .cursor/hooks.json             sessionStart, stop
+  devin    .devin/hooks.v1.json           SessionStart, Stop (Devin CLI, Devin Desktop / Windsurf)
+  gemini   .gemini/settings.json          SessionStart, AfterAgent";
 
 #[derive(Parser)]
 #[command(
@@ -67,6 +76,10 @@ enum Format {
     Json,
     /// GitHub Actions annotations (`::error file=...`) followed by the text report.
     Github,
+    /// SARIF 2.1.0, for GitHub code scanning (upload-sarif) and other SARIF tools.
+    Sarif,
+    /// Markdown, for a GitHub job summary or a pull request comment.
+    Markdown,
 }
 
 #[derive(Subcommand)]
@@ -86,6 +99,9 @@ enum Cmd {
         /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
+        /// Also append the Markdown report to this file, for example "$GITHUB_STEP_SUMMARY".
+        #[arg(long, value_name = "FILE")]
+        summary: Option<PathBuf>,
     },
     /// Compare two folders laid out like a repository, without git.
     #[command(after_help = COMPARE_HELP)]
@@ -97,41 +113,105 @@ enum Cmd {
         /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
+        /// Also append the Markdown report to this file, for example "$GITHUB_STEP_SUMMARY".
+        #[arg(long, value_name = "FILE")]
+        summary: Option<PathBuf>,
     },
-    /// Add the SessionStart and Stop hooks to this project's .claude/settings.json.
+    /// Add the SessionStart and Stop hooks to this project's .claude/settings.json (or another agent's file with --agent).
     #[command(after_help = INIT_HELP)]
     Init {
-        /// Command Claude Code should run (default: greenwash, found on PATH). Use a full path if
+        /// Command the agent should run (default: greenwash, found on PATH). Use a full path if
         /// greenwash is not on PATH. With an existing setup, this updates the hooks in place.
         #[arg(long)]
         command: Option<String>,
+        /// The coding agent to set up.
+        #[arg(long, value_enum, default_value_t = AgentArg::Claude)]
+        agent: AgentArg,
     },
-    /// Claude Code hook entry points (set up by `greenwash init`). They read the hook JSON on stdin.
+    /// Hook entry points for coding agents (set up by `greenwash init`). They read the hook JSON on stdin.
     Hook {
         #[command(subcommand)]
         which: HookCmd,
+        /// The agent that runs the hook: it decides the input and output format.
+        #[arg(long, global = true, value_enum, default_value_t = AgentArg::Claude)]
+        agent: AgentArg,
     },
     /// Score a fixture set (folders with before/, after/ and expected.json).
     #[command(hide = true)]
     Fixtures { dir: PathBuf },
 }
 
+#[derive(Clone, Copy, ValueEnum, Default)]
+enum AgentArg {
+    /// Claude Code
+    #[default]
+    Claude,
+    /// OpenAI Codex CLI
+    Codex,
+    /// GitHub Copilot CLI and cloud agent
+    Copilot,
+    /// Cursor
+    Cursor,
+    /// Devin CLI and Devin Desktop (formerly Windsurf)
+    Devin,
+    /// Google Gemini CLI
+    Gemini,
+}
+
+impl AgentArg {
+    /// `None` for Claude Code, whose hooks live in `hooks`.
+    fn other(self) -> Option<agents::Agent> {
+        match self {
+            AgentArg::Claude => None,
+            AgentArg::Codex => Some(agents::Agent::Codex),
+            AgentArg::Copilot => Some(agents::Agent::Copilot),
+            AgentArg::Cursor => Some(agents::Agent::Cursor),
+            AgentArg::Devin => Some(agents::Agent::Devin),
+            AgentArg::Gemini => Some(agents::Agent::Gemini),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum HookCmd {
     /// Save the current commit as this session's base.
     SessionStart,
-    /// Check the session's changes; exit 2 blocks the agent once.
+    /// Check the session's changes; send the agent back once per new finding (Claude Code: exit 2).
     Stop,
 }
 
 fn read_hook_input() -> anyhow::Result<serde_json::Value> {
+    read_hook_input_from("Claude Code")
+}
+
+fn read_hook_input_from(sender: &str) -> anyhow::Result<serde_json::Value> {
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s)?;
     let s = s.trim_start_matches('\u{feff}');
     if s.trim().is_empty() {
-        anyhow::bail!("no hook JSON on stdin (Claude Code sends it; to run a hook by hand, pipe the JSON in)");
+        anyhow::bail!("no hook JSON on stdin ({sender} sends it; to run a hook by hand, pipe the JSON in)");
     }
     serde_json::from_str(s).context("the hook input on stdin is not valid JSON")
+}
+
+/// Hooks of agents other than Claude Code: every reply is already in the agent's own format,
+/// errors included, and never blocks on an error.
+fn run_agent_hook(agent: agents::Agent, which: &HookCmd) -> u8 {
+    let reply = match read_hook_input_from(agent.title()) {
+        Err(e) => agent.error(&e),
+        Ok(input) => match which {
+            HookCmd::SessionStart => agents::session_start(agent, &input),
+            HookCmd::Stop => agents::stop(agent, &input),
+        },
+    };
+    if !reply.stdout.is_empty() {
+        print!("{}", reply.stdout);
+        let _ = std::io::stdout().flush();
+    }
+    if !reply.stderr.is_empty() {
+        eprint!("{}", reply.stderr);
+    }
+    reply.code
 }
 
 fn run_hook(which: &HookCmd) -> u8 {
@@ -169,14 +249,27 @@ fn run_hook(which: &HookCmd) -> u8 {
     }
 }
 
-fn emit(rep: &Report, base: &str, format: Format) -> u8 {
+/// Print the report in `format`, and append the Markdown report to `summary` when given
+/// (written first, so a summary that cannot be written is a tool error before any output).
+fn emit(rep: &Report, base: &str, format: Format, summary: Option<&Path>) -> anyhow::Result<u8> {
+    if let Some(path) = summary {
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            // A blank line keeps the report apart from what an earlier step wrote.
+            let gap = if f.metadata()?.len() > 0 { "\n" } else { "" };
+            f.write_all(format!("{gap}{}", report::markdown(rep, base)).as_bytes())
+        };
+        write().with_context(|| format!("cannot write the summary to {}", path.display()))?;
+    }
     let out = match format {
         Format::Text => report::text(rep, base),
         Format::Json => report::json(rep, base),
         Format::Github => report::github(rep, base),
+        Format::Sarif => report::sarif(rep),
+        Format::Markdown => report::markdown(rep, base),
     };
     print!("{out}");
-    if rep.findings.is_empty() { 0 } else { 1 }
+    Ok(if rep.findings.is_empty() { 0 } else { 1 })
 }
 
 /// Keep only the findings and warnings of `rep` that `other` also reports. The old text is not
@@ -190,7 +283,7 @@ fn keep_shared(rep: &mut Report, other: &Report) {
 
 fn run(cli: Cli) -> anyhow::Result<u8> {
     match cli.cmd {
-        Cmd::Check { base, head, staged, format } => {
+        Cmd::Check { base, head, staged, format, summary } => {
             let repo = Repo::discover(&std::env::current_dir()?).map_err(|e| {
                 anyhow!("{e:#}\n  `greenwash check` needs git on PATH and must run inside a git checkout; to compare two folders, use `greenwash compare <before> <after>`")
             })?;
@@ -201,7 +294,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                 Some(h) => Some(repo.resolve(&h).map_err(|e| anyhow!("{e:#}\n  --head must be a commit, branch or tag in this repository"))?),
                 None => None,
             };
-            let sets = if staged { vec![repo.staged_changeset(&base_id)?] } else { repo.changesets(&base_id, head_id.as_deref())? };
+            let mut sets = if staged { vec![repo.staged_changeset(&base_id)?] } else { repo.changesets(&base_id, head_id.as_deref())? };
+            config::load(&repo, &base_id)?.apply_all(&mut sets);
             let mut rep = analyze::analyze_all(&sets);
             // A merge in progress: what the other branch brings in was checked on that branch,
             // so keep only what the new state weakens compared with every parent.
@@ -211,20 +305,28 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                     keep_shared(&mut rep, &analyze::analyze_all(&sets));
                 }
             }
-            Ok(emit(&rep, &base_id, format))
+            emit(&rep, &base_id, format, summary.as_deref())
         }
-        Cmd::Compare { before, after, format } => {
+        Cmd::Compare { before, after, format, summary } => {
             // load_dirs names each missing folder or file itself.
-            let cs = fixture::load_dirs(&before, &after).context("compare takes two folders")?;
+            let mut cs = fixture::load_dirs(&before, &after).context("compare takes two folders")?;
+            config::load_dir(&before)?.apply(&mut cs);
             let rep = analyze::analyze(&cs);
-            Ok(emit(&rep, "(folders)", format))
+            emit(&rep, "(folders)", format, summary.as_deref())
         }
-        Cmd::Init { command } => {
-            let msg = hooks::init(&std::env::current_dir()?, command)?;
+        Cmd::Init { command, agent } => {
+            let dir = std::env::current_dir()?;
+            let msg = match agent.other() {
+                None => hooks::init(&dir, command)?,
+                Some(a) => agents::init(a, &dir, command)?,
+            };
             print!("{msg}");
             Ok(0)
         }
-        Cmd::Hook { which } => Ok(run_hook(&which)),
+        Cmd::Hook { which, agent } => Ok(match agent.other() {
+            None => run_hook(&which),
+            Some(a) => run_agent_hook(a, &which),
+        }),
         Cmd::Fixtures { dir } => {
             let set = fixture::run_set(&dir)?;
             print!("{}", set.summary());

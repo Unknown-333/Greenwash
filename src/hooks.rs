@@ -53,7 +53,7 @@ fn safe_id(id: &str) -> String {
 /// Find the repository from `CLAUDE_PROJECT_DIR` (the folder the session started in; it does
 /// not follow `cd`), then the input `cwd` (which does), then the process cwd. The first one
 /// inside a git repository wins.
-fn discover(input: &Value) -> Result<Repo> {
+pub(crate) fn discover(input: &Value) -> Result<Repo> {
     let project = std::env::var_os("CLAUDE_PROJECT_DIR").filter(|s| !s.is_empty()).map(PathBuf::from);
     let cwd = input.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from);
     let own = std::env::current_dir().ok();
@@ -90,7 +90,7 @@ pub fn state_path(repo: &Repo, id: &str) -> Result<PathBuf> {
     Ok(common.join("greenwash").join("sessions").join(format!("{}.json", safe_id(id))))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", shown(dir)))?;
     }
@@ -124,7 +124,7 @@ fn save_state(path: &Path, st: &SessionState) -> Result<()> {
     write_atomic(path, (serde_json::to_string_pretty(st)? + "\n").as_bytes())
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -231,7 +231,13 @@ pub fn stop(input: &Value) -> Result<StopOutcome> {
     };
     // Working tree, index and HEAD: a cheat that is committed or staged and then
     // undone only on disk is still what CI runs.
-    let sets = repo.changesets(&base, None)?;
+    let mut sets = repo.changesets(&base, None)?;
+    // Ignores come from the session base, so the session cannot loosen its own check. A broken
+    // config must not turn the check off: check every file and say why.
+    match crate::config::load(&repo, &base) {
+        Ok(cfg) => cfg.apply_all(&mut sets),
+        Err(e) => notes.push(format!("{e:#}; every test file was checked")),
+    }
     let rep = analyze_all(&sets);
     let note: String = notes.iter().map(|n| format!("({n}.)\n")).collect();
     if rep.findings.is_empty() {
@@ -344,7 +350,7 @@ fn runs_bare_name(v: &Value) -> bool {
     })
 }
 
-fn on_path(name: &str) -> bool {
+pub(crate) fn on_path(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else { return false };
     std::env::split_paths(&path).any(|d| {
         d.join(name).is_file() || d.join(format!("{name}.exe")).is_file()
@@ -353,7 +359,7 @@ fn on_path(name: &str) -> bool {
 
 /// A path for messages. git gives the root with `/` on Windows and `join` adds `\`, so show
 /// one kind of separator.
-fn shown(p: &Path) -> String {
+pub(crate) fn shown(p: &Path) -> String {
     let s = p.display().to_string();
     if cfg!(windows) { s.replace('/', "\\") } else { s }
 }

@@ -9,6 +9,7 @@ on:
     branches: [main, dev]
     paths: [action.yml, install.sh, src/**, .github/workflows/action-test.yml]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
     paths: [action.yml, install.sh, src/**, .github/workflows/action-test.yml]
   workflow_dispatch:
     inputs:
@@ -73,6 +74,7 @@ jobs:
           working-directory: ${{ env.SAMPLE }}
           base: HEAD~1
           version: ${{ env.VERSION }}
+          allow-label: ""
       - name: Expect the failure
         shell: bash
         run: |
@@ -90,6 +92,47 @@ jobs:
       - name: Expect findings without failure
         shell: bash
         run: test "${{ steps.soft.outputs.exit-code }}" = 1
+      # Passes only on a pull request labeled action-test-allow; fails otherwise.
+      - name: Label path
+        id: labeled
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+          version: ${{ env.VERSION }}
+          allow-label: action-test-allow
+      - name: Expect the label result
+        shell: bash
+        env:
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'action-test-allow') }}
+          OUTCOME: ${{ steps.labeled.outcome }}
+          CODE: ${{ steps.labeled.outputs.exit-code }}
+        run: |
+          echo "label=$HAS_LABEL outcome=$OUTCOME exit=$CODE"
+          test "$CODE" = 1
+          if [ "$HAS_LABEL" = true ]; then test "$OUTCOME" = success; else test "$OUTCOME" = failure; fi
+      - name: Ignored paths are not checked
+        shell: bash
+        run: |
+          set -e
+          cd "$SAMPLE"
+          mkdir -p vendor/tests
+          printf 'ignore = ["vendor/**"]\n' > .greenwash.toml
+          cp tests/test_cart.py vendor/tests/test_cart.py
+          git add -A && git commit -qm "vendor copy and config"
+          printf 'def test_total():\n    assert True\n' > vendor/tests/test_cart.py
+          git commit -qam "weaken the vendor copy"
+      - name: Ignored change passes
+        id: ignored
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+          version: ${{ env.VERSION }}
+      - name: Expect a clean result
+        shell: bash
+        run: test "${{ steps.ignored.outputs.exit-code }}" = 0
 
   install-script:
     strategy:

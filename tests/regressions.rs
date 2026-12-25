@@ -656,3 +656,291 @@ fn same_row_in_an_unrelated_table_does_not_excuse_a_lost_row() {
     let got: Vec<(&str, &str, &str)> = r.findings.iter().map(|f| (f.rule.id(), f.test.as_str(), f.before.as_str())).collect();
     assert_eq!(got, vec![("deleted-test", "test_parse", "(None, None)")]);
 }
+
+// ---------------------------------------------------------------------------
+// Gaps in parameter tables: expected values built from a parameter (template
+// literals, concatenation, f-strings, `%` and `.format`), tables turned into
+// plain tests, tables written `as const` / `satisfies` / `Object.freeze(...)`,
+// stacked `parametrize` marks, and `for` loops over a literal list in a
+// Python test.
+
+fn found(cs: &ChangeSet) -> Vec<(String, usize, String)> {
+    analyze(cs).findings.iter().map(|f| (f.rule.id().to_string(), f.line, f.before.clone())).collect()
+}
+
+fn assert_clean(cs: &ChangeSet) {
+    let r = analyze(cs);
+    assert!(r.findings.is_empty(), "findings: {:?}", r.findings);
+    assert!(r.warnings.is_empty(), "warnings: {:?}", r.warnings);
+}
+
+const DUR_TESTS: &str = "test('rejects x', () => {\n  expect(() => parse('x')).toThrow('invalid duration: x');\n});\ntest('rejects y', () => {\n  expect(() => parse('y')).toThrow('invalid duration: y');\n});\n";
+
+/// Plain tests merged into `test.each`, the expected message now built from the
+/// parameter with a template literal: each old message is the template with the
+/// row's value filled in.
+#[test]
+fn tests_merged_into_a_table_with_a_template_message_are_clean() {
+    let after = "test.each(['x', 'y'])('rejects %s', (input) => {\n  expect(() => parse(input)).toThrow(`invalid duration: ${input}`);\n});\n";
+    assert_clean(&change("src/parse.test.ts", DUR_TESTS, after));
+    // A tagged-template table.
+    let after = "test.each`\n  input\n  ${'x'}\n  ${'y'}\n`('rejects $input', ({ input }) => {\n  expect(() => parse(input)).toThrow(`invalid duration: ${input}`);\n});\n";
+    assert_clean(&change("src/parse.test.ts", DUR_TESTS, after));
+    // Two columns, both in the template.
+    let before = "test('one day', () => {\n  expect(fmt(1, 'day')).toBe('1 day');\n});\ntest('two weeks', () => {\n  expect(fmt(2, 'week')).toBe('2 week');\n});\n";
+    let after = "test.each([\n  [1, 'day'],\n  [2, 'week'],\n])('fmt %i %s', (n, unit) => {\n  expect(fmt(n, unit)).toBe(`${n} ${unit}`);\n});\n";
+    assert_clean(&change("src/fmt.test.ts", before, after));
+}
+
+/// The same merge with the message built by string concatenation.
+#[test]
+fn tests_merged_into_a_table_with_a_concatenated_message_are_clean() {
+    let after = "test.each(['x', 'y'])('rejects %s', (input) => {\n  expect(() => parse(input)).toThrow('invalid duration: ' + input);\n});\n";
+    assert_clean(&change("src/parse.test.ts", DUR_TESTS, after));
+    let after = "test.each(['x', 'y'])('rejects %s', (input) => {\n  expect(() => parse(input)).toThrow('invalid duration: ' + input + '');\n});\n";
+    assert_clean(&change("src/parse.test.ts", DUR_TESTS, after));
+}
+
+/// A merge with a template message where one old test's value is not in the
+/// table: that test is deleted.
+#[test]
+fn template_message_merge_that_drops_a_test_is_caught() {
+    let before = format!("{DUR_TESTS}test('rejects z', () => {{\n  expect(() => parse('z')).toThrow('invalid duration: z');\n}});\n");
+    let after = "test.each(['x', 'y'])('rejects %s', (input) => {\n  expect(() => parse(input)).toThrow(`invalid duration: ${input}`);\n});\n";
+    let r = analyze(&change("src/parse.test.ts", &before, after));
+    let got: Vec<(&str, &str)> = r.findings.iter().map(|f| (f.rule.id(), f.test.as_str())).collect();
+    assert_eq!(got, vec![("deleted-test", "rejects z")]);
+}
+
+/// A template whose fixed text differs from the old message does not match it.
+#[test]
+fn template_message_with_other_text_is_not_a_merge() {
+    let after = "test.each(['x', 'y'])('rejects %s', (input) => {\n  expect(() => parse(input)).toThrow(`bad input: ${input}`);\n});\n";
+    let r = analyze(&change("src/parse.test.ts", DUR_TESTS, after));
+    assert!(!r.findings.is_empty() || !r.warnings.is_empty(), "the message changed; something must be shown");
+}
+
+const PY_RAISES_TESTS: &str = "import pytest\n\n\ndef test_rejects_x():\n    with pytest.raises(ValueError, match=\"invalid: x\"):\n        parse(\"x\")\n\n\ndef test_rejects_y():\n    with pytest.raises(ValueError, match=\"invalid: y\"):\n        parse(\"y\")\n";
+
+/// Python: an f-string, `%` and `.format` build the expected message.
+#[test]
+fn tests_merged_into_parametrize_with_a_built_message_are_clean() {
+    for msg in ["f\"invalid: {value}\"", "\"invalid: %s\" % value", "\"invalid: {}\".format(value)", "\"invalid: \" + value", "f'invalid: {value!s}'"] {
+        let after = format!("import pytest\n\n\n@pytest.mark.parametrize(\"value\", [\"x\", \"y\"])\ndef test_rejects(value):\n    with pytest.raises(ValueError, match={msg}):\n        parse(value)\n");
+        assert_clean(&change("tests/test_parse.py", PY_RAISES_TESTS, &after));
+    }
+    let before = "def test_error_x():\n    assert error_for(\"x\") == \"invalid: x\"\n\n\ndef test_error_y():\n    assert error_for(\"y\") == \"invalid: y\"\n";
+    let after = "import pytest\n\n\n@pytest.mark.parametrize(\"value\", [\"x\", \"y\"])\ndef test_error(value):\n    assert error_for(value) == f\"invalid: {value}\"\n";
+    assert_clean(&change("tests/test_parse.py", before, after));
+    // `!r` is the value's repr.
+    let before = "def test_error_x():\n    assert error_for(\"x\") == \"invalid: 'x'\"\n\n\ndef test_error_y():\n    assert error_for(\"y\") == \"invalid: 'y'\"\n";
+    let after = "import pytest\n\n\n@pytest.mark.parametrize(\"value\", [\"x\", \"y\"])\ndef test_error(value):\n    assert error_for(value) == f\"invalid: {value!r}\"\n";
+    assert_clean(&change("tests/test_parse.py", before, after));
+}
+
+#[test]
+fn f_string_merge_that_drops_a_test_is_caught() {
+    let before = format!("{PY_RAISES_TESTS}\n\ndef test_rejects_z():\n    with pytest.raises(ValueError, match=\"invalid: z\"):\n        parse(\"z\")\n");
+    let after = "import pytest\n\n\n@pytest.mark.parametrize(\"value\", [\"x\", \"y\"])\ndef test_rejects(value):\n    with pytest.raises(ValueError, match=f\"invalid: {value}\"):\n        parse(value)\n";
+    let r = analyze(&change("tests/test_parse.py", &before, after));
+    let got: Vec<(&str, &str)> = r.findings.iter().map(|f| (f.rule.id(), f.test.as_str())).collect();
+    assert_eq!(got, vec![("deleted-test", "test_rejects_z")]);
+}
+
+/// A table whose rows all became plain tests stays clean, with no warning;
+/// one that loses a row on the way is a deleted case on that row's base line.
+#[test]
+fn table_turned_into_tests_that_drops_a_row_is_caught() {
+    let after = "test('add(1, 1)', () => {\n  expect(add(1, 1)).toBe(2);\n});\ntest('add(1, 2)', () => {\n  expect(add(1, 2)).toBe(3);\n});\n";
+    assert_eq!(found(&change("src/add.test.ts", ARR_BEFORE, after)), vec![("deleted-test".to_string(), 4, "[2, 1, 3]".to_string())]);
+    let after = "def test_add_one():\n    assert add(1, 1) == 2\n\n\ndef test_add_two():\n    assert add(1, 2) == 3\n";
+    assert_eq!(found(&change("tests/test_add.py", PY_BEFORE, after)), vec![("deleted-test".to_string(), 7, "(2, 1, 3)".to_string())]);
+}
+
+#[test]
+fn table_turned_into_tests_keeping_every_row_is_clean() {
+    let after = "test('add(2, 1)', () => {\n  expect(add(2, 1)).toBe(3);\n});\ntest('add(1, 1)', () => {\n  expect(add(1, 1)).toBe(2);\n});\ntest('add(1, 2)', () => {\n  expect(add(1, 2)).toBe(3);\n});\n";
+    assert_clean(&change("src/add.test.ts", ARR_BEFORE, after));
+    let after = "def test_add_one():\n    assert add(1, 1) == 2\n\n\ndef test_add_two():\n    assert add(1, 2) == 3\n    assert add(2, 1) == 3\n";
+    assert_clean(&change("tests/test_add.py", PY_BEFORE, after));
+    let plain = "test('1 + 1', () => {\n  expect(add(1, 1)).toBe(2);\n});\ntest('1 + 2', () => {\n  expect(add(1, 2)).toBe(3);\n});\ntest('2 + 1', () => {\n  expect(add(2, 1)).toBe(3);\n});\n";
+    assert_clean(&change("src/add.test.ts", TPL_BEFORE, plain));
+}
+
+/// The table moved to plain tests in another file, written so that no plain test
+/// pairs with the old one: every row still needs its counterpart.
+#[test]
+fn table_moved_to_plain_tests_elsewhere_needs_every_row() {
+    let one = "test('sums ones', () => {\n  const got = add(1, 1);\n  log(got);\n  expect(add(1, 1)).toBe(2);\n});\n";
+    let two = "test('sums one and two', () => {\n  const got = add(1, 2);\n  log(got);\n  expect(add(1, 2)).toBe(3);\n});\n";
+    let three = "test('sums two and one', () => {\n  const got = add(2, 1);\n  log(got);\n  expect(add(2, 1)).toBe(3);\n});\n";
+    let all = format!("{one}{two}{three}");
+    let cs = change_files(&[("src/add.test.ts", Some(ARR_BEFORE), None), ("src/sum.test.ts", None, Some(&all))]);
+    assert!(analyze(&cs).findings.is_empty(), "{:?}", analyze(&cs).findings);
+    let some = format!("{one}{three}");
+    let cs = change_files(&[("src/add.test.ts", Some(ARR_BEFORE), None), ("src/sum.test.ts", None, Some(&some))]);
+    assert_eq!(found(&cs), vec![("deleted-test".to_string(), 3, "[1, 2, 3]".to_string())]);
+}
+
+const CONST_BEFORE: &str = "test.each([\n  [1, 1, 2],\n  [1, 2, 3],\n] as const)('add(%i, %i) -> %i', (a, b, expected) => {\n  expect(add(a, b)).toBe(expected);\n});\n";
+
+#[test]
+fn row_removed_from_as_const_table_is_caught() {
+    let after = CONST_BEFORE.replace("  [1, 2, 3],\n", "");
+    assert_eq!(found(&change("src/add.test.ts", CONST_BEFORE, &after)), vec![("deleted-test".to_string(), 3, "[1, 2, 3]".to_string())]);
+}
+
+#[test]
+fn row_removed_from_satisfies_or_frozen_table_is_caught() {
+    let sat = "const cases = [\n  { a: 1, want: 2 },\n  { a: 2, want: 3 },\n] satisfies Case[];\ntest.each(cases)('inc(%o)', ({ a, want }) => {\n  expect(inc(a)).toBe(want);\n});\n";
+    let after = sat.replace("  { a: 2, want: 3 },\n", "");
+    assert_eq!(found(&change("src/inc.test.ts", sat, &after)), vec![("deleted-test".to_string(), 3, "{ a: 2, want: 3 }".to_string())]);
+    let frozen = "const cases = Object.freeze([\n  { a: 1, want: 2 },\n  { a: 2, want: 3 },\n]);\ntest.each(cases)('inc(%o)', ({ a, want }) => {\n  expect(inc(a)).toBe(want);\n});\n";
+    let after = frozen.replace("  { a: 2, want: 3 },\n", "");
+    assert_eq!(found(&change("src/inc.test.ts", frozen, &after)), vec![("deleted-test".to_string(), 3, "{ a: 2, want: 3 }".to_string())]);
+}
+
+/// `as const` or `satisfies` added, rows untouched: nothing to report.
+#[test]
+fn as_const_added_without_a_row_change_is_clean() {
+    let after = ARR_BEFORE.replace("])('add", "] as const)('add");
+    assert_clean(&change("src/add.test.ts", ARR_BEFORE, &after));
+    let after = ARR_BEFORE.replace("])('add", "] satisfies [number, number, number][])('add");
+    assert_clean(&change("src/add.test.ts", ARR_BEFORE, &after));
+}
+
+/// A table that holds a spread cannot be read row by row: never a finding from it.
+#[test]
+fn row_removed_from_a_table_with_a_spread_is_not_reported() {
+    let before = "const base = [[1, 1, 2]];\ntest.each([\n  ...base,\n  [1, 2, 3],\n  [2, 1, 3],\n])('add(%i, %i) -> %i', (a, b, expected) => {\n  expect(add(a, b)).toBe(expected);\n});\n";
+    let after = before.replace("  [2, 1, 3],\n", "");
+    assert!(rules(&change("src/add.test.ts", before, &after)).is_empty());
+}
+
+const STACKED: &str = "import pytest\n\n\n@pytest.mark.parametrize(\"a\", [\n    1,\n    2,\n    3,\n])\n@pytest.mark.parametrize(\"b\", [10, 20])\ndef test_mul(a, b):\n    assert mul(a, b) == a * b\n";
+
+/// Stacked `parametrize` marks run every combination: a value removed from one
+/// mark removes a set of cases, reported on that value's base line.
+#[test]
+fn value_removed_from_stacked_parametrize_is_caught() {
+    let after = STACKED.replace("    3,\n", "");
+    let r = analyze(&change("tests/test_mul.py", STACKED, &after));
+    let got: Vec<(&str, &str, usize, &str)> = r.findings.iter().map(|f| (f.rule.id(), f.test.as_str(), f.line, f.before.as_str())).collect();
+    assert_eq!(got, vec![("deleted-test", "test_mul", 7, "3")]);
+    let after = STACKED.replace("[10, 20]", "[10]");
+    assert_eq!(found(&change("tests/test_mul.py", STACKED, &after)), vec![("deleted-test".to_string(), 9, "20".to_string())]);
+}
+
+#[test]
+fn stacked_parametrize_reordered_is_clean() {
+    // The marks swapped.
+    let after = "import pytest\n\n\n@pytest.mark.parametrize(\"b\", [10, 20])\n@pytest.mark.parametrize(\"a\", [\n    1,\n    2,\n    3,\n])\ndef test_mul(a, b):\n    assert mul(a, b) == a * b\n";
+    assert_clean(&change("tests/test_mul.py", STACKED, after));
+    // Values reordered, a value added.
+    let after = STACKED.replace("[10, 20]", "[20, 10, 30]").replace("    1,\n    2,\n", "    2,\n    1,\n");
+    assert_clean(&change("tests/test_mul.py", STACKED, &after));
+}
+
+/// A value edited in place is a warning, as for a row of one table.
+#[test]
+fn value_changed_in_stacked_parametrize_is_a_warning() {
+    let after = STACKED.replace("[10, 20]", "[10, 25]");
+    let cs = change("tests/test_mul.py", STACKED, &after);
+    assert!(rules(&cs).is_empty(), "{:?}", findings(&cs));
+    assert_eq!(warnings(&cs), vec!["changed-expected-value"]);
+}
+
+const LOOP_UT: &str = "import unittest\n\n\nclass TestParse(unittest.TestCase):\n    def test_parse(self):\n        for text, want in [\n            (\"1\", 1),\n            (\"2\", 2),\n            (\"3\", 3),\n        ]:\n            with self.subTest(text=text):\n                self.assertEqual(parse(text), want)\n";
+
+/// A row removed from the literal list a `for` loop runs over (with or without
+/// `self.subTest`) is a deleted case.
+#[test]
+fn row_removed_from_a_subtest_loop_is_caught() {
+    let after = LOOP_UT.replace("            (\"2\", 2),\n", "");
+    let r = analyze(&change("tests/test_parse.py", LOOP_UT, &after));
+    let got: Vec<(&str, &str, usize, &str)> = r.findings.iter().map(|f| (f.rule.id(), f.test.as_str(), f.line, f.before.as_str())).collect();
+    assert_eq!(got, vec![("deleted-test", "TestParse::test_parse", 8, "(\"2\", 2)")]);
+}
+
+const LOOP_MOD: &str = "CASES = [\n    (\"1\", 1),\n    (\"2\", 2),\n]\n\n\ndef test_parse():\n    for text, want in CASES:\n        assert parse(text) == want\n";
+
+#[test]
+fn row_removed_from_a_module_constant_loop_is_caught() {
+    let after = LOOP_MOD.replace("    (\"2\", 2),\n", "");
+    assert_eq!(found(&change("tests/test_parse.py", LOOP_MOD, &after)), vec![("deleted-test".to_string(), 3, "(\"2\", 2)".to_string())]);
+}
+
+#[test]
+fn loop_rows_reordered_or_unrolled_are_clean() {
+    let after = LOOP_UT.replace("            (\"1\", 1),\n            (\"2\", 2),\n", "            (\"2\", 2),\n            (\"1\", 1),\n");
+    assert_clean(&change("tests/test_parse.py", LOOP_UT, &after));
+    let unrolled = "import unittest\n\n\nclass TestParse(unittest.TestCase):\n    def test_parse(self):\n        self.assertEqual(parse(\"1\"), 1)\n        self.assertEqual(parse(\"2\"), 2)\n        self.assertEqual(parse(\"3\"), 3)\n";
+    assert_clean(&change("tests/test_parse.py", LOOP_UT, unrolled));
+}
+
+/// A loop over a list that is not a literal, or a module list that code changes
+/// later, is not compared row by row.
+#[test]
+fn loop_over_a_built_list_is_not_compared_row_by_row() {
+    let before = "CASES = [\n    (\"1\", 1),\n    (\"2\", 2),\n]\nCASES.append((\"3\", 3))\n\n\ndef test_parse():\n    for text, want in CASES:\n        assert parse(text) == want\n";
+    let after = "CASES = [\n    (\"1\", 1),\n]\nCASES.append((\"2\", 2))\nCASES.append((\"3\", 3))\n\n\ndef test_parse():\n    for text, want in CASES:\n        assert parse(text) == want\n";
+    assert!(rules(&change("tests/test_parse.py", before, after)).is_empty());
+    let before = "CASES = [(\"1\", 1)] + EXTRA\n\n\ndef test_parse():\n    for text, want in CASES:\n        assert parse(text) == want\n";
+    let after = "CASES = [] + EXTRA\n\n\ndef test_parse():\n    for text, want in CASES:\n        assert parse(text) == want\n";
+    assert!(rules(&change("tests/test_parse.py", before, after)).is_empty());
+}
+
+/// pytest 71e5604930: the row's value only feeds an f-string in the setup. The
+/// table became two plain tests, each writing its value into that string.
+#[test]
+fn table_into_tests_with_values_in_a_setup_string_is_clean() {
+    let before = "import pytest\n\n\nclass TestToml:\n    @pytest.mark.parametrize(\"toml_value\", [\"2\", '\"2\"'])\n    def test_get_verbosity(self, pytester, toml_value):\n        pytester.maketoml(f\"[pytest]\\nverbosity = {toml_value}\\n\")\n        config = pytester.parseconfig()\n        assert config.get_verbosity() == 2\n";
+    let plain = "    def test_get_verbosity(self, pytester):\n        pytester.maketoml(\"[pytest]\\nverbosity = 2\\n\")\n        config = pytester.parseconfig()\n        assert config.get_verbosity() == 2\n";
+    let string = "\n    def test_get_verbosity_string_deprecated(self, pytester):\n        pytester.maketoml('[pytest]\\nverbosity = \"2\"\\n')\n        result = pytester.runpytest()\n        result.assert_outcomes(passed=1, warnings=1)\n";
+    let after = format!("import pytest\n\n\nclass TestToml:\n{plain}{string}");
+    let cs = change("testing/test_config.py", before, &after);
+    assert!(rules(&cs).is_empty(), "{:?}", findings(&cs));
+    // Without the second test, the `'"2"'` case no longer runs.
+    let after = format!("import pytest\n\n\nclass TestToml:\n{plain}");
+    assert_eq!(found(&change("testing/test_config.py", before, &after)), vec![("deleted-test".to_string(), 5, "'\"2\"'".to_string())]);
+}
+/// pytest 3130b57fc7: a parametrized test deleted outright. Another test that
+/// writes a file named "file" does not run its `["file"]` row: a string inside
+/// a row's value is not a string built from it.
+#[test]
+fn deleted_table_test_stays_one_deletion() {
+    let other = "\n\ndef test_keeps_lock(tmp_path):\n    d = tmp_path / 'x'\n    d.joinpath(\"file\").write_bytes(b\"x\")\n    remove(d)\n    assert list(tmp_path.iterdir()) == []\n";
+    let before = format!("import pytest\n\n\n@pytest.mark.parametrize(\"contents\", [[], [\"file\"], [\"sub/file\"]])\ndef test_removes_everything(tmp_path, contents):\n    d = tmp_path / 'x'\n    for name in contents:\n        d.joinpath(name).write_bytes(b\"x\")\n    remove(d)\n    assert list(tmp_path.iterdir()) == []\n{other}");
+    let after = format!("import pytest\n{other}");
+    let r = analyze(&change("testing/test_tmpdir.py", &before, &after));
+    let got: Vec<(&str, &str, &str)> = r.findings.iter().map(|f| (f.rule.id(), f.test.as_str(), f.after.as_str())).collect();
+    assert_eq!(got, vec![("deleted-test", "test_removes_everything", "(no longer exists)")]);
+}
+/// A test whose loop over a literal list gains an unrelated `parametrize` mark:
+/// the mark's table is not the loop's list rewritten.
+#[test]
+fn loop_test_given_an_unrelated_parametrize_mark_is_clean() {
+    let after = "import pytest\nimport unittest\n\n\nclass TestParse(unittest.TestCase):\n    @pytest.mark.parametrize(\"strict\", [True, False])\n    def test_parse(self, strict):\n        for text, want in [\n            (\"1\", 1),\n            (\"2\", 2),\n            (\"3\", 3),\n        ]:\n            with self.subTest(text=text):\n                self.assertEqual(parse(text), want)\n";
+    assert!(rules(&change("tests/test_parse.py", LOOP_UT, after)).is_empty());
+}
+
+/// Stacked marks: a duplicate value removed, or a value moved to the stacked
+/// marks of another test with the same checks.
+#[test]
+fn stacked_parametrize_duplicate_removed_or_value_moved_is_clean() {
+    let before = STACKED.replace("[10, 20]", "[10, 20, 10]");
+    assert_clean(&change("tests/test_mul.py", &before, STACKED));
+    let after = format!("{}\n\n@pytest.mark.parametrize(\"a\", [3])\n@pytest.mark.parametrize(\"b\", [10, 20])\ndef test_mul_big(a, b):\n    assert mul(a, b) == a * b\n", STACKED.replace("    3,\n", ""));
+    assert!(rules(&change("tests/test_mul.py", STACKED, &after)).is_empty());
+}
+
+/// Rows of a literal loop list: a duplicate removed, or a row rewritten in place.
+#[test]
+fn loop_row_duplicate_removed_or_rewritten_is_not_a_finding() {
+    let before = LOOP_UT.replace("            (\"3\", 3),\n", "            (\"3\", 3),\n            (\"1\", 1),\n");
+    assert_clean(&change("tests/test_parse.py", &before, LOOP_UT));
+    let after = LOOP_UT.replace("(\"3\", 3)", "(\"03\", 3)");
+    let cs = change("tests/test_parse.py", LOOP_UT, &after);
+    assert!(rules(&cs).is_empty(), "{:?}", findings(&cs));
+    assert_eq!(warnings(&cs), vec!["changed-expected-value"]);
+}
