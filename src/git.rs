@@ -177,15 +177,60 @@ impl Repo {
     /// The caller should run `analyze` on each set and merge the findings. The same finding can
     /// come from two sets with different line numbers, so deduplicate by `Item::fingerprint`.
     pub fn changesets(&self, base: &str, head: Option<&str>) -> Result<Vec<ChangeSet>> {
-        let mut sets = vec![self.changeset(base, head)?];
-        if head.is_some() {
-            return Ok(sets);
+        match head {
+            Some(h) => Ok(vec![self.changeset(base, Some(h))?]),
+            None => self.local_changesets(base, true),
         }
-        let head_id = self.resolve("HEAD")?;
-        if head_id != self.resolve(base)? {
-            let committed = self.changeset(base, Some(&head_id))?;
-            if adds_state(&committed, &sets) {
-                sets.push(committed);
+    }
+
+    /// The working tree and the index compared with `parent`, another parent of a merge in
+    /// progress: the same new states `changesets("HEAD", None)` checks, without HEAD itself.
+    pub fn merge_changesets(&self, parent: &str) -> Result<Vec<ChangeSet>> {
+        self.local_changesets(parent, false)
+    }
+
+    /// The base compared with the index: what `git commit` would record. Unstaged edits and
+    /// untracked files are left out. A file with unresolved merge conflicts is an error, since
+    /// the index holds no single version of it yet.
+    pub fn staged_changeset(&self, base: &str) -> Result<ChangeSet> {
+        let entries = self.diff_raw(&["--cached", base])?;
+        if let Some(e) = entries.iter().find(|e| e.status == b'U') {
+            bail!("{} has unresolved merge conflicts; resolve them and `git add` the file first", e.path);
+        }
+        self.ids_changeset(entries)
+    }
+
+    /// The other parents of a merge in progress (the commits listed in MERGE_HEAD), or none.
+    pub fn merge_heads(&self) -> Result<Vec<String>> {
+        let first = self.git(&["rev-parse", "-q", "--verify", "MERGE_HEAD^{commit}"]).map(text).unwrap_or_default();
+        if first.is_empty() {
+            return Ok(Vec::new());
+        }
+        // An octopus merge lists one commit per line; rev-parse gives only the first.
+        let path = self.root.join(text(self.git(&["rev-parse", "--git-path", "MERGE_HEAD"])?));
+        let Ok(list) = std::fs::read_to_string(&path) else {
+            return Ok(vec![first]);
+        };
+        let ids: Vec<String> = list
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| self.resolve(l).with_context(|| format!("MERGE_HEAD lists {l}, which is not a commit")))
+            .collect::<Result<_>>()?;
+        Ok(if ids.is_empty() { vec![first] } else { ids })
+    }
+
+    /// The working tree, then HEAD (when `with_head` and HEAD is not `base`) and the index when
+    /// they hold test-file content the sets before them do not. See `changesets`.
+    fn local_changesets(&self, base: &str, with_head: bool) -> Result<Vec<ChangeSet>> {
+        let mut sets = vec![self.worktree_changeset(base)?];
+        if with_head {
+            let head_id = self.resolve("HEAD")?;
+            if head_id != self.resolve(base)? {
+                let committed = self.changeset(base, Some(&head_id))?;
+                if adds_state(&committed, &sets) {
+                    sets.push(committed);
+                }
             }
         }
         // An unmerged file has no staged content yet; the working-tree set covers it.

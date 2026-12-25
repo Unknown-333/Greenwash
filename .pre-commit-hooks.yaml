@@ -3,14 +3,18 @@
 - id: greenwash
   name: greenwash
   description: Fail when the staged change deletes, skips or loosens tests.
-  entry: greenwash check
+  entry: greenwash check --staged
   language: rust
   pass_filenames: false
   always_run: true
+  stages: [pre-commit]
+  minimum_pre_commit_version: "3.2.0"
 - id: greenwash-system
   name: greenwash (installed)
   description: Same check, with a greenwash binary already on PATH.
-  entry: greenwash check
+  entry: greenwash check --staged
   language: system
   pass_filenames: false
   always_run: true
+  stages: [pre-commit]
+  minimum_pre_commit_version: "3.2.0"
