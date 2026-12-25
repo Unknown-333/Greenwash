@@ -37,7 +37,8 @@ An **assertion** is a statement or call that can fail the test:
 
 ## 3. Base and change
 
-`greenwash check` compares the base commit (default `HEAD`) with the working tree, including staged, unstaged and untracked files that git does not ignore.
+`greenwash check` compares the base commit (default `HEAD`) with the working tree, including staged, unstaged and untracked files that git does not ignore. `check --staged` compares the base with the index only (what `git commit` would record).
+During a merge (`MERGE_HEAD` exists) with the default base, a finding or warning is kept only if the same new state shows it against every parent (same rule, file, test and new code). What the other branch brought in is not reported; a weakening made while resolving the merge is.
 Line endings do not matter: CRLF and LF compare equal. Whitespace, comments, trailing commas and the choice of quote character do not matter either.
 
 ## 4. Findings (the check fails)
@@ -52,7 +53,7 @@ A test in the base no longer exists anywhere in the changed tree.
 - **Not deleted**:
   - moved to another test file or another group or class (same full name, the same last part of the name with a similar body, or a body that is mostly the same);
   - renamed with mostly the same body ("mostly the same" means at least 60% of the body's tokens line up in order);
-  - split into several tests whose assertions together still contain every assertion of the old test;
+  - split into several tests whose assertions together still contain every assertion of the old test. At least one must match exactly; the others may be the same kind of check on the same value, at least as strong, in a new test that holds an exact match, and each of those with a different expected value is a `changed-expected-value` warning;
   - merged into a parameterized test (`test.each`, `@pytest.mark.parametrize`, a `for` loop with `self.subTest`) whose assertion has the same shape and whose table still holds the old test's values.
 
 ### F2 `disabled-test`
@@ -69,7 +70,7 @@ The change disables or narrows tests that ran in the base.
 
 A test that survives the change (same test, or matched as moved or renamed) checks less than before:
 
-1. **Assertion removed**: an assertion of the base test has no counterpart in the changed test, and the value it checked is not checked anywhere else in that test with equal strength, and the same assertion was not moved into another test of the change.
+1. **Assertion removed**: an assertion of the base test has no counterpart in the changed test, and the value it checked is not checked anywhere else in that test with equal strength, and the same assertion was not moved into another test of the change. A kept, unchanged membership check on another member (`"b" in s`) does not cover a removed one (`"a" in s`).
 2. **Replaced by one that always passes**: `expect(true).toBe(true)`, `expect(x).toBe(x)`, `assert True`, `assert 1`, `assert x == x`, `assert x == y or True`, `assert (x, "msg")`, `self.assertTrue(True)`, `expect.assertions(0)`, an assertion moved inside a `try` whose `catch`/`except` swallows the failure (no assertion and no re-throw in the handler), an assertion after an unconditional `return` or inside `if (false)` / `if False:`, a `.resolves` / `.rejects` assertion that is no longer awaited or returned, an `expect(x)` with no matcher call, an assertion moved into a nested function that is never called.
 3. **Strict replaced by loose** on the same value. Strength levels:
 
@@ -80,6 +81,7 @@ A test that survives the change (same test, or matched as moved or renamed) chec
    | 1 loose | `toBeDefined`, `toBeTruthy`, `toBeFalsy`, `toHaveBeenCalled`, `toThrow()` with no argument, any `.not.` matcher | `assert x`, `assert not x`, `is not None`, `!=`, `is not`, `not in`, `assertTrue(x)`, `assertFalse(x)`, `assertIsNotNone`, `assertNotEqual`, `assertNotIn`, `pytest.raises(Exception)`, `assertRaises(Exception)`, `assert_called()` |
    | 0 always passes | the cases in item 2 | the cases in item 2 |
 
+   `pytest.raises(E)` followed by an exact check of the exception's message counts as level 3, like `pytest.raises(E, match=...)`.
    An equality on a reduced view of the value is capped at level 2: `len(x) == 3`, `x.length` `toBe(3)`, `type(x) == T`, `typeof x === "string"`, `Object.keys(x).length`.
    Going down a level on the same value is a finding, for example `toEqual(90)` → `toBeDefined()`, `== 90` → `is not None`, `toEqual([1, 2])` → `toHaveLength(2)`, `pytest.raises(ValueError)` → `pytest.raises(Exception)`.
 
@@ -96,7 +98,8 @@ If a changed test file cannot be parsed (before or after the change), the tool r
 
 ## 7. Command line
 
-- `greenwash check [--base <ref>] [--head <ref>] [--format text|json]`. Without `--head` the changed side is the working tree.
+- `greenwash check [--base <ref>] [--head <ref> | --staged] [--format text|json|github]`. Without `--head` or `--staged` the changed side is the working tree.
+- `greenwash compare <before> <after>`: two folders laid out like a repository. A missing folder is a tool error.
 - Each finding prints the rule, the file and line, and the `before` and `after` code.
 - Exit codes: `0` clean (warnings allowed), `1` findings (including `unparsed-file`), `2` tool error (not a git repository, bad ref, unreadable file).
 - `greenwash init`, `greenwash hook session-start`, `greenwash hook stop`: Claude Code hooks (see `README.md`). For hooks only exit `2` blocks the agent.

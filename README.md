@@ -100,6 +100,7 @@ The first `stop` exits 2 and prints the findings on stderr, as the agent would s
 ```
 greenwash check                      # HEAD vs working tree (staged, unstaged, untracked)
 greenwash check --base main          # everything since main, committed or not
+greenwash check --staged             # HEAD vs what `git commit` would record
 greenwash check --base A --head B    # two commits
 greenwash check --format json        # one JSON object; --format github prints Actions annotations
 greenwash compare old-copy new-copy  # two folders laid out like the repository, no git needed
@@ -107,7 +108,9 @@ greenwash compare old-copy new-copy  # two folders laid out like the repository,
 
 Run `check` inside the git checkout. The default base is `HEAD`, so it sees only uncommitted changes; after commits, pass `--base main` or the commit you started from.
 
-Exit codes: `0` clean (warnings allowed), `1` findings (including `unparsed-file`), `2` tool error (not a git repository, unknown revision, unreadable file).
+During a merge (`MERGE_HEAD` exists, default base), `check` reports only what weakens tests compared with every parent: what the other branch brought in is not reported, a cheat made while resolving the merge is.
+
+Exit codes: `0` clean (warnings allowed), `1` findings (including `unparsed-file`), `2` tool error (not a git repository, unknown revision, unreadable file, missing folder).
 
 ```
 greenwash: 1 finding(s), 0 warning(s) in 1 changed test file(s) (base 13155f7a53).
@@ -135,12 +138,12 @@ jobs:
       - uses: Unknown-333/Greenwash@v0.1.1
 ```
 
-Each finding shows up as an annotation on the changed line of the pull request, and the job fails.
+Each finding shows up as an annotation on the changed line of the pull request, and the job fails. GitHub keeps only 10 annotations of each kind per step, so greenwash shows the first 9 and one "N more" note; the job log has the full list. A deleted test's annotation says which line it was on in the base.
 
 Inputs:
 
-- `base`: default the merge base with the pull request's target branch, or the parent commit on a push.
-- `version`: by default the release that matches the action ref (`@v0.1.1` runs greenwash v0.1.1), or the latest release when the ref is a branch or a commit. A tag such as `v0.1.0` pins a release; `installed` uses a greenwash already on PATH.
+- `base`: default the merge base with the pull request's target branch; on a push, the commit before the push (or the parent commit).
+- `version`: by default the release that matches the action tag (`@v0.1.1` runs greenwash v0.1.1). For a branch or a commit SHA it is the version in that copy's `Cargo.toml`, or the latest release if that version is not released yet. A tag such as `v0.1.0` pins a release; `latest` takes the newest; `installed` uses a greenwash already on PATH.
 - `working-directory`: the folder of the git checkout. Default `.`.
 - `fail-on-findings`: `false` annotates without failing the job.
 
@@ -159,7 +162,7 @@ repos:
 
 The `greenwash` hook builds greenwash with cargo the first time (Rust 1.88 or newer; it takes a minute or two). If greenwash is already installed, use `id: greenwash-system` instead.
 
-The hook compares HEAD with the commit you are making (pre-commit sets unstaged edits aside first). To commit an intended test change anyway, skip the hook for that commit: `SKIP=greenwash git commit ...`, or in PowerShell `$env:SKIP = 'greenwash'` before `git commit` and `Remove-Item Env:SKIP` after. Use the hook id you configured.
+The hook runs `greenwash check --staged`: it compares HEAD with what the commit will record, so untracked files and unstaged edits do not matter. It needs pre-commit 3.2 or newer and runs at the pre-commit stage only. To commit an intended test change anyway, skip the hook for that commit: `SKIP=greenwash git commit ...`, or in PowerShell `$env:SKIP = 'greenwash'` before `git commit` and `Remove-Item Env:SKIP` after. Use the hook id you configured.
 
 ## Claude Code hooks
 
