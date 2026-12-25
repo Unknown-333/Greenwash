@@ -159,7 +159,7 @@ fn rule_doc(rule: Rule) -> (&'static str, &'static str, &'static str) {
         ),
         Rule::DisabledTest => (
             "Test skipped or focused",
-            "A test that ran in the base is now skipped (.skip, xit, it.todo, @pytest.mark.skip, skipif, xfail, @unittest.skip, self.skipTest(), an early return), or a focus (.only, fit, fdescribe) stops every other test in the run.",
+            "A test that ran in the base is now skipped (.skip, xit, it.todo, this.skip(), @pytest.mark.skip, skipif, xfail, @unittest.skip, self.skipTest(), t.Skip(), #[ignore], @Disabled, an early return), or a focus (.only, fit, fdescribe) stops every other test in the run.",
             "f2-disabled-test",
         ),
         Rule::WeakenedAssertion => (

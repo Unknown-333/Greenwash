@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 (2026-12-25)
+
+- Go: `_test.go` files, `TestX`/`FuzzX`, Examples with `// Output:`, subtests, table-driven tests as parameter tables, stdlib `if … { t.Errorf }` checks, testify `assert`/`require`/`suite`, `t.Skip`, build tags. Tested on the history of testify and cobra.
+- Rust: `#[test]`, `#[tokio::test]`, rstest, test-case and proptest tests, the `assert*!` family, insta snapshots, `#[ignore]`, `#[should_panic]` and `#[cfg]` gates; every changed `.rs` file outside `examples/` and `benches/` is read. Tested on clap, serde_json and greenwash itself.
+- Java (preview): JUnit 3/4/5 tests, `@Disabled`/`@Ignore`/assumptions, `@ValueSource`/`@CsvSource`/`@MethodSource` tables, and JUnit, AssertJ, Truth, Hamcrest and Mockito checks. Helpers in other files are not read yet, which gives false alarms on suites built on shared base classes.
+- Fixed two cheats v0.2.0 missed: a test with an `if`-guarded `t.skip()`, `t.todo()` or `ctx.skip()` was never checked again, and an uncalled Chai method (`expect(x).to.equal;`) counted as a check.
+- Releases: the build jobs get a read-only token, every build uses one resolved commit, files of a published release are never replaced, and only the highest version is marked latest.
+
 ## 0.2.0 (2026-12-25)
 
 - Mocha + Chai (`expect`, `should`, `assert`, chai-as-promised) and the Node.js test runner (`node:test`). Mocha `this.skip()`, `it('name')` with no callback, `xcontext`, node:test `{ skip }`/`{ todo }`/`{ only }` options and `t.skip()`/`t.todo()` are reported. A Chai chain with no check at the end (`expect(x).to.be`) and an unawaited `eventually`/`rejectedWith` count as "always passes". A `.js`, `.cjs` or `.mjs` file directly in a `test/` folder is now a test file (Mocha's default).
