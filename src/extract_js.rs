@@ -463,10 +463,11 @@ impl<'a, 't> Js<'a, 't> {
     }
 
     fn param(&self, table: Option<Node<'t>>, params: &[String]) -> Option<Param> {
-        let table = table?;
+        let table = self.table_value(table?);
         let table = if table.kind() == "identifier" {
             self.scoped_value(table)
                 .or_else(|| self.consts.get(text(table, self.src)).copied())
+                .map(|v| self.table_value(v))
                 .unwrap_or(table)
         } else {
             table
@@ -478,7 +479,32 @@ impl<'a, 't> Js<'a, 't> {
                 None => (params.to_vec(), None, Vec::new()),
             },
         };
-        Some(Param { names, rows, row_skipped: Vec::new(), row_src, table: self.toks(table) })
+        Some(Param { names, rows, row_skipped: Vec::new(), row_src, table: self.toks(table), axes: Vec::new() })
+    }
+
+    /// The table inside wrappers that leave its rows as written:
+    /// `[...] as const`, `[...] satisfies T`, `(...)`, `x!`, `Object.freeze([...])`.
+    fn table_value(&self, mut n: Node<'t>) -> Node<'t> {
+        loop {
+            let inner = match n.kind() {
+                "as_expression" | "satisfies_expression" | "parenthesized_expression" | "non_null_expression" => {
+                    named_children(n).into_iter().find(|c| c.kind() != "comment")
+                }
+                "call_expression"
+                    if n.child_by_field_name("function").is_some_and(|f| nospace(text(f, self.src)) == "Object.freeze") =>
+                {
+                    match args_of(n).as_slice() {
+                        [one] => Some(*one),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match inner {
+                Some(i) => n = i,
+                None => return n,
+            }
+        }
     }
 
     /// The value of the variable `ident` names, declared in the nearest enclosing

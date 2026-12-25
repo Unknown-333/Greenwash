@@ -4,7 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use crate::lang::{self, Lang, decode, is_test_file, lang_of};
 use crate::model::{ChangeSet, Item, Report, Rule};
-use crate::suite::{Assertion, FileTests, Param, Row, TestCase, match_pattern, table_has_with_locals};
+use crate::suite::{
+    Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
+    table_has_with_locals,
+};
 use crate::{extract_js, extract_py};
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
@@ -468,24 +471,83 @@ fn pattern_match_once(x: &Assertion, y: &Assertion, param: &crate::suite::Param,
         try_orient(&y.subject, &y.expected, &x.subject)
             || (y.symmetric && try_orient(&y.expected, &y.subject, &x.subject))
     };
-    if ok { Some(bound.get()) } else { None }
+    if ok { Some(bound.get()) } else { row_bound_match(x, y, param, old, skipped_ok) }
+}
+
+/// Is `x` the check `y` makes for one row of the table, once that row's values
+/// are filled in, strings built from them included (`${input}`, `f"{value}"`,
+/// `'a: ' + value`)? A built string is one token, so the token pattern cannot
+/// see the parameter inside it. Returns how many parameters the row filled in.
+fn row_bound_match(x: &Assertion, y: &Assertion, param: &Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
+    let rows = param.rows.as_ref()?;
+    let keyed = x.keyed_by_expected();
+    if !(builds_string(&y.expected, &param.names) || (!keyed && builds_string(&y.subject, &param.names))) {
+        return None;
+    }
+    let py = is_py(old);
+    let want = x.canon();
+    let mut parts: Vec<&String> = y.expected.iter().collect();
+    if !keyed {
+        parts.extend(&y.subject);
+    }
+    for (i, r) in rows.iter().enumerate() {
+        if !skipped_ok && param.row_skipped.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let vals = row_vals(param, r);
+        let mut z = y.clone();
+        z.subject = bind_values(&y.subject, &vals, py);
+        z.expected = bind_values(&y.expected, &vals, py);
+        if z.canon() == want {
+            let used = vals.iter().filter(|(n, _)| !n.is_empty() && parts.iter().any(|t| t.contains(n.as_str()))).count();
+            return Some(used.max(1));
+        }
+    }
+    None
 }
 
 /// Does `x` have the shape of the parameterized check `y`, whatever the table holds?
-/// At least one parameter must take part, or it is just the same check.
-fn shape_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param) -> bool {
-    if x.family != y.family || x.keyed_by_expected() {
+/// At least one parameter must take part, or it is just the same check. A
+/// string built from parameters (`${input}`) matches any string that holds its
+/// fixed text around the values.
+fn shape_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, py: bool) -> bool {
+    if x.family != y.family {
+        return false;
+    }
+    let keyed = x.keyed_by_expected();
+    // An exception check is identified by what it expects: it has a shape only
+    // when the expected message is built from a parameter.
+    if keyed && !builds_string(&y.expected, &param.names) {
         return false;
     }
     let any = |b: &[(String, Vec<String>)]| !b.is_empty();
-    let mut v = y.subject.clone();
-    v.push("\u{0}|".to_string());
-    v.extend(y.expected.iter().cloned());
-    let mut w = x.subject.clone();
-    w.push("\u{0}|".to_string());
-    w.extend(x.expected.iter().cloned());
+    let joined = |a: &Assertion| {
+        if keyed {
+            return a.expected.clone();
+        }
+        let mut v = a.subject.clone();
+        v.push("\u{0}|".to_string());
+        v.extend(a.expected.iter().cloned());
+        v
+    };
+    let (v, w) = (joined(y), joined(x));
     let mut binds = Vec::new();
-    match_pattern(&v, &w, &param.names, &mut binds, &any)
+    if !keyed && match_pattern(&v, &w, &param.names, &mut binds, &any) {
+        return true;
+    }
+    if !builds_string(&v, &param.names) {
+        return false;
+    }
+    let (pv, globs) = shape_tokens(&v, &param.names, py);
+    let mut names = param.names.clone();
+    names.extend(globs.iter().map(|(n, _)| n.clone()));
+    let fits = |b: &[(String, Vec<String>)]| {
+        !b.is_empty()
+            && globs.iter().all(|(n, g)| {
+                b.iter().find(|(k, _)| k == n).is_none_or(|(_, v)| matches!(v.as_slice(), [t] if glob_match(g, t)))
+            })
+    };
+    match_pattern(&pv, &w, &names, &mut Vec::new(), &fits)
 }
 
 /// One row of a table as (column name, value) pairs, in the order written.
@@ -587,38 +649,222 @@ fn diff_rows(pb: &Param, pa: &Param) -> Option<RowDiff> {
     Some(RowDiff { lost, changed })
 }
 
-/// Replace each parameter name in `toks` by its value in the row (not a
-/// property of the same name: `x.a` keeps its `a`).
-fn bind_row(toks: &[String], row: &[(String, Vec<String>)]) -> Vec<String> {
-    let mut out = Vec::with_capacity(toks.len());
-    for (i, t) in toks.iter().enumerate() {
-        let prop = i > 0 && matches!(toks[i - 1].as_str(), "." | "?.");
-        match row.iter().find(|(n, _)| n == t).filter(|_| !prop) {
-            Some((_, v)) => out.extend(v.iter().cloned()),
-            None => out.push(t.clone()),
-        }
-    }
-    out
+fn is_py(t: &TestCase) -> bool {
+    lang::lang_of(&t.file).is_some_and(|l| l.is_py())
+}
+
+/// Does the check `x` use one of `names`, as a whole token or inside a string
+/// built from it (`${input}`, `f"{value}"`)?
+fn uses_param(x: &Assertion, names: &[String]) -> bool {
+    x.subject.iter().chain(&x.expected).any(|tok| names.contains(tok))
+        || builds_string(&x.subject, names)
+        || builds_string(&x.expected, names)
+}
+
+/// `x` with the values of `row` filled in (see `bind_values`): as written, and
+/// with the locals of its test `t` inlined first.
+fn bind_check(x: &Assertion, t: &TestCase, row: &[(String, Vec<String>)]) -> (Assertion, Assertion) {
+    let py = is_py(t);
+    let mut y = x.clone();
+    y.subject = bind_values(&x.subject, row, py);
+    y.expected = bind_values(&x.expected, row, py);
+    let mut z = x.clone();
+    z.subject = bind_values(&t.inline_locals(&x.subject), row, py);
+    z.expected = bind_values(&t.inline_locals(&x.expected), row, py);
+    (y, z)
 }
 
 /// The canons of the checks of `t` that use a parameter, with the values of
 /// `row` in place of the parameters: as written, and with `t`'s locals inlined.
 fn bound_checks(t: &TestCase, row: &[(String, Vec<String>)]) -> Vec<(String, String)> {
     let named: Vec<(String, Vec<String>)> = row.iter().filter(|(n, _)| !n.is_empty()).cloned().collect();
-    let uses = |x: &Assertion| x.subject.iter().chain(&x.expected).any(|tok| named.iter().any(|(n, _)| n == tok));
+    let names: Vec<String> = named.iter().map(|(n, _)| n.clone()).collect();
     t.assertions
         .iter()
-        .filter(|x| real(x) && uses(x))
+        .filter(|x| real(x) && uses_param(x, &names))
         .map(|x| {
-            let mut y = x.clone();
-            y.subject = bind_row(&x.subject, &named);
-            y.expected = bind_row(&x.expected, &named);
-            let mut z = x.clone();
-            z.subject = bind_row(&t.inline_locals(&x.subject), &named);
-            z.expected = bind_row(&t.inline_locals(&x.expected), &named);
+            let (y, z) = bind_check(x, t, &named);
             (y.canon(), z.canon())
         })
         .collect()
+}
+
+/// A table turned into plain tests: does `at` make the check `x` of the
+/// parameterized test `bt` with the values of one of its rows that ran?
+fn made_for_a_row(x: &Assertion, bt: &TestCase, pb: &Param, at: &TestCase) -> bool {
+    let Some(rows) = &pb.rows else { return false };
+    if !uses_param(x, &pb.names) {
+        return false;
+    }
+    let theirs: HashSet<String> =
+        at.assertions.iter().filter(|y| y.level >= x.level).flat_map(|y| [y.canon(), canon_inl(y, at)]).collect();
+    rows.iter().enumerate().any(|(i, r)| {
+        if pb.row_skipped.get(i).copied().unwrap_or(false) {
+            return false;
+        }
+        let (y, z) = bind_check(x, bt, &row_vals(pb, r));
+        theirs.contains(&y.canon()) || theirs.contains(&z.canon())
+    })
+}
+
+/// A row of a table as written: where it is (line and text, for the report),
+/// whether it was marked skip or xfail, and the full rows of values it runs. A
+/// row of one table runs itself; a value of one of several stacked
+/// `parametrize` marks runs one row per combination with the other marks'
+/// values (at most `MAX_COMBOS` are looked at).
+struct Case {
+    src: (usize, String),
+    skipped: bool,
+    /// The tokens of the row's own values.
+    own: Vec<String>,
+    runs: Vec<Vals>,
+}
+
+/// The values of one row of a table, by column name.
+type Vals = Vec<(String, Vec<String>)>;
+
+const MAX_COMBOS: usize = 64;
+
+fn flat(row: &[(String, Vec<String>)]) -> Vec<String> {
+    row.iter().flat_map(|(_, v)| v.iter().cloned()).collect()
+}
+
+/// A row of a base table: the test that owns it (a Python test; empty for a JS
+/// table, which the tests of a group share), file, line and text.
+type RowKey = (String, String, usize, String);
+/// Base rows whose case no longer runs: the row, its values, the base tests that ran it.
+type LostRows = Vec<(RowKey, Vec<String>, Vec<usize>)>;
+
+fn add_lost(lost: &mut LostRows, key: RowKey, own: Vec<String>, bi: usize) {
+    match lost.iter_mut().find(|(k, _, _)| *k == key) {
+        Some((_, _, v)) => v.push(bi),
+        None => lost.push((key, own, vec![bi])),
+    }
+}
+
+/// The group a shared row belongs to, or the one test that ran it.
+fn group_name(tests: Vec<&TestCase>) -> String {
+    if tests.len() > 1 {
+        let g = common_groups(&tests);
+        if !g.is_empty() {
+            return g.join(" > ");
+        }
+    }
+    tests[0].full.clone()
+}
+
+/// The checks the tests that run in the changed tree make: canons as written
+/// and with locals inlined.
+fn after_checks(a: &[&TestCase]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for t in a.iter().filter(|t| t.skip.is_none() && !t.todo) {
+        for y in t.assertions.iter().filter(|y| real(y)) {
+            set.insert(y.canon());
+            set.insert(canon_inl(y, t));
+        }
+    }
+    set
+}
+
+/// The rows of `p`'s table (or, with `axis`, of that stacked mark) that can be
+/// read one by one: written out in the source and holding no spread.
+fn readable(p: &Param) -> Option<Vec<Vals>> {
+    let rows = p.rows.as_ref()?;
+    if p.row_src.len() != rows.len() {
+        return None;
+    }
+    let vals: Vec<_> = rows.iter().map(|r| row_vals(p, r)).collect();
+    if vals.iter().any(|r| opaque_row(r)) {
+        return None;
+    }
+    Some(vals)
+}
+
+/// The full rows the row `i` of the table `axis` of `p` runs: itself, or for a
+/// stacked mark, combined with the other marks' rows that run.
+fn combos(p: &Param, axis: Option<usize>, i: usize) -> Option<Vec<Vals>> {
+    let Some(k) = axis else {
+        return Some(vec![readable(p)?.swap_remove(i)]);
+    };
+    let mut out: Vec<Vals> = vec![Vec::new()];
+    for (j, ax) in p.axes.iter().enumerate() {
+        let rows = readable(ax)?;
+        let pick: Vec<&Vals> = if j == k {
+            vec![rows.get(i)?]
+        } else {
+            rows.iter().enumerate().filter(|(r, _)| !ax.row_skipped.get(*r).copied().unwrap_or(false)).map(|(_, v)| v).collect()
+        };
+        let mut next = Vec::new();
+        'outer: for base in &out {
+            for v in &pick {
+                if next.len() >= MAX_COMBOS {
+                    break 'outer;
+                }
+                let mut r = base.clone();
+                r.extend(v.iter().cloned());
+                next.push(r);
+            }
+        }
+        out = next;
+    }
+    Some(out)
+}
+
+/// Every row of `p` as a `Case`: the rows of its table, or the values of each of
+/// its stacked marks. `None` when a table cannot be read row by row.
+fn cases(p: &Param) -> Option<Vec<Case>> {
+    let mut out = Vec::new();
+    if p.axes.is_empty() {
+        for (i, row) in readable(p)?.into_iter().enumerate() {
+            let skipped = p.row_skipped.get(i).copied().unwrap_or(false);
+            out.push(Case { src: p.row_src[i].clone(), skipped, own: flat(&row), runs: vec![row] });
+        }
+        return Some(out);
+    }
+    for (k, ax) in p.axes.iter().enumerate() {
+        for (i, row) in readable(ax)?.into_iter().enumerate() {
+            let skipped = ax.row_skipped.get(i).copied().unwrap_or(false);
+            out.push(Case { src: ax.row_src[i].clone(), skipped, own: flat(&row), runs: combos(p, Some(k), i)? });
+        }
+    }
+    Some(out)
+}
+
+/// Do the tables `pb` and `pa` set a parameter of the same name, or hold a row
+/// with the same case?
+fn related(pb: &Param, pa: &Param) -> bool {
+    if pb.names.iter().any(|n| pa.names.contains(n)) {
+        return true;
+    }
+    let (Some(rb), Some(ra)) = (&pb.rows, &pa.rows) else { return false };
+    let va: Vec<Vals> = ra.iter().map(|r| row_vals(pa, r)).collect();
+    rb.iter().any(|r| {
+        let r = row_vals(pb, r);
+        va.iter().any(|a| same_case(&r, a))
+    })
+}
+
+/// Stacked marks of the base and the changed test, paired by the parameters
+/// they set (marks may be reordered). `None` unless both tests have the same
+/// marks.
+fn pair_axes(pb: &Param, pa: &Param) -> Option<Vec<(usize, usize)>> {
+    if pb.axes.len() < 2 || pb.axes.len() != pa.axes.len() {
+        return None;
+    }
+    let key = |p: &Param| {
+        let mut n = p.names.clone();
+        n.sort();
+        n
+    };
+    let mut out = Vec::new();
+    for (i, b) in pb.axes.iter().enumerate() {
+        let hits: Vec<usize> = (0..pa.axes.len()).filter(|&j| key(&pa.axes[j]) == key(b)).collect();
+        match hits.as_slice() {
+            [j] => out.push((i, *j)),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// The longest run of group names that every test in `tests` sits in.
@@ -845,7 +1091,7 @@ impl<'r, 'x> Engine<'r, 'x> {
             let lost = st.left.iter().any(|&i| {
                 let x = &bt.assertions[i];
                 !at.assertions.iter().any(|y| pattern_match(x, y, param, bt, true))
-                    && at.assertions.iter().any(|y| shape_match(x, y, param))
+                    && at.assertions.iter().any(|y| shape_match(x, y, param, is_py(at)))
             });
             if lost {
                 dropped.push(k);
@@ -873,6 +1119,9 @@ impl<'r, 'x> Engine<'r, 'x> {
             let (bt, at) = (b[st.bi], a[st.ai]);
             if let Some(param) = &at.param {
                 st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param, bt, false)));
+            } else if let Some(pb) = &bt.param {
+                // The table became plain tests: this one makes the check for one of its rows.
+                st.left.retain(|&i| !made_for_a_row(&bt.assertions[i], bt, pb, at));
             }
             let mut keep = Vec::new();
             for &i in &st.left {
@@ -923,6 +1172,8 @@ impl<'r, 'x> Engine<'r, 'x> {
         }
 
         // Deleted tests, unless split or moved into other tests.
+        let mut rows_lost: LostRows = Vec::new();
+        let mut checks_made: Option<HashSet<String>> = None;
         for (bi, &bt) in b.iter().enumerate() {
             if m.pair[bi].is_some() {
                 continue;
@@ -957,6 +1208,14 @@ impl<'r, 'x> Engine<'r, 'x> {
                     self.pool_used.extend(claimed);
                     continue;
                 }
+                // A table turned into plain tests: only the rows left behind are lost.
+                if let Some(cases) = self.table_into_tests(bt, &mut checks_made) {
+                    let owner = if is_py(bt) { bt.full.clone() } else { String::new() };
+                    for c in cases {
+                        add_lost(&mut rows_lost, (owner.clone(), bt.file.clone(), c.src.0, c.src.1), c.own, bi);
+                    }
+                    continue;
+                }
                 if self.split_with_changed_values(&pool, &in_pool, bt, &checks) {
                     continue;
                 }
@@ -975,6 +1234,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                 why: if with_source { format!("{reason}; the source file it tests was deleted too") } else { reason },
             });
         }
+        self.push_lost_rows(rows_lost, before_files, deleted_sources);
 
         // Step 4: what is still unaccounted for in kept tests.
         for st in &mut states {
@@ -1130,108 +1390,201 @@ impl<'r, 'x> Engine<'r, 'x> {
         true
     }
 
-    /// A parameterized test kept on both sides: each row of its base table is a
-    /// test case. A row whose case no longer runs (not in this table, not in
-    /// another table of a similar test, not as a plain test that makes the row's
-    /// checks with its values) is a deleted test case, reported on the base line
-    /// of the row. A row edited or replaced in place is a `changed-expected-value`
-    /// warning. A row of a `describe.each` table runs every test of the group, so
-    /// it is reported once, on the group.
-    fn table_rows(&mut self, states: &[PairState], before_files: &[FileTests], deleted_sources: &[String]) {
-        let (b, a) = (self.b, self.a);
+    /// Does `row`, a row of values of the base test `bt`'s table, still run in the
+    /// changed tree? In another table (of any test but `skip_ai`) whose test makes
+    /// the same checks with it, or in plain tests that make the row's checks with
+    /// its values. A row that only feeds the setup (no check uses it) runs in a
+    /// mostly identical test whose table holds it and that shares a check, or in
+    /// a plain test with a similar body that holds every value of the row.
+    fn row_runs(&self, bt: &TestCase, row: &[(String, Vec<String>)], skip_ai: Option<usize>, checks: &mut Option<HashSet<String>>) -> bool {
+        let a = self.a;
         let runs = |t: &TestCase| t.skip.is_none() && !t.todo;
-        let mut after_checks: Option<HashSet<String>> = None;
-        type Key = (String, String, usize, String);
-        // Base row (test key, file, line, text) -> its tokens and the pairs that lost it.
-        let mut lost: Vec<(Key, Vec<String>, Vec<usize>)> = Vec::new();
-        // Base row and its new form -> the pairs that changed it.
-        let mut changed: Vec<((Key, usize, String), Vec<usize>)> = Vec::new();
-        for st in states {
-            let (bt, at) = (b[st.bi], a[st.ai]);
-            let (Some(pb), Some(pa)) = (&bt.param, &at.param) else { continue };
-            let Some(d) = diff_rows(pb, pa) else { continue };
-            let Some(rows) = &pb.rows else { continue };
-            let skipped = |i: usize| pb.row_skipped.get(i).copied().unwrap_or(false);
-            // Tests in a JS group share the group's table; a Python table is one test's.
-            let owner = if lang::lang_of(&bt.file).is_some_and(|l| l.is_py()) { bt.full.clone() } else { String::new() };
-            for i in d.lost {
-                if skipped(i) {
-                    continue;
+        // The row's checks, with its values in place of the parameters.
+        let bound = bound_checks(bt, row);
+        // Moved to another table: a test whose table holds the same case and
+        // that makes the same checks once each row's values are bound in.
+        let moved_to_table = a.iter().enumerate().any(|(ai, t)| {
+            if Some(ai) == skip_ai || !runs(t) {
+                return false;
+            }
+            let Some(p) = &t.param else { return false };
+            let Some(rs) = &p.rows else { return false };
+            rs.iter().any(|r| {
+                let r = row_vals(p, r);
+                if !same_case(row, &r) {
+                    return false;
                 }
-                let row = row_vals(pb, &rows[i]);
-                // The row's checks, with its values in place of the parameters.
-                let bound = bound_checks(bt, &row);
-                // Moved to another table: a test whose table holds the same case and
-                // that makes the same checks once each row's values are bound in.
-                let moved_to_table = a.iter().enumerate().any(|(ai, t)| {
-                    if ai == st.ai || !runs(t) {
-                        return false;
-                    }
-                    let Some(p) = &t.param else { return false };
-                    let Some(rs) = &p.rows else { return false };
-                    rs.iter().any(|r| {
-                        let r = row_vals(p, r);
-                        if !same_case(&row, &r) {
-                            return false;
-                        }
-                        if bound.is_empty() {
-                            // The row only feeds the setup: a mostly identical test
-                            // that shares a check.
-                            return lang::similarity(&bt.body, &t.body) >= 0.6
-                                && bt.assertions.iter().any(|x| real(x) && t.assertions.iter().any(|y| y.canon() == x.canon()));
-                        }
-                        let theirs: HashSet<String> = bound_checks(t, &r).into_iter().flat_map(|(c, ci)| [c, ci]).collect();
-                        bound.iter().all(|(c, ci)| theirs.contains(c) || theirs.contains(ci))
-                    })
-                });
-                if moved_to_table {
-                    continue;
+                if bound.is_empty() {
+                    // The row only feeds the setup: a mostly identical test
+                    // that shares a check.
+                    return lang::similarity(&bt.body, &t.body) >= 0.6
+                        && bt.assertions.iter().any(|x| real(x) && t.assertions.iter().any(|y| y.canon() == x.canon()));
                 }
-                let checks = after_checks.get_or_insert_with(|| {
-                    let mut set = HashSet::new();
-                    for t in a.iter().filter(|t| runs(t)) {
-                        for y in t.assertions.iter().filter(|y| real(y)) {
-                            set.insert(y.canon());
-                            set.insert(canon_inl(y, t));
-                        }
-                    }
-                    set
-                });
-                // Moved to plain tests that make the row's checks with its values.
-                if !bound.is_empty() && bound.iter().all(|(c, ci)| checks.contains(c) || checks.contains(ci)) {
-                    continue;
-                }
-                let key = (owner.clone(), bt.file.clone(), pb.row_src[i].0, pb.row_src[i].1.clone());
-                match lost.iter_mut().find(|(k, _, _)| *k == key) {
-                    Some((_, _, v)) => v.push(st.bi),
-                    None => lost.push((key, row.iter().flat_map(|(_, v)| v.iter().cloned()).collect(), vec![st.bi])),
+                let theirs: HashSet<String> = bound_checks(t, &r).into_iter().flat_map(|(c, ci)| [c, ci]).collect();
+                bound.iter().all(|(c, ci)| theirs.contains(c) || theirs.contains(ci))
+            })
+        });
+        if moved_to_table {
+            return true;
+        }
+        if bound.is_empty() {
+            let vals: Vec<&Vec<String>> = row.iter().map(|(_, v)| v).filter(|v| !v.is_empty()).collect();
+            if vals.is_empty() {
+                return false;
+            }
+            // The body with the row's values in, and the strings it builds from them
+            // (`f"x = {value}"` gives `"x = 2"`): a plain test that holds every such
+            // string sets up the same case.
+            let body = bind_values(&bt.body, row, is_py(bt));
+            let old: HashSet<&String> = bt.body.iter().collect();
+            let built: Vec<&String> =
+                body.iter().filter(|t| t.starts_with("S:") && !old.contains(t) && !vals.iter().any(|v| v.contains(t))).collect();
+            // A value used as a whole must sit where the parameter sat: after the
+            // same token (`verbosity=-1` for `verbosity=verbosity`).
+            let mut placed: Vec<Vec<Vec<String>>> = Vec::new();
+            for (name, v) in row.iter().filter(|(n, v)| !n.is_empty() && !v.is_empty()) {
+                let at: Vec<Vec<String>> = (1..bt.body.len())
+                    .filter(|&i| bt.body[i] == *name && !matches!(bt.body[i - 1].as_str(), "." | "?."))
+                    .filter(|&i| !(matches!(bt.body[i - 1].as_str(), "(" | ",") && bt.body.get(i + 1).is_some_and(|n| n == "=")))
+                    .map(|i| std::iter::once(bt.body[i - 1].clone()).chain(v.iter().cloned()).collect())
+                    .collect();
+                if !at.is_empty() {
+                    placed.push(at);
                 }
             }
-            for (i, j) in d.changed {
-                if skipped(i) {
+            if built.is_empty() && placed.is_empty() {
+                return false;
+            }
+            return a.iter().any(|t| {
+                runs(t)
+                    && t.param.is_none()
+                    && built.iter().all(|s| t.body.contains(s))
+                    && placed.iter().all(|ctx| ctx.iter().any(|c| lang::contains_run(&t.body, c)))
+                    && (placed.is_empty() || lang::similarity(&body, &t.body) >= 0.5)
+            });
+        }
+        // Moved to plain tests that make the row's checks with its values.
+        let checks = checks.get_or_insert_with(|| after_checks(a));
+        bound.iter().all(|(c, ci)| checks.contains(c) || checks.contains(ci))
+    }
+
+    /// A parameterized test kept on both sides: each row of its base table is a
+    /// test case. A row whose case no longer runs (see `row_runs`) is a deleted
+    /// test case, reported on the base line of the row. A row edited or replaced
+    /// in place is a `changed-expected-value` warning. A row of a `describe.each`
+    /// table runs every test of the group, so it is reported once, on the group.
+    /// Stacked `parametrize` marks are compared mark by mark. A table that became
+    /// plain tests (the changed test has none) needs a plain test for each row.
+    fn table_rows(&mut self, states: &[PairState], before_files: &[FileTests], deleted_sources: &[String]) {
+        let (b, a) = (self.b, self.a);
+        let mut checks: Option<HashSet<String>> = None;
+        let mut lost: LostRows = Vec::new();
+        // Base row and its new form -> the pairs that changed it.
+        let mut changed: Vec<((RowKey, usize, String), Vec<usize>)> = Vec::new();
+        for st in states {
+            let (bt, at) = (b[st.bi], a[st.ai]);
+            let Some(pb) = &bt.param else { continue };
+            // Tests in a JS group share the group's table; a Python table is one test's.
+            let owner = if is_py(bt) { bt.full.clone() } else { String::new() };
+            let Some(pa) = &at.param else {
+                let Some(cs) = cases(pb) else { continue };
+                for c in cs {
+                    if !c.skipped && !c.runs.iter().all(|r| self.row_runs(bt, r, None, &mut checks)) {
+                        add_lost(&mut lost, (owner.clone(), bt.file.clone(), c.src.0, c.src.1), c.own, st.bi);
+                    }
+                }
+                continue;
+            };
+            // One table each, or one per stacked mark, paired by what they set.
+            let tables: Vec<(Option<usize>, &Param, &Param)> = if pb.axes.is_empty() && pa.axes.is_empty() {
+                vec![(None, pb, pa)]
+            } else {
+                match pair_axes(pb, pa) {
+                    Some(p) => p.into_iter().map(|(i, j)| (Some(i), &pb.axes[i], &pa.axes[j])).collect(),
+                    None => continue,
+                }
+            };
+            for (axis, xb, xa) in tables {
+                // Two tables that share no parameter name and no case are not one
+                // table rewritten (a loop's list next to a new `parametrize` mark).
+                if !related(xb, xa) {
                     continue;
                 }
-                let key = ((owner.clone(), at.file.clone(), pb.row_src[i].0, pb.row_src[i].1.clone()), pa.row_src[j].0, pa.row_src[j].1.clone());
-                match changed.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, v)) => v.push(st.ai),
-                    None => changed.push((key, vec![st.ai])),
+                let Some(d) = diff_rows(xb, xa) else { continue };
+                let skipped = |i: usize| xb.row_skipped.get(i).copied().unwrap_or(false);
+                for i in d.lost {
+                    if skipped(i) {
+                        continue;
+                    }
+                    let Some(runs) = combos(pb, axis, i) else { continue };
+                    if runs.iter().all(|r| self.row_runs(bt, r, Some(st.ai), &mut checks)) {
+                        continue;
+                    }
+                    let own = xb.rows.as_ref().and_then(|rs| rs.get(i)).map(|r| flat(&row_vals(xb, r))).unwrap_or_default();
+                    add_lost(&mut lost, (owner.clone(), bt.file.clone(), xb.row_src[i].0, xb.row_src[i].1.clone()), own, st.bi);
+                }
+                for (i, j) in d.changed {
+                    if skipped(i) {
+                        continue;
+                    }
+                    let key = ((owner.clone(), at.file.clone(), xb.row_src[i].0, xb.row_src[i].1.clone()), xa.row_src[j].0, xa.row_src[j].1.clone());
+                    match changed.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, v)) => v.push(st.ai),
+                        None => changed.push((key, vec![st.ai])),
+                    }
                 }
             }
         }
-        // The group a shared row belongs to, or the one test that ran it.
-        let name_of = |tests: Vec<&TestCase>| -> String {
-            if tests.len() > 1 {
-                let g = common_groups(&tests);
-                if !g.is_empty() {
-                    return g.join(" > ");
-                }
+        self.push_lost_rows(lost, before_files, deleted_sources);
+        for (((_, file, bline, btext), aline, atext), ais) in changed {
+            let name = group_name(ais.iter().map(|&i| a[i]).collect());
+            self.report.push(Item {
+                rule: Rule::ChangedExpectedValue,
+                file,
+                line: aline,
+                test: name,
+                before_line: Some(bline),
+                before: btext,
+                after_line: Some(aline),
+                after: atext,
+                why: "a row of the table now holds other values".to_string(),
+            });
+        }
+    }
+
+    /// A parameterized test that no longer exists, whose table became plain
+    /// tests: at least one of its rows still runs (see `row_runs`) and every check
+    /// that does not use the table is still made somewhere. Returns the rows that
+    /// do not run. `None` when the test was not turned into plain tests.
+    fn table_into_tests(&self, bt: &TestCase, checks: &mut Option<HashSet<String>>) -> Option<Vec<Case>> {
+        let pb = bt.param.as_ref()?;
+        let cs = cases(pb)?;
+        {
+            let all = checks.get_or_insert_with(|| after_checks(self.a));
+            let kept = |x: &&Assertion| all.contains(&x.canon()) || all.contains(&canon_inl(x, bt));
+            if !bt.assertions.iter().filter(|x| real(x) && !uses_param(x, &pb.names)).all(|x| kept(&x)) {
+                return None;
             }
-            tests[0].full.clone()
-        };
+        }
+        let mut ran = 0;
+        let mut lost = Vec::new();
+        for c in cs.into_iter().filter(|c| !c.skipped) {
+            if c.runs.iter().all(|r| self.row_runs(bt, r, None, checks)) {
+                ran += 1;
+            } else {
+                lost.push(c);
+            }
+        }
+        if ran == 0 { None } else { Some(lost) }
+    }
+
+    /// Report rows whose case no longer runs, one finding per row of the source.
+    fn push_lost_rows(&mut self, lost: LostRows, before_files: &[FileTests], deleted_sources: &[String]) {
+        let b = self.b;
         for ((_, file, line, text), uses, bis) in lost {
             let bt = b[bis[0]];
             let n = bis.len();
-            let name = name_of(bis.iter().map(|&i| b[i]).collect());
+            let name = group_name(bis.iter().map(|&i| b[i]).collect());
             let with_source = deleted_with_source(bt, &uses, before_files, deleted_sources);
             let ran = if n > 1 { format!(", which ran {n} tests,") } else { String::new() };
             self.report.push(Item {
@@ -1248,20 +1601,6 @@ impl<'r, 'x> Engine<'r, 'x> {
                 } else {
                     format!("a row{ran} was removed from the table of `{name}`: that case no longer runs")
                 },
-            });
-        }
-        for (((_, file, bline, btext), aline, atext), ais) in changed {
-            let name = name_of(ais.iter().map(|&i| a[i]).collect());
-            self.report.push(Item {
-                rule: Rule::ChangedExpectedValue,
-                file,
-                line: aline,
-                test: name,
-                before_line: Some(bline),
-                before: btext,
-                after_line: Some(aline),
-                after: atext,
-                why: "a row of the table now holds other values".to_string(),
             });
         }
     }

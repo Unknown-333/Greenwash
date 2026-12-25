@@ -118,6 +118,10 @@ pub struct Param {
     pub row_src: Vec<(usize, String)>,
     /// All tokens of the table, used when rows cannot be parsed.
     pub table: Vec<String>,
+    /// Stacked `@pytest.mark.parametrize` marks: one table per mark, whose
+    /// combinations are the cases. `rows` then holds every combination (when
+    /// each mark's table is a literal) and `row_src` is empty. Empty otherwise.
+    pub axes: Vec<Param>,
 }
 
 #[derive(Clone, Debug)]
@@ -349,4 +353,354 @@ fn row_has(param: &Param, row: &Row, binds: &[(String, Vec<String>)]) -> bool {
                 .iter()
                 .all(|(name, v)| pairs.iter().any(|(k, pv)| k == name && pv == v)),
     }
+}
+
+/// Stands for "any value of this parameter" inside a string while the shape of a
+/// check is read (`shape_tokens`).
+const HOLE: char = '\u{1}';
+
+/// The text a value gives inside a string built from it (`'x'` gives `x`, `3`
+/// gives `3`), or with `repr` its Python repr. `None` when that text is not
+/// known from the tokens alone.
+fn str_value(v: &[String], py: bool, repr: bool) -> Option<String> {
+    let int = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    match v {
+        [t] if t.starts_with("S:") => {
+            let s = &t[2..];
+            if !repr {
+                Some(s.to_string())
+            } else if py && !s.contains('\'') {
+                Some(format!("'{s}'"))
+            } else if py && !s.contains('"') {
+                Some(format!("\"{s}\""))
+            } else {
+                None
+            }
+        }
+        [t] if int(t) => Some(t.clone()),
+        [t] if py && matches!(t.as_str(), "True" | "False" | "None") => Some(t.clone()),
+        [t] if !py && matches!(t.as_str(), "true" | "false" | "null" | "undefined" | "NaN") => Some(t.clone()),
+        [m, t] if m == "-" && int(t) => Some(format!("-{t}")),
+        _ => None,
+    }
+}
+
+fn value_of<'v>(row: &'v [(String, Vec<String>)], name: &str) -> Option<&'v Vec<String>> {
+    row.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+}
+
+/// A JS template literal body (`invalid: ${input}`) with each substitution that
+/// is a parameter written out. `None` if one is anything else.
+fn render_template(body: &str, row: &[(String, Vec<String>)]) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(i) = rest.find("${") {
+        if rest[..i].ends_with('\\') {
+            return None;
+        }
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 2..];
+        let j = tail.find('}')?;
+        out.push_str(&str_value(value_of(row, tail[..j].trim())?, false, false)?);
+        rest = &tail[j + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// One replacement field of a Python f-string or `str.format` (`value`, `value!r`,
+/// `0`, empty): the field name and whether `!r` asks for the repr. A format spec
+/// or another conversion is not rendered.
+fn py_field(field: &str) -> Option<(&str, bool)> {
+    let (name, conv) = match field.split_once('!') {
+        Some((n, c)) => (n, Some(c)),
+        None => (field, None),
+    };
+    if name.contains([':', '=', '[', '.', '(']) {
+        return None;
+    }
+    match conv {
+        None | Some("s") => Some((name.trim(), false)),
+        Some("r") => Some((name.trim(), true)),
+        _ => None,
+    }
+}
+
+/// A Python format string with its fields filled by `field`: `{{` and `}}` are
+/// literal braces.
+fn render_braces(body: &str, mut field: impl FnMut(&str, bool) -> Option<String>) -> Option<String> {
+    let mut out = String::new();
+    let mut it = body.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        match c {
+            '{' if it.peek().is_some_and(|&(_, d)| d == '{') => {
+                it.next();
+                out.push('{');
+            }
+            '}' if it.peek().is_some_and(|&(_, d)| d == '}') => {
+                it.next();
+                out.push('}');
+            }
+            '{' => {
+                let end = body[i..].find('}')? + i;
+                let (name, repr) = py_field(&body[i + 1..end])?;
+                out.push_str(&field(name, repr)?);
+                while it.peek().is_some_and(|&(k, _)| k <= end) {
+                    it.next();
+                }
+            }
+            '}' => return None,
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// A `%` format string filled with `args`: `%s`, `%r`, `%d`, `%i` and `%%` only.
+fn render_percent(fmt: &str, args: &[Vec<String>]) -> Option<String> {
+    let mut out = String::new();
+    let mut next = args.iter();
+    let mut it = fmt.chars();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match it.next()? {
+            '%' => out.push('%'),
+            's' => out.push_str(&str_value(next.next()?, true, false)?),
+            'r' => out.push_str(&str_value(next.next()?, true, true)?),
+            'd' | 'i' => {
+                let v = str_value(next.next()?, true, false)?;
+                if !(v.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) || v.contains(HOLE)) {
+                    return None;
+                }
+                out.push_str(&v);
+            }
+            _ => return None,
+        }
+    }
+    if next.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// The values of the arguments `toks[open + 1 .. close]` of a call, each one
+/// token or a negative number, positional or `name=value`; and the index of the
+/// closing parenthesis. `None` for anything else.
+type Args = (Vec<Vec<String>>, Vec<(String, Vec<String>)>, usize);
+
+fn simple_args(toks: &[String], open: usize) -> Option<Args> {
+    let (mut pos, mut kw) = (Vec::new(), Vec::new());
+    let mut i = open + 1;
+    loop {
+        if toks.get(i)? == ")" {
+            return Some((pos, kw, i));
+        }
+        let mut name = None;
+        if toks.get(i + 1).is_some_and(|t| t == "=") {
+            name = Some(toks[i].clone());
+            i += 2;
+        }
+        let v = if toks.get(i)? == "-" { vec![toks[i].clone(), toks.get(i + 1)?.clone()] } else { vec![toks[i].clone()] };
+        i += v.len();
+        match name {
+            Some(n) => kw.push((n, v)),
+            None => pos.push(v),
+        }
+        match toks.get(i)?.as_str() {
+            "," => i += 1,
+            ")" => {}
+            _ => return None,
+        }
+    }
+}
+
+fn is_str(t: &str) -> bool {
+    t.starts_with("S:")
+}
+
+/// A string token whose whole text is one hole: it stands for a parameter of
+/// unknown type, so `+` next to it may be an addition.
+fn hole_only(t: &str) -> bool {
+    t.strip_prefix("S:").is_some_and(|s| s.starts_with(HOLE) && s.ends_with(HOLE) && s.matches(HOLE).count() == 2)
+}
+
+/// Python `"fmt" % value`, `"fmt" % (a, b)` and `"fmt".format(...)` with known
+/// values become one string token.
+fn render_py_formats(mut toks: Vec<String>) -> Vec<String> {
+    let mut i = 0;
+    while i < toks.len() {
+        if !is_str(&toks[i]) || (i > 0 && matches!(toks[i - 1].as_str(), "." | "%" | "*" | "**")) {
+            i += 1;
+            continue;
+        }
+        let fmt = toks[i][2..].to_string();
+        let done = if toks.get(i + 1).is_some_and(|t| t == "%") {
+            let args = if toks.get(i + 2).is_some_and(|t| t == "(") {
+                simple_args(&toks, i + 2).filter(|a| a.1.is_empty()).map(|(p, _, close)| (p, close + 1))
+            } else {
+                toks.get(i + 2).map(|t| {
+                    let v = if t == "-" { toks[i + 2..(i + 4).min(toks.len())].to_vec() } else { vec![t.clone()] };
+                    let end = i + 2 + v.len();
+                    (vec![v], end)
+                })
+            };
+            args.filter(|(_, end)| !toks.get(*end).is_some_and(|t| matches!(t.as_str(), "." | "[" | "(" | "**")))
+                .and_then(|(a, end)| render_percent(&fmt, &a).map(|s| (s, end)))
+        } else if toks.get(i + 1).is_some_and(|t| t == ".")
+            && toks.get(i + 2).is_some_and(|t| t == "format")
+            && toks.get(i + 3).is_some_and(|t| t == "(")
+        {
+            simple_args(&toks, i + 3).and_then(|(pos, kw, close)| {
+                let mut auto = 0usize;
+                let s = render_braces(&fmt, |name, repr| {
+                    let v = if name.is_empty() {
+                        auto += 1;
+                        pos.get(auto - 1)
+                    } else if let Ok(k) = name.parse::<usize>() {
+                        pos.get(k)
+                    } else {
+                        kw.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+                    };
+                    str_value(v?, true, repr)
+                })?;
+                Some((s, close + 1))
+            })
+        } else {
+            None
+        };
+        if let Some((s, end)) = done {
+            toks.splice(i..end, [format!("S:{s}")]);
+        }
+        i += 1;
+    }
+    toks
+}
+
+/// `'a' + 'b'` (and in JS `'a' + 1`) become one string token, when nothing
+/// next to them binds tighter than `+`.
+fn fold_concat(mut toks: Vec<String>, py: bool) -> Vec<String> {
+    let int = |t: &str| !py && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let mut i = 0;
+    while i + 2 < toks.len() {
+        let (l, r) = (&toks[i], &toks[i + 2]);
+        let ok = toks[i + 1] == "+"
+            && (is_str(l) || int(l))
+            && (is_str(r) || int(r))
+            && ((is_str(l) && !hole_only(l)) || (is_str(r) && !hole_only(r)));
+        let before_ok = i == 0
+            || !matches!(toks[i - 1].as_str(), "." | "?." | "*" | "/" | "%" | "**" | "-" | "!" | "~" | "typeof" | "not" | "await")
+                && !(int(l) && toks[i - 1] == "+");
+        let after_ok = !toks.get(i + 3).is_some_and(|t| matches!(t.as_str(), "." | "?." | "[" | "(" | "*" | "/" | "%" | "**"));
+        if ok && before_ok && after_ok {
+            let text = |t: &str| t.strip_prefix("S:").unwrap_or(t).to_string();
+            let s = format!("S:{}{}", text(l), text(r));
+            toks.splice(i..i + 3, [s]);
+            continue;
+        }
+        i += 1;
+    }
+    toks
+}
+
+/// `toks` with the values of `row` in place of its parameters (not a property or
+/// a keyword argument of the same name: `x.a` keeps its `a`, `f(a=a)` its first
+/// `a`), and strings built from those values written out: JS template literals,
+/// Python f-strings, `%` and `.format(...)`, and `+` concatenation of strings.
+/// The result compares with the tokens of a test written with the values.
+pub fn bind_values(toks: &[String], row: &[(String, Vec<String>)], py: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(toks.len());
+    for (i, t) in toks.iter().enumerate() {
+        let prop = i > 0 && matches!(toks[i - 1].as_str(), "." | "?.");
+        let kwarg = py && i > 0 && matches!(toks[i - 1].as_str(), "(" | ",") && toks.get(i + 1).is_some_and(|n| n == "=");
+        match value_of(row, t).filter(|_| !prop && !kwarg) {
+            Some(v) => out.extend(v.iter().cloned()),
+            None => out.push(t.clone()),
+        }
+    }
+    if !out.iter().any(|t| t.starts_with("T:") || t.starts_with("F:") || t == "+" || t == "%" || t == "format") {
+        return out;
+    }
+    for t in &mut out {
+        let s = match (t.strip_prefix("T:"), t.strip_prefix("F:")) {
+            (Some(body), _) if !py => render_template(body, row),
+            (_, Some(body)) if py => render_braces(body, |name, repr| str_value(value_of(row, name)?, true, repr)),
+            _ => None,
+        };
+        if let Some(s) = s {
+            *t = format!("S:{s}");
+        }
+    }
+    if py {
+        out = render_py_formats(out);
+    }
+    fold_concat(out, py)
+}
+
+/// Does `toks` build a string from one of `names` (a template literal, an
+/// f-string, `%`, `.format` or `+`)? Only then can `bind_values` and
+/// `shape_tokens` find more than a plain substitution does.
+pub fn builds_string(toks: &[String], names: &[String]) -> bool {
+    let named = |s: &str| names.iter().any(|n| s.contains(n.as_str()));
+    toks.iter().enumerate().any(|(i, t)| match t.as_str() {
+        _ if t.starts_with("T:") || t.starts_with("F:") => named(t),
+        "+" | "%" | "format" => toks[i.saturating_sub(3)..(i + 6).min(toks.len())].iter().any(|u| names.contains(u)),
+        _ => false,
+    })
+}
+
+/// A string built from parameters, read as a pattern: the fixed text between
+/// the places where a parameter's value goes.
+pub type Glob = Vec<String>;
+
+/// The tokens of a parameterized check as a pattern for `match_pattern`: a
+/// parameter used as a whole value stays its name; a string built from
+/// parameters becomes a placeholder name (returned with its fixed text), which
+/// matches a string token holding that text around the values.
+pub fn shape_tokens(toks: &[String], names: &[String], py: bool) -> (Vec<String>, Vec<(String, Glob)>) {
+    let row: Vec<(String, Vec<String>)> =
+        names.iter().enumerate().map(|(k, n)| (n.clone(), vec![format!("S:{HOLE}{k}{HOLE}")])).collect();
+    let bound = bind_values(toks, &row, py);
+    let mut globs = Vec::new();
+    let out = bound
+        .into_iter()
+        .map(|t| {
+            if !t.contains(HOLE) {
+                return t;
+            }
+            if hole_only(&t)
+                && let Some(n) = t[2..].trim_matches(HOLE).parse::<usize>().ok().and_then(|k| names.get(k))
+            {
+                return n.clone();
+            }
+            let pieces: Glob = t[2..].split(HOLE).step_by(2).map(str::to_string).collect();
+            let name = format!("\u{0}G{}", globs.len());
+            globs.push((name.clone(), pieces));
+            name
+        })
+        .collect();
+    (out, globs)
+}
+
+/// Does the string token `t` hold the fixed text of `glob` in order, starting
+/// with its first piece and ending with its last?
+pub fn glob_match(glob: &[String], t: &str) -> bool {
+    let Some(s) = t.strip_prefix("S:") else { return false };
+    let (Some(first), Some(last)) = (glob.first(), glob.last()) else { return false };
+    if glob.len() == 1 {
+        return s == first;
+    }
+    if !s.starts_with(first.as_str()) || s.len() < first.len() + last.len() || !s.ends_with(last.as_str()) {
+        return false;
+    }
+    let mut rest = &s[first.len()..s.len() - last.len()];
+    for p in &glob[1..glob.len() - 1] {
+        match rest.find(p.as_str()) {
+            Some(k) => rest = &rest[k + p.len()..],
+            None => return false,
+        }
+    }
+    true
 }
