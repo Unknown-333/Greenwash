@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 use greenwash::model::{Item, Report};
-use greenwash::{analyze, fixture, git::Repo, hooks, report};
+use greenwash::{analyze, config, fixture, git::Repo, hooks, report};
 
 const ROOT_HELP: &str = "\
 Examples:
@@ -201,7 +201,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                 Some(h) => Some(repo.resolve(&h).map_err(|e| anyhow!("{e:#}\n  --head must be a commit, branch or tag in this repository"))?),
                 None => None,
             };
-            let sets = if staged { vec![repo.staged_changeset(&base_id)?] } else { repo.changesets(&base_id, head_id.as_deref())? };
+            let mut sets = if staged { vec![repo.staged_changeset(&base_id)?] } else { repo.changesets(&base_id, head_id.as_deref())? };
+            config::load(&repo, &base_id)?.apply_all(&mut sets);
             let mut rep = analyze::analyze_all(&sets);
             // A merge in progress: what the other branch brings in was checked on that branch,
             // so keep only what the new state weakens compared with every parent.
@@ -215,7 +216,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         }
         Cmd::Compare { before, after, format } => {
             // load_dirs names each missing folder or file itself.
-            let cs = fixture::load_dirs(&before, &after).context("compare takes two folders")?;
+            let mut cs = fixture::load_dirs(&before, &after).context("compare takes two folders")?;
+            config::load_dir(&before)?.apply(&mut cs);
             let rep = analyze::analyze(&cs);
             Ok(emit(&rep, "(folders)", format))
         }

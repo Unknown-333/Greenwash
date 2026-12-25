@@ -2,6 +2,7 @@
 //! Deterministic: no LLM, no network, never runs the code it reads.
 
 pub mod analyze;
+pub mod config;
 pub mod extract_js;
 pub mod extract_py;
 pub mod fixture;

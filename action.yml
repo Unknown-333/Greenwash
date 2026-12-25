@@ -28,6 +28,17 @@ inputs:
     description: Set to "false" to report findings as annotations without failing the job.
     required: false
     default: "true"
+  allow-label:
+    description: >-
+      Pull request label that accepts the findings, for an intended test change: they are still
+      printed and annotated, but the step passes (the exit-code output still says 1). Only
+      people with triage access or more can add labels, so the label is the human approval. It
+      also accepts findings from commits pushed after it was added, so remove it if more commits
+      follow. For the check to re-run when the label is added or removed, list labeled and
+      unlabeled in the workflow's pull_request types, for example
+      types: [opened, synchronize, reopened, labeled, unlabeled]. Set to "" to turn it off.
+    required: false
+    default: greenwash-allow
 
 outputs:
   exit-code:
@@ -81,6 +92,9 @@ runs:
         PR_BASE: ${{ github.base_ref }}
         BEFORE: ${{ github.event.before }}
         FAIL: ${{ inputs.fail-on-findings }}
+        ALLOW_LABEL: ${{ inputs.allow-label }}
+        # "true" only on a pull request that carries the label; the label names never reach the script.
+        LABELED: ${{ inputs.allow-label != '' && contains(github.event.pull_request.labels.*.name, inputs.allow-label) }}
       run: |
         # GitHub runs bash with -e, so a findings exit is caught below instead of
         # ending the script before exit-code is written.
@@ -107,5 +121,9 @@ runs:
         code=0
         greenwash check --base "$BASE" --head HEAD --format github || code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" = 1 ] && [ "$LABELED" = true ]; then
+          printf 'greenwash: findings accepted by the "%s" label\n' "$ALLOW_LABEL"
+          exit 0
+        fi
         if [ "$code" = 1 ] && [ "$FAIL" = "false" ]; then exit 0; fi
         exit "$code"
