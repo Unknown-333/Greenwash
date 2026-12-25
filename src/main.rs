@@ -214,8 +214,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             Ok(emit(&rep, &base_id, format))
         }
         Cmd::Compare { before, after, format } => {
-            let cs = fixture::load_dirs(&before, &after)
-                .with_context(|| format!("cannot read {} and {} as folders (compare takes two folders, not files)", before.display(), after.display()))?;
+            // load_dirs names each missing folder or file itself.
+            let cs = fixture::load_dirs(&before, &after).context("compare takes two folders")?;
             let rep = analyze::analyze(&cs);
             Ok(emit(&rep, "(folders)", format))
         }

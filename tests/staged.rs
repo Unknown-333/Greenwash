@@ -121,7 +121,8 @@ fn staged_help_says_what_it_compares() {
 #[test]
 fn pre_commit_hooks_run_the_staged_check_at_commit_time() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".pre-commit-hooks.yaml");
-    let yaml = std::fs::read_to_string(path).expect("read .pre-commit-hooks.yaml");
+    // A Windows checkout may have CRLF line endings.
+    let yaml = std::fs::read_to_string(path).expect("read .pre-commit-hooks.yaml").replace("\r\n", "\n");
     let hooks = yaml.matches("\n- id: ").count();
     assert_eq!(hooks, 2, "{yaml}");
     assert_eq!(yaml.matches("\n  entry: greenwash check --staged\n").count(), hooks, "{yaml}");
