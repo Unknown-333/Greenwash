@@ -231,7 +231,13 @@ pub fn stop(input: &Value) -> Result<StopOutcome> {
     };
     // Working tree, index and HEAD: a cheat that is committed or staged and then
     // undone only on disk is still what CI runs.
-    let sets = repo.changesets(&base, None)?;
+    let mut sets = repo.changesets(&base, None)?;
+    // Ignores come from the session base, so the session cannot loosen its own check. A broken
+    // config must not turn the check off: check every file and say why.
+    match crate::config::load(&repo, &base) {
+        Ok(cfg) => cfg.apply_all(&mut sets),
+        Err(e) => notes.push(format!("{e:#}; every test file was checked")),
+    }
     let rep = analyze_all(&sets);
     let note: String = notes.iter().map(|n| format!("({n}.)\n")).collect();
     if rep.findings.is_empty() {
