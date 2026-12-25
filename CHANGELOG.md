@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 (2026-12-24)
+## 0.1.1 (2026-12-25)
 
 - GitHub Action (`uses: Unknown-333/Greenwash@v0.1.1`): runs `greenwash check` on a pull request and shows each finding as an annotation on the changed line.
 - `--format github`: GitHub Actions workflow annotations followed by the text report.
