@@ -39,6 +39,10 @@ inputs:
       types: [opened, synchronize, reopened, labeled, unlabeled]. Set to "" to turn it off.
     required: false
     default: greenwash-allow
+  summary:
+    description: Set to "false" to skip writing the Markdown report to the job summary.
+    required: false
+    default: "true"
 
 outputs:
   exit-code:
@@ -92,6 +96,7 @@ runs:
         PR_BASE: ${{ github.base_ref }}
         BEFORE: ${{ github.event.before }}
         FAIL: ${{ inputs.fail-on-findings }}
+        SUMMARY: ${{ inputs.summary }}
         ALLOW_LABEL: ${{ inputs.allow-label }}
         # "true" only on a pull request that carries the label; the label names never reach the script.
         LABELED: ${{ inputs.allow-label != '' && contains(github.event.pull_request.labels.*.name, inputs.allow-label) }}
@@ -118,8 +123,13 @@ runs:
             BASE=$(git rev-parse --verify --quiet HEAD~1) || fail "no parent commit; use actions/checkout with fetch-depth: 2 or more"
           fi
         fi
+        set -- --base "$BASE" --head HEAD --format github
+        # The job summary needs greenwash 0.2 or newer; an older pinned version just skips it.
+        if [ "$SUMMARY" != false ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] && greenwash check --help 2>/dev/null | grep -q -- '--summary'; then
+          set -- "$@" --summary "$GITHUB_STEP_SUMMARY"
+        fi
         code=0
-        greenwash check --base "$BASE" --head HEAD --format github || code=$?
+        greenwash check "$@" || code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         if [ "$code" = 1 ] && [ "$LABELED" = true ]; then
           printf 'greenwash: findings accepted by the "%s" label\n' "$ALLOW_LABEL"
