@@ -278,14 +278,66 @@ fn proptest_spans(kids: &[Node], src: &str, spans: &mut Vec<(usize, usize)>, bod
     }
 }
 
+/// Macro names tree-sitter-rust 0.24 cannot read before `!` (`str![[...]]` from
+/// snapbox is a syntax error to it): the primitive type names.
+const PRIMITIVES: &[&str] =
+    &["bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"];
+
+/// `src` with the last letter of every macro name that is a primitive type
+/// replaced by `_` (`str!` reads as `st_!`): same bytes and lines otherwise.
+/// `None` when there is none.
+fn rename_primitive_macros(src: &str) -> Option<String> {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while i < b.len() {
+        if !ident(b[i]) || (i > 0 && ident(b[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() && ident(b[j]) {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k] == b' ' {
+            k += 1;
+        }
+        if b.get(k) == Some(&b'!') && PRIMITIVES.contains(&&src[i..j]) {
+            let mut m = k + 1;
+            while m < b.len() && b[m].is_ascii_whitespace() {
+                m += 1;
+            }
+            if matches!(b.get(m), Some(b'(' | b'[' | b'{')) {
+                out.get_or_insert_with(|| b.to_vec())[j - 1] = b'_';
+            }
+        }
+        i = j;
+    }
+    out.and_then(|v| String::from_utf8(v).ok())
+}
+
 pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> FileTests {
     let mut out = FileTests::empty(path, LANG);
     // A syntax error in a file without tests hides no test.
-    out.error_line = error_line.filter(|_| has_test_markers(src));
+    let markers = has_test_markers(src);
+    out.error_line = error_line.filter(|_| markers);
     if !src.contains("test") && !src.contains("quickcheck") {
         return out;
     }
-    match mask(src, root) {
+    // A file the grammar misreads only because of a macro name is read again
+    // with that name blanked; a real syntax error elsewhere still counts.
+    let renamed = error_line.and_then(|_| rename_primitive_macros(src));
+    let reparsed = renamed.as_deref().and_then(|t| lang::parse(LANG, t));
+    let (text, root) = match (&renamed, &reparsed) {
+        (Some(t), Some(p)) => {
+            out.error_line = p.error_line.filter(|_| markers);
+            (t.as_str(), p.tree.root_node())
+        }
+        _ => (src, root),
+    };
+    match mask(text, root) {
         Some((masked, bangs)) => match lang::parse(LANG, &masked) {
             Some(p) => run(path, src, p.tree.root_node(), bangs, &mut out),
             None => run(path, src, root, HashSet::new(), &mut out),
@@ -345,6 +397,15 @@ fn push_tokens(n: Node, src: &str, out: &mut Vec<String>) {
         "line_comment" | "block_comment" => return,
         "string_literal" | "raw_string_literal" => {
             out.push(string_token(text(n, src)));
+            return;
+        }
+        // `'x'` and `"x"` are the same text to check against (`contains('x')`).
+        "char_literal" => {
+            let t = text(n, src);
+            match t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                Some(inner) if !t.starts_with("b'") => out.push(format!("S:{inner}")),
+                _ => out.push(t.to_string()),
+            }
             return;
         }
         _ => {}
@@ -435,6 +496,7 @@ fn norm(mut t: Vec<String>) -> Vec<String> {
         if t.len() == 6 && t[0] == "String" && t[1] == "::" && t[2] == "from" && t[3] == "(" && t[5] == ")" && t[4].starts_with("S:") {
             t = vec![t[4].clone()];
         }
+        t = owned_strings(t);
         if t.len() >= 4 && t[0] == "vec" && t[1] == "!" && t[2] == "[" && close_of(&t, 2) == Some(t.len() - 1) {
             t.drain(..2);
         }
@@ -446,6 +508,40 @@ fn norm(mut t: Vec<String>) -> Vec<String> {
             return t;
         }
     }
+}
+
+/// A string literal made a `String` (`"a".to_string()`, `"a".to_owned()`,
+/// `"a".into()`, `String::from("a")`) anywhere in `t` is the literal itself.
+fn owned_strings(t: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(t.len());
+    let mut i = 0;
+    while i < t.len() {
+        let s = |k: usize| t.get(k).map(String::as_str);
+        if t[i].starts_with("S:")
+            && s(i + 1) == Some(".")
+            && matches!(s(i + 2), Some("to_string" | "to_owned" | "into"))
+            && s(i + 3) == Some("(")
+            && s(i + 4) == Some(")")
+        {
+            out.push(t[i].clone());
+            i += 5;
+            continue;
+        }
+        if t[i] == "String"
+            && s(i + 1) == Some("::")
+            && s(i + 2) == Some("from")
+            && s(i + 3) == Some("(")
+            && s(i + 4).is_some_and(|x| x.starts_with("S:"))
+            && s(i + 5) == Some(")")
+        {
+            out.push(t[i + 4].clone());
+            i += 6;
+            continue;
+        }
+        out.push(t[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// Top-level groups of a token tree's children, split at `,`.
@@ -750,8 +846,15 @@ impl<'a, 't> Rs<'a, 't> {
             .or_else(|| scope.skip.clone())
             .or_else(|| a.cond.clone())
             .or_else(|| a.should_panic.map(|_| SHOULD_PANIC.to_string()));
-        let locals = self.locals(body);
-        let lmap: HashMap<String, Vec<String>> = locals.iter().cloned().collect();
+        let written = self.locals(body);
+        let lmap: HashMap<String, Vec<String>> = written.iter().cloned().collect();
+        // The engine inlines one level; resolve a local bound to another first
+        // (`let r = parse(..); let Ok(v) = r else ..` makes `v` stand for `parse(..)`).
+        let mut locals: Vec<(String, Vec<String>)> = Vec::new();
+        for (name, v) in written {
+            let v = substitute(&v, &locals);
+            locals.push((name, v));
+        }
         let body_toks = self.toks(body);
         let w = Walker { rs: self, module: path, body_toks: &body_toks, locals: &lmap };
         let mut assertions = Vec::new();
@@ -817,18 +920,59 @@ impl<'a, 't> Rs<'a, 't> {
         }
     }
 
-    /// `let name = value;` in a test body, outside closures and nested functions.
+    /// `Some(v)`, `Ok(v)` or `Err(e)` matched against `value`: the name bound and
+    /// what it stands for (`value` itself for `Some`/`Ok`, as `value.unwrap()`
+    /// reads; `value.unwrap_err()` for `Err`).
+    fn unwrapped(&self, pat: Node, value: Node) -> Option<(String, Vec<String>)> {
+        let pat = if pat.kind() == "match_pattern" { named_children(pat).into_iter().next()? } else { pat };
+        if pat.kind() != "tuple_struct_pattern" {
+            return None;
+        }
+        let ty = pat.child_by_field_name("type").map(|t| text(t, self.src))?;
+        let inner: Vec<Node> = named_children(pat).into_iter().filter(|c| !is_comment(*c)).skip(1).collect();
+        let [b] = inner.as_slice() else { return None };
+        if b.kind() != "identifier" || text(*b, self.src) == "_" {
+            return None;
+        }
+        let v = norm(self.toks(value));
+        let stands = match ty {
+            "Some" | "Ok" => v,
+            "Err" => [v, vec![".".into(), "unwrap_err".into(), "(".into(), ")".into()]].concat(),
+            _ => return None,
+        };
+        Some((text(*b, self.src).to_string(), stands))
+    }
+
+    /// `let name = value;` in a test body, outside closures and nested functions,
+    /// and the names `let Some(v) = x else`, `if let Ok(v) = r` and the arms of a
+    /// `match` bind to the unwrapped value.
     fn locals(&self, body: Node) -> Vec<(String, Vec<String>)> {
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
-            if n.kind() == "let_declaration"
-                && let (Some(p), Some(v)) = (n.child_by_field_name("pattern"), n.child_by_field_name("value"))
-                && p.kind() == "identifier"
-            {
-                let name = text(p, self.src).to_string();
+            let mut found: Vec<(String, Vec<String>)> = Vec::new();
+            match n.kind() {
+                "let_declaration" | "let_condition" => {
+                    if let (Some(p), Some(v)) = (n.child_by_field_name("pattern"), n.child_by_field_name("value")) {
+                        if p.kind() == "identifier" {
+                            found.push((text(p, self.src).to_string(), norm(self.toks(v))));
+                        } else {
+                            found.extend(self.unwrapped(p, v));
+                        }
+                    }
+                }
+                "match_expression" => {
+                    if let (Some(v), Some(b)) = (n.child_by_field_name("value"), n.child_by_field_name("body")) {
+                        for arm in named_children(b).into_iter().filter(|a| a.kind() == "match_arm") {
+                            found.extend(arm.child_by_field_name("pattern").and_then(|p| self.unwrapped(p, v)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for (name, v) in found {
                 if !out.iter().any(|(k, _)| *k == name) {
-                    out.push((name, self.toks(v)));
+                    out.push((name, v));
                 }
             }
             if matches!(n.kind(), "closure_expression" | "function_item") && n != body {
@@ -914,14 +1058,14 @@ impl<'a, 't> Rs<'a, 't> {
             let mut cur: Vec<Node> = Vec::new();
             for k in &inner[..stop] {
                 if k.kind() == "," {
-                    vals.push(self.toks_of(&cur));
+                    vals.push(owned_strings(self.toks_of(&cur)));
                     cur.clear();
                 } else if !is_comment(*k) {
                     cur.push(*k);
                 }
             }
             if !cur.is_empty() {
-                vals.push(self.toks_of(&cur));
+                vals.push(owned_strings(self.toks_of(&cur)));
             }
             let mut skipped = false;
             if inner.get(stop).is_some_and(|k| k.kind() == "=>") {
@@ -1082,15 +1226,15 @@ impl<'a, 't> Rs<'a, 't> {
             let (first, last) = (*el.first()?, *el.last()?);
             src.push((line(first), lang::snippet_str(&self.src[first.start_byte()..last.end_byte()])));
             if n_names <= 1 {
-                rows.push(Row::Positional(vec![self.toks_of(&el)]));
+                rows.push(Row::Positional(vec![owned_strings(self.toks_of(&el))]));
                 continue;
             }
             let fields: Vec<Vec<String>> = match el.as_slice() {
                 [t] if t.kind() == "tuple_expression" => {
-                    named_children(*t).into_iter().filter(|c| !is_comment(*c)).map(|c| self.toks(c)).collect()
+                    named_children(*t).into_iter().filter(|c| !is_comment(*c)).map(|c| owned_strings(self.toks(c))).collect()
                 }
                 [t] if t.kind() == "token_tree" && text(*t, self.src).starts_with('(') => {
-                    tt_groups(*t).iter().map(|g| self.toks_of(g)).collect()
+                    tt_groups(*t).iter().map(|g| owned_strings(self.toks_of(g))).collect()
                 }
                 _ => return None,
             };
@@ -1401,6 +1545,11 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                             self.walk(b, Ctx { uncalled: ctx.uncalled || !called, ..ctx }, out);
                         }
                     }
+                    (Some(p), Some(v)) if text(p, src) == "_" && self.discarded_unwrap(v).is_some() => {
+                        if let Some(a) = self.discarded_unwrap(v) {
+                            self.push(a, &ctx, out);
+                        }
+                    }
                     (_, Some(v)) => self.walk(v, ctx, out),
                     _ => {}
                 }
@@ -1414,7 +1563,37 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     }
                 }
             }
+            "expression_statement" => {
+                let e = expr_of(node);
+                if let Some(a) = self.discarded_unwrap(e) {
+                    self.push(a, &ctx, out);
+                    return;
+                }
+                for ch in named_children(node) {
+                    self.walk(ch, ctx, out);
+                }
+            }
             "if_expression" => self.if_expr(node, ctx, out),
+            "match_expression" => {
+                // `Ok(_) => panic!(..)` checks that the value is not `Ok`.
+                let value = node.child_by_field_name("value");
+                if let Some(v) = value {
+                    self.walk(v, ctx, out);
+                }
+                let Some(body) = node.child_by_field_name("body") else { return };
+                for arm in named_children(body) {
+                    let pat = arm.child_by_field_name("pattern");
+                    let res = arm.child_by_field_name("value");
+                    match (value, pat, res) {
+                        (Some(v), Some(p), Some(r)) if self.fails(r) && !matches!(text(p, src).trim(), "_" | "") => {
+                            let a = self.pattern_check(norm(rs.toks(v)), rs.toks(p), false, arm);
+                            self.push(a, &ctx, out);
+                        }
+                        (_, _, Some(r)) => self.walk(r, ctx, out),
+                        _ => {}
+                    }
+                }
+            }
             "call_expression" => {
                 if let Some(v) = self.call(node, ctx) {
                     out.extend(v);
@@ -1431,6 +1610,37 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 }
             }
         }
+    }
+
+    /// A match arm that fails the test: `panic!(..)`, `unreachable!()`, or a block that does.
+    fn fails(&self, e: Node) -> bool {
+        match e.kind() {
+            "macro_invocation" => matches!(macro_name(e, self.src()), Some("panic" | "unreachable")),
+            "block" => self.rs.fail_block(e),
+            _ => false,
+        }
+    }
+
+    /// `r.unwrap();`, `r.expect("..");`, `r?;` or `r.unwrap_err();` on a variable,
+    /// the value thrown away: the statement only checks `r`, as
+    /// `assert!(r.is_ok())` does. An unwrap whose value is used, or on a call
+    /// (`fs::write(..).unwrap()`), is setup, not a check.
+    fn discarded_unwrap(&self, e: Node<'t>) -> Option<Assertion> {
+        let rs = self.rs;
+        let (recv, fam) = match e.kind() {
+            "try_expression" => (named_children(e).into_iter().find(|c| !is_comment(*c))?, "ok"),
+            "call_expression" => {
+                let f = e.child_by_field_name("function").filter(|f| f.kind() == "field_expression")?;
+                let fam = match field_text(f, "field", rs.src).as_str() {
+                    "unwrap" | "expect" => "ok",
+                    "unwrap_err" | "expect_err" => "raises",
+                    _ => return None,
+                };
+                (f.child_by_field_name("value")?, fam)
+            }
+            _ => return None,
+        };
+        (recv.kind() == "identifier").then(|| rs.asr(fam, 1, vec![text(recv, rs.src).to_string()], Vec::new(), e))
     }
 
     /// `if true { return; }`: nothing after it runs.
@@ -1848,6 +2058,17 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
     }
 
     fn compare(&self, op: &str, l: Node<'t>, r: Node<'t>, at: Node<'t>) -> Assertion {
+        let rs = self.rs;
+        // `v.len() > 0`, `v.len() != 0`, `1 <= v.len()`: what `!v.is_empty()` checks.
+        let (lt, rt) = (norm(rs.toks(l)), norm(rs.toks(r)));
+        let non_empty = match (len_of(&lt), len_of(&rt), lt.as_slice(), rt.as_slice()) {
+            (Some(x), None, _, [n]) if (matches!(op, ">" | "!=") && n == "0") || (op == ">=" && n == "1") => Some(x),
+            (None, Some(x), [n], _) if (matches!(op, "<" | "!=") && n == "0") || (op == "<=" && n == "1") => Some(x),
+            _ => None,
+        };
+        if let Some(x) = non_empty {
+            return rs.asr("truthy", 1, norm(x), Vec::new(), at);
+        }
         let (la, ra) = (Arg { nodes: vec![l] }, Arg { nodes: vec![r] });
         match op {
             "==" => self.eq(&la, &ra, at),
@@ -1881,11 +2102,6 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 }
             }
         }
-        let len_of = |t: &[String]| -> Option<Vec<String>> {
-            let n = t.len();
-            (n > 4 && t[n - 4] == "." && matches!(t[n - 3].as_str(), "len" | "count") && t[n - 2] == "(" && t[n - 1] == ")")
-                .then(|| t[..n - 4].to_vec())
-        };
         let (lt, rt) = (norm(rs.toks_of(&l.nodes)), norm(rs.toks_of(&r.nodes)));
         for (a, b) in [(&lt, &rt), (&rt, &lt)] {
             if let Some(x) = len_of(a)
@@ -1946,6 +2162,13 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         }
         if positive { mk("matches", 2, p) } else { mk("not_matches", 1, p) }
     }
+}
+
+/// `x` for the tokens of `x.len()` or `x.count()`.
+fn len_of(t: &[String]) -> Option<Vec<String>> {
+    let n = t.len();
+    (n > 4 && t[n - 4] == "." && matches!(t[n - 3].as_str(), "len" | "count") && t[n - 2] == "(" && t[n - 1] == ")")
+        .then(|| t[..n - 4].to_vec())
 }
 
 fn invert(op: &str) -> Option<&'static str> {

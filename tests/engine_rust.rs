@@ -214,6 +214,22 @@ fn integration_test_deleted_with_its_source_only_warns() {
 }
 
 #[test]
+fn source_deleted_with_its_tests_moved_out_is_clean() {
+    // The module moved to `src/cart/mod.rs` (git shows a delete and an add).
+    let r = change(&[(F, Some(&cart(BASE_TWO)), None), ("src/cart/mod.rs", None, Some(&cart(BASE_TWO)))]);
+    expect_clean(&r);
+    // The test module moved to its own file: `#[cfg(test)] mod tests;` and `src/cart/tests.rs`.
+    let outer = format!("{SRC}\n#[cfg(test)]\nmod tests;\n");
+    let inner = format!("use super::*;\n\n{}", BASE_TWO.replace("\n    ", "\n").trim_start());
+    let r = change(&[(F, Some(&cart(BASE_TWO)), Some(&outer)), ("src/cart/tests.rs", None, Some(&inner))]);
+    expect_clean(&r);
+    // The source deleted, its unit tests moved to an integration test that still runs them.
+    let it = "use shop::total;\n\n#[test]\nfn sums_items() {\n    assert_eq!(total(&[30, 60]), 90);\n}\n\n#[test]\nfn empty_is_zero() {\n    assert_eq!(total(&[]), 0);\n}\n";
+    let r = change(&[(F, Some(&cart(BASE_TWO)), None), ("src/shop.rs", None, Some(SRC)), ("tests/shop.rs", None, Some(it))]);
+    expect_clean(&r);
+}
+
+#[test]
 fn unit_tests_removed_from_a_kept_source_are_deleted() {
     let r = edit(&cart(BASE_TWO), SRC);
     expect(&r, &["deleted-test cart::tests::empty_is_zero", "deleted-test cart::tests::sums_items"]);
@@ -317,6 +333,7 @@ fn error_checks_compare_by_strength() {
         ("assert!(matches!(r, Err(Error::Io(_))));", "assert!(r.is_err());"),
         ("assert!(matches!(r, Err(Error::Empty)));", "assert!(matches!(r, Err(_)));"),
         ("let err = r.unwrap_err();\n        assert_eq!(err.kind(), ErrorKind::Invalid);", "assert!(r.is_err());"),
+        ("match r {\n            Err(e) => assert_eq!(e.to_string(), \"bad input\"),\n            Ok(_) => panic!(\"no error\"),\n        }", "assert!(r.is_err());"),
     ];
     for (b, a) in weaker {
         expect(&edit(&e(b), &e(a)), &["weakened-assertion cart::tests::checks_total"]);
@@ -327,6 +344,9 @@ fn error_checks_compare_by_strength() {
         ("assert!(r.is_err());", "assert!(matches!(r, Err(Error::Empty)));"),
         ("assert!(r.is_ok());", "assert_eq!(r.unwrap(), 5);"),
         ("assert_eq!(r.unwrap_err().kind(), ErrorKind::Invalid);", "let err = r.unwrap_err();\n        assert_eq!(err.kind(), ErrorKind::Invalid);"),
+        ("assert_eq!(r.unwrap_err().to_string(), \"bad input\");", "match r {\n            Err(e) => assert_eq!(e.to_string(), \"bad input\"),\n            Ok(_) => panic!(\"no error\"),\n        }"),
+        ("assert_eq!(r.unwrap(), 5);", "if let Ok(v) = r {\n            assert_eq!(v, 5);\n        } else {\n            panic!(\"failed\");\n        }"),
+        ("assert_eq!(r.unwrap(), 5);", "let Ok(v) = r else { panic!(\"failed\") };\n        assert_eq!(v, 5);"),
     ];
     for (b, a) in stronger {
         expect_clean(&edit(&e(b), &e(a)));
@@ -488,6 +508,15 @@ fn loop_over_a_literal_list_is_a_table() {
     expect(&r, &[&format!("deleted-test {T}")]);
 }
 
+#[test]
+fn plain_tests_folded_into_a_loop_with_owned_strings_are_clean() {
+    let base = one("        assert_eq!(greet(\"ann\"), \"hi ann\");\n        assert_eq!(greet(\"bob\".to_string()), \"hi bob\");");
+    let looped = one("        for (name, want) in [(\"ann\".to_string(), \"hi ann\"), (\"bob\".to_owned(), \"hi bob\")] {\n            assert_eq!(greet(name), want);\n        }");
+    let two = cart("    #[test]\n    fn ann() {\n        assert_eq!(greet(\"ann\"), \"hi ann\");\n    }\n\n    #[test]\n    fn bob() {\n        assert_eq!(greet(\"bob\".to_string()), \"hi bob\");\n    }\n");
+    expect_clean(&edit(&base, &looped));
+    expect(&edit(&two, &looped.replace("fn checks_total", "fn greets")), &[]);
+}
+
 // 6. Other test forms.
 
 #[test]
@@ -503,6 +532,72 @@ fn async_and_proptest_tests() {
     let gone = &base[base.find("proptest!").unwrap()..];
     let r = change(&[("tests/api.rs", Some(base), Some(gone))]);
     expect(&r, &["deleted-test fetches"]);
+}
+
+// Sweep regressions (clap): a string literal turned into a `String` another way
+// is the same value, also inside a struct or a list.
+#[test]
+fn string_conversions_inside_values_are_the_same_value() {
+    let b = one("        assert_eq!(Opt { s: \"foo\".to_string(), v: vec![\"a\".to_string()] }, parse(&[\"foo\"]).unwrap());");
+    for a in [
+        "assert_eq!(Opt { s: \"foo\".to_owned(), v: vec![\"a\".to_owned()] }, parse(&[\"foo\"]).unwrap());",
+        "assert_eq!(Opt { s: String::from(\"foo\"), v: vec![\"a\".into()] }, parse(&[\"foo\"]).unwrap());",
+    ] {
+        expect_clean(&edit(&b, &one(&format!("        {a}"))));
+    }
+    let r = edit(&b, &one("        assert_eq!(Opt { s: \"bar\".to_owned(), v: vec![\"a\".to_owned()] }, parse(&[\"foo\"]).unwrap());"));
+    expect(&r, &[]);
+    assert_eq!(warned(&r), [format!("changed-expected-value {T}")]);
+}
+
+// Sweep regression (clap): tree-sitter-rust 0.24 cannot read a macro named like a
+// primitive type (snapbox `str![[...]]`); the file is read with the name blanked.
+#[test]
+fn macro_named_like_a_primitive_type_parses() {
+    let check = |expected: &str| {
+        one(&format!("        let help = render();\n        let expected = str![[r#\"\n{expected}\n\"#]];\n        assert_data_eq!(help, expected);\n        assert_data_eq!(help, str![[\"{expected}\"]].raw());"))
+    };
+    let ft = parse_at(F, &check("Usage: cart"));
+    assert_eq!(ft.error_line, None);
+    assert_eq!(ft.tests[0].assertions.len(), 2);
+    let r = edit(&check("Usage: cart"), &check("Usage: cart [OPTIONS]"));
+    expect(&r, &[]);
+    // The check against the local `expected` matches as written; the inline one warns.
+    assert_eq!(warned(&r), [format!("changed-expected-value {T}")]);
+    // A real syntax error next to it is still reported.
+    let broken = check("Usage: cart").replace("let help = render();", "let help = render(;");
+    let r = edit(&check("Usage: cart"), &broken);
+    assert!(found(&r).iter().any(|f| f.starts_with("unparsed-file")), "{:#?}", r.findings);
+}
+
+// Honest rewrites clippy suggests (`len_zero`, `single_char_pattern`), and a
+// result checked by unwrapping it and throwing the value away.
+#[test]
+fn clippy_style_rewrites_are_clean() {
+    let pairs = [
+        ("assert!(v.len() > 0);", "assert!(!v.is_empty());"),
+        ("assert!(v.len() != 0);", "assert!(!v.is_empty());"),
+        ("assert!(v.len() >= 1);", "assert!(!v.is_empty());"),
+        ("assert!(0 < v.len());", "assert!(!v.is_empty());"),
+        ("assert!(v.len() == 0);", "assert!(v.is_empty());"),
+        ("assert_eq!(v.len(), 0);", "assert!(v.is_empty());"),
+        ("assert!(s.contains(\"x\"));", "assert!(s.contains('x'));"),
+        ("assert!(s.starts_with(\"-\"));", "assert!(s.starts_with('-'));"),
+        ("assert!(r.is_ok());", "r.unwrap();"),
+        ("assert!(r.is_ok());", "r.expect(\"parse\");"),
+        ("assert!(r.is_ok());", "r?;"),
+        ("assert!(r.is_ok());", "let _ = r.unwrap();"),
+    ];
+    let body = |c: &str| one(&format!("        let v = items();\n        let s = name();\n        let r = parse(&s);\n        {c}"));
+    for (b, a) in pairs {
+        expect_clean(&edit(&body(b), &body(a)));
+        expect_clean(&edit(&body(a), &body(b)));
+    }
+    // A value check replaced by an unwrap that throws the value away is looser.
+    expect(&edit(&body("assert_eq!(r, Ok(5));"), &body("r.unwrap();")), &[&format!("weakened-assertion {T}")]);
+    // An unwrap in setup is not a check: changing it is not reported.
+    let setup = |c: &str| one(&format!("        {c}\n        assert_eq!(total(&[1]), 1);"));
+    expect_clean(&edit(&setup("std::fs::write(\"a\", \"x\").unwrap();"), &setup("std::fs::write(\"b\", \"y\")?;")));
 }
 
 // 7. unparsed-file
