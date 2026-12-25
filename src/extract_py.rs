@@ -8,6 +8,9 @@ use crate::lang::{self, Lang, line, named_children, snippet, text};
 use crate::suite::{Assertion, Ctx, FileTests, Param, Row, TestCase, Uncollected};
 
 const LANG: Lang = Lang::Py;
+/// The rows of a table, whether each is marked skip or xfail, and the line and
+/// one-line text of each.
+type Table = (Vec<Row>, Vec<bool>, Vec<(usize, String)>);
 
 #[derive(Clone, Copy)]
 struct Helper<'t> {
@@ -732,17 +735,19 @@ impl<'a, 't> Py<'a, 't> {
     /// The rows of a literal table, and for each row whether it is marked skip or
     /// xfail: `pytest.param(..., marks=pytest.mark.skip)`, or the old
     /// `pytest.mark.xfail(...)(case)`, whose values are those of `case`.
-    fn rows(&self, table: Node<'t>, n_names: usize) -> Option<(Vec<Row>, Vec<bool>)> {
+    fn rows(&self, table: Node<'t>, n_names: usize) -> Option<Table> {
         let table = unparen(table);
         if !matches!(table.kind(), "list" | "tuple" | "set") {
             return None;
         }
         let mut rows = Vec::new();
         let mut skipped = Vec::new();
+        let mut src = Vec::new();
         for el in named_children(table) {
             if el.kind() == "comment" {
                 continue;
             }
+            src.push((line(el), snippet(el, self.src)));
             let (el, mut skip) = match self.old_style_mark(el) {
                 Some(case) => (case, true),
                 None => (el, false),
@@ -767,7 +772,7 @@ impl<'a, 't> Py<'a, 't> {
             }
             skipped.push(skip);
         }
-        Some((rows, skipped))
+        Some((rows, skipped, src))
     }
 
     /// `pytest.mark.skipif(...)(case)` or `pytest.mark.xfail(...)(case)`: the case.
@@ -786,7 +791,7 @@ impl<'a, 't> Py<'a, 't> {
     fn parametrize(&self, decorators: &[Node<'t>]) -> (Option<Param>, usize) {
         let mut names = Vec::new();
         let mut table = Vec::new();
-        let mut rows: Option<(Vec<Row>, Vec<bool>)> = None;
+        let mut rows: Option<Table> = None;
         let mut count = 0;
         let mut skips = 0;
         for d in decorators {
@@ -832,8 +837,8 @@ impl<'a, 't> Py<'a, 't> {
         if count == 0 {
             return (None, 0);
         }
-        let (rows, row_skipped) = rows.map_or((None, Vec::new()), |(r, s)| (Some(r), s));
-        (Some(Param { names, rows, row_skipped, table }), skips)
+        let (rows, row_skipped, row_src) = rows.map_or((None, Vec::new(), Vec::new()), |(r, s, l)| (Some(r), s, l));
+        (Some(Param { names, rows, row_skipped, row_src, table }), skips)
     }
 
     fn loop_param(&self, body: Node<'t>) -> Option<Param> {
@@ -857,8 +862,9 @@ impl<'a, 't> Py<'a, 't> {
                     }
                     names.reverse();
                     let table = self.resolve(right, Some(body));
-                    let (rows, row_skipped) = self.rows(table, names.len()).map_or((None, Vec::new()), |(r, s)| (Some(r), s));
-                    return Some(Param { names, rows, row_skipped, table: self.toks(table) });
+                    // The rows of a loop are not compared one by one: `row_src` stays empty.
+                    let (rows, row_skipped) = self.rows(table, names.len()).map_or((None, Vec::new()), |(r, s, _)| (Some(r), s));
+                    return Some(Param { names, rows, row_skipped, row_src: Vec::new(), table: self.toks(table) });
                 }
             }
             if matches!(n.kind(), "function_definition" | "class_definition") && n != body {

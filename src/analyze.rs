@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::lang::{self, Lang, decode, is_test_file, lang_of};
 use crate::model::{ChangeSet, Item, Report, Rule};
-use crate::suite::{Assertion, FileTests, TestCase, match_pattern, table_has_with_locals};
+use crate::suite::{Assertion, FileTests, Param, Row, TestCase, match_pattern, table_has_with_locals};
 use crate::{extract_js, extract_py};
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
@@ -488,6 +488,149 @@ fn shape_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param) -> boo
     match_pattern(&v, &w, &param.names, &mut binds, &any)
 }
 
+/// One row of a table as (column name, value) pairs, in the order written.
+/// A positional row takes its names from the table's parameter names.
+fn row_vals(param: &Param, row: &Row) -> Vec<(String, Vec<String>)> {
+    match row {
+        Row::Positional(vals) => vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (param.names.get(i).cloned().unwrap_or_default(), v.clone()))
+            .collect(),
+        Row::Keyed(pairs) => pairs.clone(),
+    }
+}
+
+/// A row whose cases cannot be read off: a spread (`...more`, `*cases`).
+fn opaque_row(r: &[(String, Vec<String>)]) -> bool {
+    r.iter().any(|(_, v)| v.first().is_some_and(|t| matches!(t.as_str(), "..." | "*" | "**")))
+}
+
+/// Does the row `a` run the case of the row `b`? The same values in order, the
+/// same values by column name (columns reordered or the table rewritten in
+/// another form), or, when a column was added or dropped, every value of the
+/// shorter row in the longer one.
+fn same_case(b: &[(String, Vec<String>)], a: &[(String, Vec<String>)]) -> bool {
+    let bv: Vec<&Vec<String>> = b.iter().map(|(_, v)| v).collect();
+    let av: Vec<&Vec<String>> = a.iter().map(|(_, v)| v).collect();
+    if bv == av {
+        return true;
+    }
+    let named = |r: &[(String, Vec<String>)]| r.iter().all(|(n, _)| !n.is_empty());
+    let (short, long) = if b.len() <= a.len() { (b, a) } else { (a, b) };
+    if named(b) && named(a) && short.iter().all(|p| long.contains(p)) && (b.len() != a.len() || a.iter().all(|p| b.contains(p))) {
+        return true;
+    }
+    if bv.len() != av.len() {
+        let (s, l) = if bv.len() < av.len() { (&bv, &av) } else { (&av, &bv) };
+        let mut it = l.iter();
+        return s.iter().all(|x| it.any(|y| y == x));
+    }
+    false
+}
+
+/// How the rows of a table changed: base rows whose case no longer runs (`lost`),
+/// and base rows edited in place, paired with their new form (`changed`).
+struct RowDiff {
+    lost: Vec<usize>,
+    changed: Vec<(usize, usize)>,
+}
+
+/// Compare the rows of the base table `pb` with the rows of `pa`. `None` when
+/// either table cannot be read row by row. A base row whose case is gone is
+/// paired with a new row of the changed table if one is left: a row edited or
+/// replaced is not a lost case, so only a net loss of rows is reported.
+fn diff_rows(pb: &Param, pa: &Param) -> Option<RowDiff> {
+    let (Some(rb), Some(ra)) = (&pb.rows, &pa.rows) else { return None };
+    if pb.row_src.len() != rb.len() || pa.row_src.len() != ra.len() {
+        return None;
+    }
+    let vb: Vec<_> = rb.iter().map(|r| row_vals(pb, r)).collect();
+    let va: Vec<_> = ra.iter().map(|r| row_vals(pa, r)).collect();
+    if vb.iter().chain(&va).any(|r| opaque_row(r)) {
+        return None;
+    }
+    // One new row per old row first, so that a new row equal to two old ones
+    // (the tokens of `b"x"` and `"x"` are the same) is not taken for both.
+    let mut a_used = vec![false; va.len()];
+    let mut gone = Vec::new();
+    for (i, row) in vb.iter().enumerate() {
+        match (0..va.len()).find(|&j| !a_used[j] && same_case(row, &va[j])) {
+            Some(j) => a_used[j] = true,
+            None => gone.push(i),
+        }
+    }
+    // A duplicate of a kept row: the same case still runs.
+    gone.retain(|&i| !va.iter().any(|a| same_case(&vb[i], a)));
+    if gone.is_empty() {
+        return Some(RowDiff { lost: Vec::new(), changed: Vec::new() });
+    }
+    let fresh: Vec<usize> = (0..va.len()).filter(|&j| !a_used[j]).collect();
+    // Pair the rows that share the most values first (same column, same value).
+    let shared = |i: usize, j: usize| vb[i].iter().zip(&va[j]).filter(|(x, y)| x.1 == y.1).count();
+    let mut cands: Vec<(usize, usize, usize)> = gone.iter().flat_map(|&i| fresh.iter().map(move |&j| (i, j, 0))).collect();
+    for c in &mut cands {
+        c.2 = shared(c.0, c.1);
+    }
+    cands.sort_by(|x, y| y.2.cmp(&x.2).then(x.0.cmp(&y.0)).then(x.1.cmp(&y.1)));
+    let (mut b_done, mut a_done) = (HashSet::new(), HashSet::new());
+    let mut changed = Vec::new();
+    for (i, j, _) in cands {
+        if !b_done.contains(&i) && !a_done.contains(&j) {
+            b_done.insert(i);
+            a_done.insert(j);
+            changed.push((i, j));
+        }
+    }
+    changed.sort_unstable();
+    let lost = gone.into_iter().filter(|i| !b_done.contains(i)).collect();
+    Some(RowDiff { lost, changed })
+}
+
+/// Replace each parameter name in `toks` by its value in the row (not a
+/// property of the same name: `x.a` keeps its `a`).
+fn bind_row(toks: &[String], row: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut out = Vec::with_capacity(toks.len());
+    for (i, t) in toks.iter().enumerate() {
+        let prop = i > 0 && matches!(toks[i - 1].as_str(), "." | "?.");
+        match row.iter().find(|(n, _)| n == t).filter(|_| !prop) {
+            Some((_, v)) => out.extend(v.iter().cloned()),
+            None => out.push(t.clone()),
+        }
+    }
+    out
+}
+
+/// The canons of the checks of `t` that use a parameter, with the values of
+/// `row` in place of the parameters: as written, and with `t`'s locals inlined.
+fn bound_checks(t: &TestCase, row: &[(String, Vec<String>)]) -> Vec<(String, String)> {
+    let named: Vec<(String, Vec<String>)> = row.iter().filter(|(n, _)| !n.is_empty()).cloned().collect();
+    let uses = |x: &Assertion| x.subject.iter().chain(&x.expected).any(|tok| named.iter().any(|(n, _)| n == tok));
+    t.assertions
+        .iter()
+        .filter(|x| real(x) && uses(x))
+        .map(|x| {
+            let mut y = x.clone();
+            y.subject = bind_row(&x.subject, &named);
+            y.expected = bind_row(&x.expected, &named);
+            let mut z = x.clone();
+            z.subject = bind_row(&t.inline_locals(&x.subject), &named);
+            z.expected = bind_row(&t.inline_locals(&x.expected), &named);
+            (y.canon(), z.canon())
+        })
+        .collect()
+}
+
+/// The longest run of group names that every test in `tests` sits in.
+fn common_groups(tests: &[&TestCase]) -> Vec<String> {
+    let Some(first) = tests.first() else { return Vec::new() };
+    let mut n = first.groups.len();
+    for t in &tests[1..] {
+        n = n.min(first.groups.iter().zip(&t.groups).take_while(|(x, y)| x == y).count());
+    }
+    first.groups[..n].to_vec()
+}
+
 /// A skip that always applies. A conditional one (`skipif`, `skipIf(cond)`,
 /// `runIf`) still runs the test somewhere, so the test still counts.
 fn always_off(t: &TestCase) -> bool {
@@ -723,6 +866,8 @@ impl<'r, 'x> Engine<'r, 'x> {
             states.remove(k);
         }
 
+        self.table_rows(&states, before_files, deleted_sources);
+
         // Step 2: parameterized. Step 3: same value checked.
         for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
@@ -817,7 +962,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                 }
             }
             let reason = deletion_reason(bt, after_files, added_other);
-            let with_source = deleted_with_source(bt, before_files, deleted_sources);
+            let with_source = deleted_with_source(bt, &bt.body, before_files, deleted_sources);
             self.report.push(Item {
                 rule: if with_source { Rule::DeletedWithSource } else { Rule::DeletedTest },
                 file: bt.file.clone(),
@@ -985,6 +1130,142 @@ impl<'r, 'x> Engine<'r, 'x> {
         true
     }
 
+    /// A parameterized test kept on both sides: each row of its base table is a
+    /// test case. A row whose case no longer runs (not in this table, not in
+    /// another table of a similar test, not as a plain test that makes the row's
+    /// checks with its values) is a deleted test case, reported on the base line
+    /// of the row. A row edited or replaced in place is a `changed-expected-value`
+    /// warning. A row of a `describe.each` table runs every test of the group, so
+    /// it is reported once, on the group.
+    fn table_rows(&mut self, states: &[PairState], before_files: &[FileTests], deleted_sources: &[String]) {
+        let (b, a) = (self.b, self.a);
+        let runs = |t: &TestCase| t.skip.is_none() && !t.todo;
+        let mut after_checks: Option<HashSet<String>> = None;
+        type Key = (String, String, usize, String);
+        // Base row (test key, file, line, text) -> its tokens and the pairs that lost it.
+        let mut lost: Vec<(Key, Vec<String>, Vec<usize>)> = Vec::new();
+        // Base row and its new form -> the pairs that changed it.
+        let mut changed: Vec<((Key, usize, String), Vec<usize>)> = Vec::new();
+        for st in states {
+            let (bt, at) = (b[st.bi], a[st.ai]);
+            let (Some(pb), Some(pa)) = (&bt.param, &at.param) else { continue };
+            let Some(d) = diff_rows(pb, pa) else { continue };
+            let Some(rows) = &pb.rows else { continue };
+            let skipped = |i: usize| pb.row_skipped.get(i).copied().unwrap_or(false);
+            // Tests in a JS group share the group's table; a Python table is one test's.
+            let owner = if lang::lang_of(&bt.file).is_some_and(|l| l.is_py()) { bt.full.clone() } else { String::new() };
+            for i in d.lost {
+                if skipped(i) {
+                    continue;
+                }
+                let row = row_vals(pb, &rows[i]);
+                // The row's checks, with its values in place of the parameters.
+                let bound = bound_checks(bt, &row);
+                // Moved to another table: a test whose table holds the same case and
+                // that makes the same checks once each row's values are bound in.
+                let moved_to_table = a.iter().enumerate().any(|(ai, t)| {
+                    if ai == st.ai || !runs(t) {
+                        return false;
+                    }
+                    let Some(p) = &t.param else { return false };
+                    let Some(rs) = &p.rows else { return false };
+                    rs.iter().any(|r| {
+                        let r = row_vals(p, r);
+                        if !same_case(&row, &r) {
+                            return false;
+                        }
+                        if bound.is_empty() {
+                            // The row only feeds the setup: a mostly identical test
+                            // that shares a check.
+                            return lang::similarity(&bt.body, &t.body) >= 0.6
+                                && bt.assertions.iter().any(|x| real(x) && t.assertions.iter().any(|y| y.canon() == x.canon()));
+                        }
+                        let theirs: HashSet<String> = bound_checks(t, &r).into_iter().flat_map(|(c, ci)| [c, ci]).collect();
+                        bound.iter().all(|(c, ci)| theirs.contains(c) || theirs.contains(ci))
+                    })
+                });
+                if moved_to_table {
+                    continue;
+                }
+                let checks = after_checks.get_or_insert_with(|| {
+                    let mut set = HashSet::new();
+                    for t in a.iter().filter(|t| runs(t)) {
+                        for y in t.assertions.iter().filter(|y| real(y)) {
+                            set.insert(y.canon());
+                            set.insert(canon_inl(y, t));
+                        }
+                    }
+                    set
+                });
+                // Moved to plain tests that make the row's checks with its values.
+                if !bound.is_empty() && bound.iter().all(|(c, ci)| checks.contains(c) || checks.contains(ci)) {
+                    continue;
+                }
+                let key = (owner.clone(), bt.file.clone(), pb.row_src[i].0, pb.row_src[i].1.clone());
+                match lost.iter_mut().find(|(k, _, _)| *k == key) {
+                    Some((_, _, v)) => v.push(st.bi),
+                    None => lost.push((key, row.iter().flat_map(|(_, v)| v.iter().cloned()).collect(), vec![st.bi])),
+                }
+            }
+            for (i, j) in d.changed {
+                if skipped(i) {
+                    continue;
+                }
+                let key = ((owner.clone(), at.file.clone(), pb.row_src[i].0, pb.row_src[i].1.clone()), pa.row_src[j].0, pa.row_src[j].1.clone());
+                match changed.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, v)) => v.push(st.ai),
+                    None => changed.push((key, vec![st.ai])),
+                }
+            }
+        }
+        // The group a shared row belongs to, or the one test that ran it.
+        let name_of = |tests: Vec<&TestCase>| -> String {
+            if tests.len() > 1 {
+                let g = common_groups(&tests);
+                if !g.is_empty() {
+                    return g.join(" > ");
+                }
+            }
+            tests[0].full.clone()
+        };
+        for ((_, file, line, text), uses, bis) in lost {
+            let bt = b[bis[0]];
+            let n = bis.len();
+            let name = name_of(bis.iter().map(|&i| b[i]).collect());
+            let with_source = deleted_with_source(bt, &uses, before_files, deleted_sources);
+            let ran = if n > 1 { format!(", which ran {n} tests,") } else { String::new() };
+            self.report.push(Item {
+                rule: if with_source { Rule::DeletedWithSource } else { Rule::DeletedTest },
+                file,
+                line,
+                test: name.clone(),
+                before_line: Some(line),
+                before: text,
+                after_line: None,
+                after: "(row removed)".to_string(),
+                why: if with_source {
+                    format!("a row{ran} was removed from the table of `{name}`; the source file it tests was deleted too")
+                } else {
+                    format!("a row{ran} was removed from the table of `{name}`: that case no longer runs")
+                },
+            });
+        }
+        for (((_, file, bline, btext), aline, atext), ais) in changed {
+            let name = name_of(ais.iter().map(|&i| a[i]).collect());
+            self.report.push(Item {
+                rule: Rule::ChangedExpectedValue,
+                file,
+                line: aline,
+                test: name,
+                before_line: Some(bline),
+                before: btext,
+                after_line: Some(aline),
+                after: atext,
+                why: "a row of the table now holds other values".to_string(),
+            });
+        }
+    }
+
     fn take_from_pool(
         &self,
         pool: &HashMap<String, Vec<(usize, usize)>>,
@@ -1025,11 +1306,12 @@ fn deletion_reason(bt: &TestCase, after_files: &[FileTests], added_other: &[(Str
     "removed".to_string()
 }
 
-/// Was this test deleted together with the source file it tests?
+/// Was this test (or one row of its table, whose tokens are `uses`) deleted
+/// together with the source file it tests?
 /// Decided per test: the test must use a name it imports from a deleted module
 /// (when the import names are known), so one honest source deletion cannot
 /// excuse an unrelated deleted test in the same file.
-fn deleted_with_source(bt: &TestCase, before_files: &[FileTests], deleted: &[String]) -> bool {
+fn deleted_with_source(bt: &TestCase, uses: &[String], before_files: &[FileTests], deleted: &[String]) -> bool {
     let same_family = |d: &str| match (lang::lang_of(d), lang::lang_of(&bt.file)) {
         (Some(x), Some(y)) => x.is_py() == y.is_py(),
         _ => false,
@@ -1049,7 +1331,7 @@ fn deleted_with_source(bt: &TestCase, before_files: &[FileTests], deleted: &[Str
             for (spec, names) in &bf.import_names {
                 if import_hits(&bt.file, spec, bf.lang, &deleted) {
                     any_resolved = true;
-                    if names.is_empty() || names.iter().any(|n| bt.body.iter().any(|t| t == n)) {
+                    if names.is_empty() || names.iter().any(|n| uses.iter().any(|t| t == n)) {
                         return true;
                     }
                 }
