@@ -1,20 +1,78 @@
 name: release
 
-# Builds the binaries and attaches them to a GitHub release when it is published.
+# Builds the binaries for a release and publishes the release only after every
+# binary is attached, so `install.sh`, `install.ps1` and the action never see a
+# "latest" release without downloads.
+#
+# Start it by pushing a tag (`git push origin v0.2.0`) or by running it by hand
+# with a tag and the commit to release (the tag is created when the release is
+# published). The release notes are the tag's section of CHANGELOG.md.
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v[0-9]*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and upload to (for example v0.1.0)"
+        description: "Release tag, for example v0.2.0"
         required: true
+      target:
+        description: "Commit to release when the tag does not exist yet (default: the tag)"
+        required: false
+        default: ""
+  # Fallback for a release published by hand in the web UI: binaries are added
+  # to it (it is visible before they arrive).
+  release:
+    types: [published]
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  REF: ${{ inputs.target || github.event.release.tag_name || inputs.tag || github.ref_name }}
+
 jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+      - name: Check the version
+        shell: bash
+        run: |
+          set -eu
+          case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::not a release tag: $TAG"; exit 1 ;; esac
+          crate=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          if [ "v$crate" != "$TAG" ]; then
+            echo "::error::Cargo.toml says version $crate but the tag is $TAG"
+            exit 1
+          fi
+      - name: Create a draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG exists; binaries will be added to it"
+            exit 0
+          fi
+          version="${TAG#v}"
+          awk -v v="$version" '$0 ~ "^## " v "( |$)" {f=1; next} /^## / {if (f) exit} f' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "See CHANGELOG.md." > notes.md
+          if [ -n "$TARGET" ]; then
+            gh release create "$TAG" --draft --target "$TARGET" --title "greenwash $TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --draft --verify-tag --title "greenwash $TAG" --notes-file notes.md
+          fi
+
   build:
+    needs: draft
     strategy:
       fail-fast: false
       matrix:
@@ -32,12 +90,10 @@ jobs:
             target: x86_64-apple-darwin
             archive: tar.gz
     runs-on: ${{ matrix.os }}
-    env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.REF }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -69,3 +125,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" greenwash-*.${{ matrix.archive }} greenwash-*.${{ matrix.archive }}.sha256 --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check every binary is attached, then publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for t in x86_64-pc-windows-msvc.zip x86_64-unknown-linux-gnu.tar.gz aarch64-apple-darwin.tar.gz x86_64-apple-darwin.tar.gz; do
+            for f in "greenwash-$TAG-$t" "greenwash-$TAG-$t.sha256"; do
+              printf '%s\n' "$have" | grep -qxF "$f" || { echo "::error::missing $f"; exit 1; }
+            done
+          done
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [ "$draft" = true ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+            echo "published $TAG"
+          else
+            echo "$TAG was already published; binaries attached"
+          fi
