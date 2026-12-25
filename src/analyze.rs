@@ -295,6 +295,103 @@ fn length_contradicts(x: &Assertion, y: &Assertion) -> bool {
     on_x && m != n
 }
 
+/// Most same-file pairs the rename step compares one by one (about a second). Above it, a
+/// change that renames thousands of tests in one file (a codemod) made hundreds of millions
+/// of pairs: 20,000 renamed tests took 500 s.
+const RENAME_PAIRS: usize = 250_000;
+/// Above `RENAME_PAIRS`, how many open tests on each side of a base test's line, in its file,
+/// it is compared with; tests with the very same body are compared as well.
+const RENAME_WINDOW: usize = 32;
+
+/// Which open tests of the changed side the rename step compares a base test with: every
+/// open test when the sets are small, the open tests of the same file when they are wide
+/// (`wide`), and only the nearby ones and those with the same body when even that is more
+/// than `RENAME_PAIRS` pairs.
+struct RenamePools<'x> {
+    wide: bool,
+    narrow: bool,
+    /// Open tests of the changed side per file, in file order.
+    by_file: HashMap<&'x str, Vec<usize>>,
+    /// Open tests of the changed side per file and body, in file order (narrow only).
+    by_body: HashMap<(&'x str, &'x [String]), Vec<usize>>,
+    a: &'x [&'x TestCase],
+}
+
+impl<'x> RenamePools<'x> {
+    fn new(b: &[&TestCase], a: &'x [&'x TestCase], open_b: &[usize], open_a: &[usize], wide: bool) -> Self {
+        let mut by_file: HashMap<&str, Vec<usize>> = HashMap::new();
+        for &ai in open_a {
+            by_file.entry(a[ai].file.as_str()).or_default().push(ai);
+        }
+        let pairs: usize = open_b.iter().map(|&bi| by_file.get(b[bi].file.as_str()).map_or(0, Vec::len)).sum();
+        let narrow = wide && pairs > RENAME_PAIRS;
+        let mut by_body: HashMap<(&str, &[String]), Vec<usize>> = HashMap::new();
+        if narrow {
+            for &ai in open_a {
+                by_body.entry((a[ai].file.as_str(), a[ai].body.as_slice())).or_default().push(ai);
+            }
+        }
+        RenamePools { wide, narrow, by_file, by_body, a }
+    }
+
+    fn candidates(&self, t: &TestCase, open_a: &[usize]) -> Vec<usize> {
+        if !self.wide {
+            return open_a.to_vec();
+        }
+        let Some(list) = self.by_file.get(t.file.as_str()) else { return Vec::new() };
+        if !self.narrow {
+            return list.clone();
+        }
+        let mut out = near(self.a, list, t.line, RENAME_WINDOW);
+        if let Some(same) = self.by_body.get(&(t.file.as_str(), t.body.as_slice())) {
+            for ai in near(self.a, same, t.line, 4) {
+                if !out.contains(&ai) {
+                    out.push(ai);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The tests of `list` (tests of one file, in file order) nearest to `line`, at most `n` on
+/// each side.
+fn near(a: &[&TestCase], list: &[usize], line: usize, n: usize) -> Vec<usize> {
+    let at = list.partition_point(|&ai| a[ai].line < line);
+    list[at.saturating_sub(n)..(at + n).min(list.len())].to_vec()
+}
+
+/// Steps 2 and 3 of `match_tests` compare a base test with every open test of the same name.
+/// Thousands of tests named alike (`it('works')` in a renamed `describe`) made that
+/// quadratic, so a longer list is cut to the tests of the same file nearest to the base
+/// test's line, and the first `RENAME_WINDOW` of the list.
+struct NamePools<'x> {
+    by_file: HashMap<(&'x str, &'x str), Vec<usize>>,
+}
+
+impl<'x> NamePools<'x> {
+    fn new(a: &'x [&'x TestCase], key: impl Fn(&'x TestCase) -> &'x str) -> Self {
+        let mut by_file: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        for (ai, t) in a.iter().enumerate() {
+            by_file.entry((key(t), t.file.as_str())).or_default().push(ai);
+        }
+        NamePools { by_file }
+    }
+
+    fn pool<'l>(&self, a: &[&TestCase], list: &'l [usize], key: &str, t: &TestCase) -> std::borrow::Cow<'l, [usize]> {
+        if list.len() <= 2 * RENAME_WINDOW {
+            return std::borrow::Cow::Borrowed(list);
+        }
+        let mut out = self.by_file.get(&(key, t.file.as_str())).map(|l| near(a, l, t.line, RENAME_WINDOW)).unwrap_or_default();
+        for &ai in &list[..RENAME_WINDOW] {
+            if !out.contains(&ai) {
+                out.push(ai);
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+}
+
 fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
     let mut pair: Vec<Option<usize>> = vec![None; b.len()];
     let mut taken = vec![false; a.len()];
@@ -321,6 +418,8 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
         by_full.entry(t.full.as_str()).or_default().push(ai);
         by_short.entry(t.name.as_str()).or_default().push(ai);
     }
+    let full_pools = NamePools::new(a, |t| t.full.as_str());
+    let short_pools = NamePools::new(a, |t| t.name.as_str());
     for strict in [true, false] {
         for bi in 0..b.len() {
             if pair[bi].is_some() {
@@ -329,7 +428,8 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
             let mut best: Option<(f64, usize)> = None;
             let key = if strict { b[bi].full.as_str() } else { b[bi].name.as_str() };
             let list = if strict { by_full.get(key) } else { by_short.get(key) };
-            for &ai in list.map(|v| v.as_slice()).unwrap_or(&[]) {
+            let pools = if strict { &full_pools } else { &short_pools };
+            for &ai in pools.pool(a, list.map(|v| v.as_slice()).unwrap_or(&[]), key, b[bi]).iter() {
                 if taken[ai] {
                     continue;
                 }
@@ -387,12 +487,10 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
         let shared = bc.iter().filter(|(c, ci)| ac.contains(c) || ac.contains(ci)).count().min(na);
         (2 * shared) as f64 / (bc.len() + na) as f64
     };
+    let pools = RenamePools::new(b, a, &open_b, &open_a, wide);
     let mut cands: Vec<(f64, usize, usize)> = Vec::new();
     for &bi in &open_b {
-        for &ai in &open_a {
-            if wide && b[bi].file != a[ai].file {
-                continue;
-            }
+        for ai in pools.candidates(b[bi], &open_a) {
             let (ratio, kept) = lang::similarity_parts(&b[bi].body, &a[ai].body, 0.5);
             // A test whose new body still holds all of its old body in order is a
             // strong match even when the body grew.

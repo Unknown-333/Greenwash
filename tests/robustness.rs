@@ -145,3 +145,32 @@ fn a_long_and_chain_with_long_terms() {
     let r = compare(&[("tests/test_and.py", &before)], &[("tests/test_and.py", &after)], BUDGET);
     assert!(rules(&r).contains(&"weakened-assertion".to_string()), "{}", r.stdout);
 }
+
+fn many_tests(n: usize, name: impl Fn(usize) -> String) -> String {
+    (0..n)
+        .map(|i| format!("it('{}', () => {{\n  const r = compute({i}, 'k{i}');\n  expect(r.value).toBe({});\n  expect(r.items).toHaveLength({});\n}});\n", name(i), i * 3, i % 7))
+        .collect()
+}
+
+/// A codemod that renames every test of a large file left the rename step comparing every
+/// old test with every new one: 3,000 renamed tests took v0.2.0 17 s in release. Above
+/// 250,000 pairs each old test is compared with the 32 nearest new tests of its file on each
+/// side and with those of the same body; the renames are still found.
+#[test]
+fn thousands_of_renamed_tests_in_one_file() {
+    let before = many_tests(2500, |i| format!("should compute {i}"));
+    let after = many_tests(2500, |i| format!("computes case {i}")).replacen("it('computes case 7'", "it.skip('computes case 7'", 1);
+    let r = compare(&[("src/many.test.js", &before)], &[("src/many.test.js", &after)], BUDGET);
+    assert_eq!(rules(&r), vec!["disabled-test".to_string()], "{}", r.stdout);
+}
+
+/// Thousands of tests with one name (`it('works')`) in a renamed `describe`: each old test
+/// was compared with every new test of that name.
+#[test]
+fn thousands_of_tests_with_one_name_in_a_renamed_describe() {
+    let tests = many_tests(2500, |_| "works".to_string());
+    let before = format!("describe('Old', () => {{\n{tests}}});\n");
+    let after = format!("describe('New', () => {{\n{tests}}});\n").replacen("expect(r.value).toBe(21);", "expect(r.value).toBeDefined();", 1);
+    let r = compare(&[("src/same.test.js", &before)], &[("src/same.test.js", &after)], BUDGET);
+    assert_eq!(rules(&r), vec!["weakened-assertion".to_string()], "{}", r.stdout);
+}
