@@ -702,3 +702,66 @@ fn broken_syntax_is_unparsed() {
     let ok = before.replace("assertEquals(90, cart.total());", "var x = switch (cart.size()) { case 0 -> \"none\"; default -> \"some\"; };\n        assertEquals(90, cart.total());");
     expect(&edit(&before, &ok), &[]);
 }
+
+// 11. Regressions from the history sweep (gson, commons-lang).
+
+/// gson ed271aa1fd: a check rewritten through a new local whose value uses an
+/// older local is the same check with a new expected value, not a removed one.
+#[test]
+fn check_rewritten_through_a_local_of_a_local_warns() {
+    let before = test5(
+        "lazy",
+        "Gson gson = new GsonBuilder().lazy().create();\n        assertThat(gson.fromJson(\"10\", Object.class)).isEqualTo(new Lazy(\"10\"));",
+    );
+    let after = test5(
+        "lazy",
+        "Gson gson = new GsonBuilder().lazy().create();\n        Object number = gson.fromJson(\"10\", Object.class);\n        assertThat(number).isEqualTo(10);\n        assertThat(number).isInstanceOf(Integer.class);",
+    );
+    let r = edit(&before, &after);
+    expect(&r, &[]);
+    assert_eq!(warned(&r), ["changed-expected-value CartTest > lazy"]);
+    let dropped = test5("lazy", "Gson gson = new GsonBuilder().lazy().create();\n        Object number = gson.fromJson(\"10\", Object.class);\n        assertThat(number).isNotNull();");
+    expect(&edit(&before, &dropped), &["weakened-assertion CartTest > lazy"]);
+}
+
+/// commons-lang 26828d8d7f: a varargs helper called with several arguments.
+#[test]
+fn varargs_helpers_are_inlined() {
+    let before = test5("cleared", "final String s = build(null, null);\n        assertEquals(-1, s.indexOf(\"secret\"));");
+    let helper = |check: &str| {
+        j5(&format!(
+            "    @Test\n    void cleared() {{\n        validate(null, null);\n    }}\n\n    private void validate(final String... names) {{\n        final String s = build(names);\n        {check}\n    }}\n"
+        ))
+    };
+    let after = helper("assertEquals(-1, s.indexOf(\"secret\"));");
+    let t = &parse(&after).tests[0];
+    assert_eq!(t.assertions.len(), 1, "{:#?}", t.assertions);
+    expect(&edit(&before, &after), &[]);
+    expect(&edit(&before, &helper("assertNotNull(s);")), &["weakened-assertion CartTest > cleared"]);
+}
+
+/// Checks four helpers deep (overloads delegating to each other) still count.
+#[test]
+fn deep_helper_chains_are_followed() {
+    let src = j5(
+        r#"
+    @Test
+    void roundTrip() {
+        check(cart);
+    }
+
+    private void check(Cart c) { check(c, 1); }
+
+    private void check(Cart c, int n) { check(c, n, "x"); }
+
+    private void check(Cart c, int n, String s) { verifyTotal(c, n, s, true); }
+
+    private static void verifyTotal(Cart c, int n, String s, boolean b) {
+        assertEquals(90, c.total());
+    }
+"#,
+    );
+    let t = &parse(&src).tests[0];
+    assert_eq!(t.assertions.len(), 1, "{:#?}", t.assertions);
+    assert_eq!(t.assertions[0].subject.join(" "), "cart . total ( )");
+}

@@ -369,6 +369,15 @@ fn pick(cands: impl IntoIterator<Item = Option<String>>) -> Option<String> {
     all.iter().find(|s| !s.starts_with("conditional")).or(all.first()).cloned()
 }
 
+/// How many helpers deep a test's checks are followed.
+const MAX_INLINE: u8 = 5;
+
+fn is_varargs(m: Node) -> bool {
+    m.child_by_field_name("parameters")
+        .and_then(|ps| named_children(ps).into_iter().rfind(|p| !is_comment(*p)))
+        .is_some_and(|p| p.kind() == "spread_parameter")
+}
+
 const TEST_ANNOTATIONS: &[&str] = &["Test", "ParameterizedTest", "RepeatedTest", "Theory"];
 const SETUP_ANNOTATIONS: &[&str] = &["BeforeEach", "Before", "BeforeAll", "BeforeClass", "BeforeMethod"];
 
@@ -763,7 +772,10 @@ impl<'a, 't> Jx<'a, 't> {
     }
 
     /// `T name = value;` and `name = value` in a body, outside lambdas and
-    /// classes; the first one of each name wins.
+    /// classes; the first one of each name wins. A value that names an earlier
+    /// local holds that local's value (`gson = builder.create(); number =
+    /// gson.fromJson(...)` gives `number` the builder too), so a check
+    /// rewritten through a new local still lines up with the old one.
     fn locals(&self, body: Node) -> Vec<(String, Vec<String>)> {
         let src = self.src;
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
@@ -782,7 +794,16 @@ impl<'a, 't> Jx<'a, 't> {
             if let Some((name, v)) = pair
                 && !out.iter().any(|(k, _)| *k == name)
             {
-                out.push((name, self.toks(v)));
+                let raw = self.toks(v);
+                let mut val = Vec::with_capacity(raw.len());
+                for (i, t) in raw.iter().enumerate() {
+                    let prop = i > 0 && raw[i - 1] == ".";
+                    match out.iter().find(|(k, _)| k == t).filter(|_| !prop) {
+                        Some((_, w)) => val.extend(w.iter().cloned()),
+                        None => val.push(t.clone()),
+                    }
+                }
+                out.push((name, if val.len() < 400 { val } else { raw }));
             }
             let mut c = n.walk();
             let kids: Vec<Node> = n.children(&mut c).collect();
@@ -2084,10 +2105,12 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         let owner = obj_t.as_deref().filter(|o| !plain && jx.classes.contains(*o));
         if (plain || owner.is_some())
             && let Some(decls) = jx.methods.get(&name)
-            && let Some((_, decl)) = decls
-                .iter()
-                .filter(|(c, _)| owner.is_none_or(|o| c == o))
-                .find(|(_, d)| param_names(*d, src).len() == args.len())
+            && let Some((_, decl)) = {
+                let mine = || decls.iter().filter(|(c, _)| owner.is_none_or(|o| c == o));
+                mine()
+                    .find(|(_, d)| param_names(*d, src).len() == args.len())
+                    .or_else(|| mine().find(|(_, d)| is_varargs(*d) && args.len() + 1 >= param_names(*d, src).len()))
+            }
             && let Some(v) = self.inline(&name, *decl, call, &args, ctx)
         {
             return Some(v);
@@ -2139,7 +2162,10 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
     }
 
     fn inline(&self, name: &str, decl: Node<'t>, call: Node<'t>, args: &[Node<'t>], ctx: Ctx) -> Option<Vec<Assertion>> {
-        if ctx.depth >= 3 || self.active.contains(&decl.id()) {
+        // Java tests often reach their checks through a chain of helpers (and
+        // overloads that delegate to each other), so the chain may be deeper
+        // than in Python; a helper already being inlined is never re-entered.
+        if ctx.depth >= MAX_INLINE || self.active.contains(&decl.id()) {
             return None;
         }
         let body = decl.child_by_field_name("body")?;
@@ -2159,7 +2185,16 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             return None;
         }
         let params: Vec<String> = param_names(decl, self.src()).into_iter().map(|(n, _)| n).collect();
-        let binds: Vec<(String, Vec<String>)> = params.iter().cloned().zip(args.iter().map(|a| self.jx.toks(*a))).collect();
+        let mut binds: Vec<(String, Vec<String>)> = params.iter().cloned().zip(args.iter().map(|a| self.jx.toks(*a))).collect();
+        // A varargs parameter takes all the remaining arguments.
+        if is_varargs(decl)
+            && let Some(last) = params.last()
+            && args.len() >= params.len()
+        {
+            binds.retain(|(p, _)| p != last);
+            let rest = args[params.len() - 1..].iter().map(|a| self.jx.toks(*a)).collect();
+            binds.push((last.clone(), comma_join(rest)));
+        }
         {
             let mut mine = self.helper_locals.borrow_mut();
             let nested = sub.helper_locals.take();
