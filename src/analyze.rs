@@ -175,6 +175,8 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
 /// Analyze several views of the same change (working tree, index, HEAD) and
 /// merge the results: a cheat visible in any of them is reported once.
 pub fn analyze_all(sets: &[ChangeSet]) -> Report {
+    // The sets are views of one change and share most files, so they share trees.
+    lang::forget_parses();
     let mut out = Report::default();
     let mut seen: HashSet<String> = HashSet::new();
     for (i, cs) in sets.iter().enumerate() {
