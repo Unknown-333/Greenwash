@@ -119,3 +119,15 @@ One line per choice, with the reason.
 - A tolerance widened at least tenfold (or fewer digits or places) and a literal expected value replaced by the checked call are findings; smaller tolerance changes stay warnings. Reason: a tenfold change accepts values the test was written to reject, small ones are common tuning.
 - A local compared with the call it came from is a self-check only in the direction `expect(local).toBe(call())`. Reason: `expect(count()).toBe(before)` checks that nothing changed.
 - Release reviews found the settings and mock checks reading too little; both were rewritten on syntax trees or parsed files. Reason: line and token matching gave false alarms on honest edits.
+
+## 0.5.0
+
+- New heuristic rules are warnings; `--strict` fails them. Reason: each can be right for honest work, and a false failure costs more than a warning.
+- Forms that are certain stay findings: a widened tolerance, snapshot-rewrite flags, a loop over nothing, `finally: return`. Reason: they check nothing whatever the code does.
+- Hooks show warnings once and never block on them. Reason: a warning must not send the agent back.
+- `--verify` takes its command only from the hook's own arguments. Reason: a file the agent can edit must not choose what runs.
+- `--verify` does not run when the session added a program that would run instead (`pytest.bat`, `pytest.py` for `python -m pytest`) or removed a script; `NoDefaultCurrentDirectoryInExePath` is not set. Reason: setting it would break `gradlew test`, which the shell finds in the checkout.
+- `fake-answer` needs a test that asked for the value in the base, except a new test file over an existing source file. Reason: a test written with the code is new work; the exception keeps an untracked cheat test caught.
+- A file with no test-runner import is read for Vitest options (`globals: true`). Reason: Jest and Mocha reject an options object, so a file that runs cannot be one of them. Two older tests now import `@jest/globals` to stay Jest files.
+- Changed test files are read on up to 8 threads from 32 file versions up. Reason: reading is most of the time of a large change; small changes stay on one thread.
+- One `changed-snapshot` warning per file and kind. Reason: regenerated snapshot files gave up to 18 warnings in one commit.

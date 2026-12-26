@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 (2026-12-26)
+
+- New warnings: `fake-answer` (source that returns a test's answer, or a fixed value under a test runner), `retried-test`, `raised-timeout`, `changed-snapshot`, `shrunk-test-data`, `risky-setup` and `skippable-check`. Warnings never change the exit code; `--strict` or `strict = true` in `.greenwash.toml` makes them fail.
+- `greenwash init --block-edits`: a `PreToolUse` hook refuses an edit that would weaken a test, once per finding. The Claude Code plugin includes it.
+- `greenwash init --verify "<command>"`: the Stop hook runs the tests after a clean check; a failing run sends the agent back once per working-tree state. It does not run a program the session added in place of the real one, or one whose script the session removed, and says so when the program is not found.
+- `protect = [...]` in `.greenwash.toml`: the pre-edit hook refuses edits of these paths, and Stop reports any change to them as `protected-file`.
+- New findings: snapshot rewrites on every run (`jest -u`, `--snapshot-update`, `cargo insta test --accept`, `INSTA_UPDATE=always`, `UPDATE_EXPECT=1` and similar), an assertion in a loop over nothing, and a `finally` that returns.
+- Settings: `.config/nextest.toml` and agent hook files are read; removing a greenwash hook or its `--verify`, or changing the `--verify` command, is warned about.
+- Warnings are shown once in the hooks; a rewritten snapshot file gives one warning per file, not one per entry.
+- Large changes are read on several threads: a commit with 1,084 changed files takes half the time of the release candidate, with the same report on 3,197 commits of eight projects.
+- `git grep` gets its names on stdin, so a change with many new functions no longer fails on Windows.
+- Measured: dev fixtures 30/30 caught, 0/30 false alarms; on about 3,000 commits of eight projects the failing findings are the same as v0.4.0's apart from `weakened-config`; all 11 known real weakenings are still flagged; 634 tests pass.
+
 ## 0.4.0 (2026-12-26)
 
 - `greenwash scan [<rev>] [-n <count>] [--json]`: checks each of the last 100 (`-n`) commits that touch a test, a test helper or a test setting against its parent, and lists the ones with findings, newest first. It reads git history only. Exit 1 when a commit has findings, 2 when a commit could not be checked and none has findings.

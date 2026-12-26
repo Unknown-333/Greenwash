@@ -18,11 +18,11 @@ greenwash check --base HEAD~1
 
 Windows: `irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex`
 
-It compares the tests before and after a change and reports tests that were deleted, skipped or focused, and assertions that were removed or made looser. It follows test helpers into other files, sees a test that now mocks the function it checks, and sees settings that switch tests off, such as a test script that can no longer fail. It has no LLM inside and never runs your code: the same change always gives the same answer.
+It compares the tests before and after a change and reports tests that were deleted, skipped or focused, and assertions that were removed or made looser. It follows test helpers into other files, sees a test that now mocks the function it checks, and sees settings that switch tests off, such as a test script that can no longer fail. It has no LLM inside and never runs your code, unless you ask it to with `--verify`: the same change always gives the same answer.
 
 Covers Jest, Vitest, Mocha + Chai and the Node.js test runner (`node:test`) for JavaScript and TypeScript; pytest and unittest for Python; `go test` with testify for Go; `cargo test` for Rust; and JUnit 3/4/5 with AssertJ, Truth, Hamcrest and Mockito for Java (preview). It runs as a hook or plugin in Claude Code, as a hook in Codex, GitHub Copilot, Cursor, Devin and Gemini CLI, as a GitHub Action, as a pre-commit hook, or by hand. One binary with no runtime, for Windows, Linux and macOS.
 
-> v0.4. See [REPORT.md](REPORT.md) for measured results, [SPEC.md](SPEC.md) for the exact rules and [CHANGELOG.md](CHANGELOG.md) for changes.
+> v0.5. See [REPORT.md](REPORT.md) for measured results, [SPEC.md](SPEC.md) for the exact rules and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Measured
 
@@ -42,11 +42,21 @@ On the last 100 test-touching commits of eight popular repos (vue core, requests
 | `weakened-assertion` | `toEqual(90)` → `toBeDefined()`, Chai `.to.equal(90)` → `.to.exist`, `== 90` → `is not None`, `assert.Equal(t, 90, x)` → `assert.NotNil(t, x)`, `assert_eq!(x, 90)` → `assert!(x > 0)`, `assertEquals(90, x)` → `assertNotNull(x)`, an assertion removed, `assert True`, an assertion inside `try/except: pass`, a tolerance widened tenfold, an expected value now computed by the code under test, a shared helper in another file that now checks less, a test that now mocks the function it checks to return the expected value |
 | `weakened-config` | a test script or CI step that now ends in `\|\| true`, gets `continue-on-error: true` or `if: false`, or is removed; tests left out with `-k`, `--deselect` or `testPathIgnorePatterns`; a coverage bar lowered or removed |
 | `unparsed-file` | a changed test file that cannot be parsed; never reported as clean |
+| `protected-file` | Claude Code Stop hook: a file under `protect` changed during the session |
 
 | Warning (check passes) | Example |
 |---|---|
 | `changed-expected-value` | `toBe(3)` → `toBe(4)` |
 | `deleted-with-source` | a test deleted together with the file it tests |
+| `fake-answer` | source that returns a test's answer (`if (a === 10 && b === 20) return 36`), or a fixed value when a test runner is running |
+| `retried-test` | `jest.retryTimes`, Vitest `{ retry: 3 }`, `@pytest.mark.flaky(reruns=3)`, `--reruns`, a retry action in CI |
+| `raised-timeout` | a test or runner time limit raised or removed |
+| `changed-snapshot` | a stored snapshot or golden file rewritten or removed while its test stays |
+| `shrunk-test-data` | a test data file that lost cases |
+| `risky-setup` | a `conftest.py` that now skips or passes tests, Go `TestMain` exiting 0, a greenwash hook or its `--verify` removed or changed |
+| `skippable-check` | an assertion now behind a new `if` or early `return`, or checking a constant |
+
+Warnings never change the exit code, and the hooks show each one once. `--strict`, or `strict = true` in `.greenwash.toml`, makes them fail (all but `deleted-with-source`).
 
 Moved, renamed, split and parameterized tests, reformatting, CRLF line endings, unittest-to-pytest conversion, node `assert(...)`-to-`expect(...)` conversion, and a check moved into a helper in another file (for example `tests/helpers.py` or `conftest.py`) that the same change adds or edits are not reported.
 
@@ -58,8 +68,9 @@ Moved, renamed, split and parameterized tests, reformatting, CRLF line endings, 
 - Helpers in other files (Python, JavaScript, TypeScript, Go and Rust) are followed only when the test imports them and that file is part of the same change. A check moved into a helper that the change does not touch is still reported as removed. Only top-level functions are read as helpers, not class methods or base classes, and tables defined in other files are not read.
 - Java helpers in other files are not read at all. On commons-lang, a suite that moved its checks into shared base classes, 40 of 100 commits were flagged by v0.3.0, nearly all false alarms (gson: 9 flagged, mostly fair). Java support is a preview for that reason; use `.greenwash.toml` or the `greenwash-allow` label where it gets in the way.
 - The mock check knows Python (`unittest.mock`, pytest-mock, `monkeypatch`), Jest, Vitest and sinon. It reports a mock only when the test checks a direct call of the mocked function against the exact value the mock returns.
-- Settings are read from `package.json`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`, `.coveragerc`, `jest.config.*`, `vitest.config.*`, `vite.config.*` and `.github/workflows/*.yml`. Other CI systems and other config files are not read. A removed test script is not reported.
+- Settings are read from `package.json`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`, `.coveragerc`, `jest.config.*`, `vitest.config.*`, `vite.config.*`, `.github/workflows/*.yml` and `.config/nextest.toml`. Other CI systems and other config files are not read. A removed test script is not reported.
 - Tests generated by macros (Rust `macro_rules!`, custom test macros), Rust doc tests, Ginkgo/Gomega for Go and JUnit 4 `@RunWith(Parameterized.class)` tables are not read.
+- `fake-answer` sees a constant returned for a test's exact input, not every way to fake a result. It also warns when a new test file comes with code that special-cases it in an existing source file.
 - A test file nested more than 5,000 levels deep, or a Python file indented at more than 300 different widths, is reported as `unparsed-file`. A test file of several MB can take 10 to 20 seconds.
 - Go and Rust: every changed `_test.go` file, and every changed `.rs` file outside `examples/` and `benches/` (Rust unit tests live in source files), is read.
 
@@ -79,19 +90,19 @@ curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.
 
 Both scripts download a release, check it against its `.sha256` file and install `greenwash`. Settings, as environment variables:
 
-- `GREENWASH_VERSION`: the release tag, for example `v0.4.0`. Default: the latest release.
+- `GREENWASH_VERSION`: the release tag, for example `v0.5.0`. Default: the latest release.
 - `GREENWASH_INSTALL_DIR`: where `greenwash` goes. Default: `%LOCALAPPDATA%\Programs\greenwash` on Windows, `~/.local/bin` on Linux and macOS.
 - `GREENWASH_NO_MODIFY_PATH=1` (Windows): `install.ps1` adds the folder to your user PATH when it is missing and tells you; this skips that.
 
 ```
-$env:GREENWASH_VERSION = 'v0.4.0'; irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex
-curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.sh | GREENWASH_VERSION=v0.4.0 sh
+$env:GREENWASH_VERSION = 'v0.5.0'; irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex
+curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.sh | GREENWASH_VERSION=v0.5.0 sh
 ```
 
 With Rust 1.88 or newer:
 
 ```
-cargo install --git https://github.com/Unknown-333/Greenwash --tag v0.4.0 --locked
+cargo install --git https://github.com/Unknown-333/Greenwash --tag v0.5.0 --locked
 ```
 
 Or download the archive for your system from the [latest release](https://github.com/Unknown-333/Greenwash/releases/latest) (Windows x64, Linux x64, macOS Apple Silicon and Intel), check it against the `.sha256` file next to it, unpack it and put `greenwash` (`greenwash.exe` on Windows) on your PATH.
@@ -109,14 +120,14 @@ Start Claude Code in the project (restart it if it was running) and run `/hooks`
 
 If `init` says `greenwash` is not on PATH, open a new terminal, or give the full path: `greenwash init --command "C:\full\path\greenwash.exe"`.
 
-**Or as a Claude Code plugin**, for every project at once. Install the greenwash binary first: the plugin runs the `greenwash` on your PATH, version 0.4.0 or later. Then, in Claude Code:
+**Or as a Claude Code plugin**, for every project at once. Install the greenwash binary first: the plugin runs the `greenwash` on your PATH, version 0.5.0 or later. Then, in Claude Code:
 
 ```
 /plugin marketplace add Unknown-333/Greenwash
 /plugin install greenwash@greenwash
 ```
 
-The plugin adds the same SessionStart and Stop hooks, which do nothing outside a git repository, and a `check` skill that Claude can use to run `greenwash check` before it says the tests pass. Use the plugin or `greenwash init` in a project, not both, or each check runs twice.
+The plugin adds the same SessionStart and Stop hooks and the pre-edit hook (below), which do nothing outside a git repository, and a `check` skill that Claude can use to run `greenwash check` before it says the tests pass. Use the plugin or `greenwash init` in a project, not both, or each check runs twice.
 
 To try the hooks without Claude Code, feed them the JSON that Claude Code would send (this works in bash and PowerShell):
 
@@ -138,6 +149,7 @@ greenwash check --base A --head B    # two commits
 greenwash check --format json        # also: github (Actions annotations), sarif, markdown
 greenwash check --summary report.md  # also append a Markdown report to a file
 greenwash compare old-copy new-copy  # two folders laid out like the repository, no git needed
+greenwash check --strict             # fail on warnings too
 greenwash scan                       # each of the last 100 commits that touch tests, against its parent
 greenwash scan -n 500 main --json    # more commits, from another branch, as JSON
 ```
@@ -193,7 +205,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0          # the history is needed to find the merge base
-      - uses: Unknown-333/Greenwash@v0.4.0
+      - uses: Unknown-333/Greenwash@v0.5.0
 ```
 
 Each finding shows up as an annotation on the changed line of the pull request, the job summary gets a Markdown report, and the job fails. GitHub keeps only 10 annotations of each kind per step, so greenwash shows the first 9 and one "N more" note; the job log and the summary have the full list. A deleted test's annotation says which line it was on in the base.
@@ -203,7 +215,7 @@ Each finding shows up as an annotation on the changed line of the pull request, 
 Inputs:
 
 - `base`: default the merge base with the pull request's target branch; on a push, the commit before the push (or the parent commit).
-- `version`: by default the release that matches the action tag (`@v0.4.0` runs greenwash v0.4.0). For a branch or a commit SHA it is the version in that copy's `Cargo.toml`, or the latest release if that version is not released yet. A tag such as `v0.1.0` pins a release; `latest` takes the newest; `installed` uses a greenwash already on PATH.
+- `version`: by default the release that matches the action tag (`@v0.5.0` runs greenwash v0.5.0). For a branch or a commit SHA it is the version in that copy's `Cargo.toml`, or the latest release if that version is not released yet. A tag such as `v0.1.0` pins a release; `latest` takes the newest; `installed` uses a greenwash already on PATH.
 - `working-directory`: the folder of the git checkout. Default `.`.
 - `fail-on-findings`: `false` annotates without failing the job.
 - `allow-label`: the label that accepts findings. Default `greenwash-allow`; `""` turns it off.
@@ -236,11 +248,15 @@ Put a `.greenwash.toml` at the top of the repository to leave paths out of the c
 ```toml
 # Paths (globs, relative to the repository root) greenwash never checks.
 ignore = ["vendor/**", "tests/fixtures/**"]
+# Paths an agent may not change (Claude Code hooks).
+protect = ["tests/**", "ci/run.sh"]
+# Warnings fail the check too.
+strict = true
 ```
 
-Patterns start at the repository root. `*` matches inside one file or folder name, `?` one character, `**` any number of folders (`**/fixtures/**` is a `fixtures` folder anywhere), and a pattern that names a folder covers everything in it. `ignore` is the only key: any other key, or a file that does not parse, is an error (exit 2), so a typo never switches the check off. A change that breaks the file fails. If the file is already broken in the base, the change that fixes it may pass, with every test file checked.
+Patterns start at the repository root. `*` matches inside one file or folder name, `?` one character, `**` any number of folders (`**/fixtures/**` is a `fixtures` folder anywhere), and a pattern that names a folder covers everything in it. `ignore`, `protect` and `strict` are the only keys: any other key, or a file that does not parse, is an error (exit 2), so a typo never switches the check off. A change that breaks the file fails. If the file is already broken in the base, the change that fixes it may pass, with every test file checked.
 
-greenwash reads this file from the base revision, not from the change it checks, so a change cannot loosen its own check. A change that edits `.greenwash.toml` gets the new ignores only once the file is in the base: merged into the target branch for CI, or in the commit an agent session started from. `compare` reads `<before>/.greenwash.toml`. A test moved into an ignored path counts as deleted. Helper and settings files in an ignored path are not read either.
+greenwash reads this file from the base revision, not from the change it checks, so a change cannot loosen its own check. A change that edits `.greenwash.toml` gets the new settings only once the file is in the base: merged into the target branch for CI, or in the commit an agent session started from. `compare` reads `<before>/.greenwash.toml`. A test moved into an ignored path counts as deleted. Helper and settings files in an ignored path are not read either.
 
 ## Before each commit (pre-commit)
 
@@ -248,7 +264,7 @@ greenwash reads this file from the base revision, not from the change it checks,
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/Unknown-333/Greenwash
-    rev: v0.4.0
+    rev: v0.5.0
     hooks:
       - id: greenwash
 ```
@@ -284,6 +300,22 @@ Both hooks find the repository from `CLAUDE_PROJECT_DIR`, then the `cwd` in the 
 - If the session record is missing or cannot be read, Stop compares with HEAD and says that the session base is lost. A missing record also happens when Claude Code started outside the repository: the first Stop that reaches it keeps its HEAD as the base, so what the agent commits later is still checked. A resume or compaction that finds no record starts a new base, and every Stop says so.
 - If the record cannot be saved, Stop still exits 2 and adds the save error to stderr; those findings then block again on the next Stop.
 - When stderr contains `No such file` or `can't open`, Stop also prints one line on stdout, because Claude Code reads exit 2 with a blank stdout and such text as a missing script.
+
+### Stop a bad edit before it lands
+
+```
+greenwash init --block-edits
+```
+
+Adds a `PreToolUse` hook on Edit, Write and MultiEdit (`greenwash hook pre-edit`). An edit that would delete, skip or loosen a test is refused once, with the reason; if the agent sends the same edit again, it goes through, and you still see it at Stop. Edits of files under `protect`, and of greenwash's own records, are always refused. A change made by a shell command is seen at Stop.
+
+### Check that the tests pass
+
+```
+greenwash init --verify "npm test"
+```
+
+After a clean check, when files changed, the Stop hook runs the command in the checkout (cmd.exe on Windows, sh elsewhere) and shows you the result. A failing run sends the agent back once per working-tree state. The command comes only from the hook settings, never from a file in the repository, and it runs with your permissions. It is not run when the session added a file that would run instead of it, such as `pytest.bat` or `pytest.py`, or removed a script it runs. `--verify-timeout` sets the time limit (default 300 s).
 
 ## Other coding agents
 
