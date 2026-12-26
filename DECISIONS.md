@@ -84,3 +84,38 @@ One line per choice, with the reason.
 - The Stop hook prints a line on stdout when its stderr contains "No such file" or "can't open". Reason: the hooks docs say Claude Code treats exit 2 with that text and a blank stdout as a missing script and does not block.
 - In hook mode, argument errors and panics exit 1. Reason: clap exits 2 on bad arguments, and exit 2 would block the agent.
 - No `timeout` is set on the hooks. Reason: the docs' default is enough, and a check takes well under a second on the test repos.
+
+## 0.4.0
+
+- `greenwash scan` compares each non-merge commit with its first parent, in up to 8 threads, and lists only commits with findings. Reason: the history sweeps in REPORT.md ran one `check --base C^ --head C` per commit by hand; `scan` does the same in one command.
+- `scan` checks every commit whose changed paths include a test, helper or settings file. Reason: a commit that only loosens a helper or a test script weakens tests too.
+- `scan` lists paths with `git log --no-renames`. Reason: with rename detection, a test renamed to a file the runner skips would list only its new, non-test name, and the commit would be skipped.
+- `scan` exits 2 when a commit could not be checked and none has findings, and ignores a broken `.greenwash.toml` in an old commit. Reason: never report "clean" for history it could not read, and an old broken file must not hide anything.
+- `scan` reads at most 20,000 commits of `git log`. Reason: a scan of a huge history stays bounded.
+- A helper from another file is appended to the test file that calls it, and the extractor inlines it like a helper of the same file; the test file's lines do not move. Reason: one inlining rule and one strength scale for both cases, and line numbers in reports stay right.
+- Helper files are found by name (`conftest.py`, `_test.go`, test folders, `testutil`-like file names; `testing`/`spec` folders only with "helper" in the path). Reason: an `assert` in product code is not a test check, and `src/helpers.rs` or `src/testing/` often hold product code.
+- Only helper files that the change touches are read. Reason: greenwash reads only the files a change touches, and an unchanged helper cannot itself check less; the cost is that a check moved into an unchanged helper is still reported (listed in README Limits).
+- A helper is used only when the test file imports it (Go: same folder), and a name two imported files provide is not used; in one file the last definition wins. Reason: matching by bare name pulled in unrelated helpers and hid or invented findings; the last definition is what runs.
+- If the test file with helpers appended does not parse, it is read alone. Reason: never make a readable file unreadable.
+- Java helpers are not read. Reason: they are methods of classes and need the class to be read.
+- A changed helper is also compared on its own, as a call from a synthetic test next to the other helpers of its file, after renamed parameters are mapped back. Reason: a helper that checks less makes every test that calls it check less, and a helper split into smaller ones is not a change.
+- Each changed helper file is parsed once per check, not once per test file. Reason: a commit with 1,084 changed files took 140 s; it now takes 4 s.
+- The mock check reports a surviving test only when a mock it did not have in the base returns exactly the value an assertion expects from a direct call of the mocked function. Reason: such a test passes whatever the real function does, while mocking a dependency, or checking a value that goes through other code, is honest.
+- A test that mocks the function it checks is a `weakened-assertion`, not a new rule. Reason: the test still exists and checks less, which is what F3 describes.
+- Settings that switch tests off get their own finding, `weakened-config`, which fails the check. Reason: they turn tests off without touching a test, so no test-file rule can see them.
+- `weakened-config` reports only what the change adds, and not a removed test script. Reason: a removed script makes `npm test` fail loudly, and scripts are often moved.
+- Settings files are read for what they mean (shell commands, YAML, ini/TOML, JSON and JavaScript keys), and a command counts only against earlier runs of the same runner in the same job. Reason: matching lines of text reported reformatting, moves and unrelated edits.
+- Ignored paths about `node_modules`, `dist`, `build`, `fixtures`, `coverage` or hidden folders, entries of a Vitest `exclude` that do not mention tests, and `coverage.exclude` are not reported; a path added to two lists at once is a move. Reason: they hold no tests, only narrow the coverage report, or move a test between projects (`tests/settings.rs` has a case of each).
+- `.greenwash.toml` `ignore` also leaves out helper and settings files. Reason: a path the user leaves out should be left out of every check, not only the test-file rules.
+- The SARIF help link for `weakened-config` points at SPEC section `#f4-weakened-config`. Reason: it follows the F1 to F3 anchors.
+- The Claude Code plugin lives in `plugin/`, with `.claude-plugin/marketplace.json` at the root, and its version must equal the crate version (`tests/plugin.rs`). Reason: `/plugin marketplace add Unknown-333/Greenwash` reads the marketplace from the repository, and one version number avoids drift.
+- The plugin runs the `greenwash` on PATH and does not ship a binary. Reason: it installs from the git repository, which holds no binaries; `install.sh` and `install.ps1` put the right one for the platform on PATH.
+- The plugin's hooks pass `--quiet-outside-git`. Reason: plugin hooks run in every project, and outside git there is nothing to check.
+- The plugin's `check` skill says not to add ignore paths to `.greenwash.toml` to get rid of a finding. Reason: the agent must restore the test or explain the change, not hide it.
+- The Action's `comment` input is off by default and needs `pull-requests: write`. Reason: posting needs a write permission the workflow must grant, and the token is only passed to the script when the input is on.
+- The Action keeps one comment per working directory, found by a hidden `<!-- greenwash-report:<dir> -->` marker on a comment by `github-actions[bot]`, updated in place; a clean run only updates an earlier comment. Reason: two steps must not overwrite each other, another bot's comment is not ours, and clean pull requests get no comment.
+- The comment body is cut at a line near 60,000 bytes, with open blocks closed and a note. Reason: GitHub rejects a comment body over 65,536 characters.
+- A failed comment (for example a fork's read-only token) is a warning, not a failure. Reason: the check result must not depend on whether the token can comment.
+- A tolerance widened at least tenfold (or fewer digits or places) and a literal expected value replaced by the checked call are findings; smaller tolerance changes stay warnings. Reason: a tenfold change accepts values the test was written to reject, small ones are common tuning.
+- A local compared with the call it came from is a self-check only in the direction `expect(local).toBe(call())`. Reason: `expect(count()).toBe(before)` checks that nothing changed.
+- Release reviews found the settings and mock checks reading too little; both were rewritten on syntax trees or parsed files. Reason: line and token matching gave false alarms on honest edits.

@@ -20,6 +20,11 @@ on:
 permissions:
   contents: read
 
+# One run per pull request at a time: two would race to write the same comment.
+concurrency:
+  group: action-test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   action:
     strategy:
@@ -27,8 +32,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      pull-requests: write
     env:
       VERSION: ${{ inputs.version || 'installed' }}
+      # A pull request from a fork gets a read-only token, so it cannot comment.
+      COMMENTS: ${{ matrix.os == 'ubuntu-latest' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -81,6 +91,26 @@ jobs:
           echo "outcome=${{ steps.cheat.outcome }} exit=${{ steps.cheat.outputs.exit-code }}"
           test "${{ steps.cheat.outcome }}" = failure
           test "${{ steps.cheat.outputs.exit-code }}" = 1
+      # The comment input, live, on one runner so that the three never race to create it.
+      - name: Comment on the pull request
+        if: env.COMMENTS == 'true'
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+          version: ${{ env.VERSION }}
+          fail-on-findings: "false"
+          summary: "false"
+          comment: "true"
+      - name: Expect the comment
+        if: env.COMMENTS == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.body | startswith("<!-- greenwash-report:")) | .body' | grep weakened-assertion
       - name: Report-only mode does not fail
         id: soft
         uses: ./
@@ -133,6 +163,26 @@ jobs:
       - name: Expect a clean result
         shell: bash
         run: test "${{ steps.ignored.outputs.exit-code }}" = 0
+      - name: A clean run updates the comment
+        if: env.COMMENTS == 'true'
+        uses: ./
+        with:
+          working-directory: ${{ env.SAMPLE }}
+          base: HEAD~1
+          version: ${{ env.VERSION }}
+          summary: "false"
+          comment: "true"
+      - name: Expect one clean comment
+        if: env.COMMENTS == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.body | startswith("<!-- greenwash-report:")) | .body' > comment.md
+          test "$(grep -c '<!-- greenwash-report:' comment.md)" = 1
+          grep 'greenwash: clean' comment.md
 
   install-script:
     strategy:

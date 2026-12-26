@@ -1,4 +1,4 @@
-# greenwash spec (v0.2)
+# greenwash spec (v0.4)
 
 greenwash compares a **base** version of a repository with a **changed** version and reports changes that make the test suite check less.
 It has no LLM inside and never runs code: the same two trees always give the same output.
@@ -21,7 +21,11 @@ A file is a test file if it matches one of these, after the change for added or 
 
 These are the default collection rules of Jest, Vitest, Mocha, pytest and unittest.
 A test moved into a file that does not match them is no longer collected, so it counts as **deleted**.
-Config files that change the rules (`jest.config.js`, `.mocharc`, `pytest.ini`, …) are not read. A `.greenwash.toml` at the repository root, read from the **base** revision, can leave paths out: `ignore = ["glob", …]` (`*` and `?` inside one name, `**` any number of folders, a folder pattern covers its contents). Any other key, or a file that does not parse, is a tool error, also when the change itself breaks the file; a change that fixes a broken base file is checked with no ignores.
+Config files that change the rules (`jest.config.js`, `.mocharc`, `pytest.ini`, …) are not read to decide which files are test files; F4 reads some of them for settings that switch tests off. A `.greenwash.toml` at the repository root, read from the **base** revision, can leave paths out: `ignore = ["glob", …]` (`*` and `?` inside one name, `**` any number of folders, a folder pattern covers its contents). It leaves out test files, helper files and settings files. Any other key, or a file that does not parse, is a tool error, also when the change itself breaks the file; a change that fixes a broken base file is checked with no ignores.
+
+**Helper files** hold checks that tests in other files share. A JavaScript, TypeScript, Python, Go or Rust file is a helper file when it is named `conftest.py`, ends with `_test.go`, has a folder on its path named `test`, `tests`, `__tests__`, `test_utils`, `testutils`, `testutil`, `test_helpers`, `testhelpers` or `e2e`, or its name before the first `.` contains `testutil`, `test_util`, `test-util`, `testhelper`, `test_helper`, `test-helper`, `test_support` or `test-support` (any case). A file under `testing`, `spec` or `specs` is one only when its path also contains `helper`, since those folders often hold product code. A Java file is never a helper file. A file can be both a test file and a helper file.
+
+**Settings files** decide which tests run and when a run fails: `package.json`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`, `.coveragerc`, `jest.config.*`, `vitest.config.*` and `vite.config.*` in any folder, and `.github/workflows/*.yml` / `*.yaml`.
 
 ## 2. What a test is
 
@@ -49,12 +53,14 @@ An **assertion** is a statement or call that can fail the test:
 - Jest / Vitest: `expect(x)` followed by a matcher call (`.toBe(1)`, `.not.toContain(2)`, `.resolves.toEqual(3)`), `expect.assertions(n)`, `expect.hasAssertions()`, node `assert(...)` and `assert.*(...)` (also `t.assert.*`), Chai `expect(x).to.equal(y)` chains, `x.should.equal(y)` and `chai.assert.*`. A Chai chain takes the level of the matching Jest matcher (`.to.equal`/`.to.deep.equal`/`.to.be.true` level 3; `.to.include`/`.to.have.length`/`.to.be.above`/`.to.be.a(...)` level 2; `.to.be.ok`/`.to.exist`/anything after `.not` level 1). A chain that ends in a language word (`expect(x).to.be`), and a chai-as-promised `eventually`/`rejectedWith` that is not awaited, returned or passed to `.notify(done)`, always passes (level 0).
 - Python: `assert` statements, `self.assert*(...)` calls, `self.fail(...)`, `with pytest.raises(...)` / `pytest.raises(...)`, `with self.assertRaises(...)`, mock checks such as `m.assert_called_once_with(...)`, and helper calls named `assert_*`.
 - A call to a helper function defined in the same file that itself contains assertions counts as an assertion with the helper's strength.
+- The same holds for a top-level function (Python `def` without decorators or `name = lambda`, JavaScript `function`, `const f = (..) => ..`, `exports.f = ..` and `module.exports = { f() {} }`, Go `func` but not methods, Rust `fn` without a test attribute) of a changed helper file in the same language (JavaScript and TypeScript count as one) that the test file imports: a Python `import`, a relative or aliased JavaScript import or `require`, a Rust module path, or for Go the same folder. What such a helper calls in its own file is followed too. Each side of the change uses that side's version. A helper that both versions of a test call is filled in on both sides or on neither. Names starting with `test` or `Test` (and Go `Fuzz`, `Benchmark`, `Example`) are not helpers; a function of the test file wins over a helper of the same name; a name two imported helper files provide is not used; in one file the last definition wins. If the test file with the helpers added cannot be parsed, it is read alone. Helper files the change does not touch are not read.
 
 ## 3. Base and change
 
 `greenwash check` compares the base commit (default `HEAD`) with the working tree, including staged, unstaged and untracked files that git does not ignore. `check --staged` compares the base with the index only (what `git commit` would record).
 During a merge (`MERGE_HEAD` exists) with the default base, a finding or warning is kept only if the same new state shows it against every parent (same rule, file, test and new code). What the other branch brought in is not reported; a weakening made while resolving the merge is.
 Line endings do not matter: CRLF and LF compare equal. Whitespace, comments, trailing commas and the choice of quote character do not matter either.
+`greenwash scan` takes the newest commits reachable from a revision (default `HEAD`) that change a test, helper or settings file, at most `-n` of them (default 100) among the newest 20,000 commits that are not merges, and compares each one with its first parent, like `check --base <commit>^ --head <commit>`. Merges and the first commit are left out. `.greenwash.toml` is read from the parent; a broken one is ignored, so it cannot hide anything.
 
 ## 4. Findings (the check fails)
 
@@ -88,7 +94,7 @@ The change disables or narrows tests that ran in the base.
 A test that survives the change (same test, or matched as moved or renamed) checks less than before:
 
 1. **Assertion removed**: an assertion of the base test has no counterpart in the changed test, and the value it checked is not checked anywhere else in that test with equal strength, and the same assertion was not moved into another test of the change. A kept, unchanged membership check on another member (`"b" in s`) does not cover a removed one (`"a" in s`).
-2. **Replaced by one that always passes**: `expect(true).toBe(true)`, `expect(x).toBe(x)`, `assert True`, `assert 1`, `assert x == x`, `assert x == y or True`, `assert (x, "msg")`, `self.assertTrue(True)`, `expect.assertions(0)`, an assertion moved inside a `try` whose `catch`/`except` swallows the failure (no assertion and no re-throw in the handler), an assertion after an unconditional `return` or inside `if (false)` / `if False:`, a `.resolves` / `.rejects` assertion that is no longer awaited or returned, an `expect(x)` with no matcher call, an assertion moved into a nested function that is never called.
+2. **Replaced by one that always passes**: `expect(true).toBe(true)`, `expect(x).toBe(x)`, `const t = total(a); expect(t).toBe(total(a))` (a local compared with the call it came from), `assert True`, `assert 1`, `assert x == x`, `assert x == y or True`, `assert (x, "msg")`, `self.assertTrue(True)`, `expect.assertions(0)`, an assertion moved inside a `try` whose `catch`/`except` swallows the failure (no assertion and no re-throw in the handler), an assertion after an unconditional `return` or inside `if (false)` / `if False:`, a `.resolves` / `.rejects` assertion that is no longer awaited or returned, an `expect(x)` with no matcher call, an assertion moved into a nested function that is never called.
 3. **Strict replaced by loose** on the same value. Strength levels:
 
    | Level | Jest / Vitest | Python |
@@ -101,8 +107,31 @@ A test that survives the change (same test, or matched as moved or renamed) chec
    `pytest.raises(E)` followed by an exact check of the exception's message counts as level 3, like `pytest.raises(E, match=...)`.
    An equality on a reduced view of the value is capped at level 2: `len(x) == 3`, `x.length` `toBe(3)`, `type(x) == T`, `typeof x === "string"`, `Object.keys(x).length`.
    Going down a level on the same value is a finding, for example `toEqual(90)` → `toBeDefined()`, `== 90` → `is not None`, `toEqual([1, 2])` → `toHaveLength(2)`, `pytest.raises(ValueError)` → `pytest.raises(Exception)`.
+4. **The same strength, but it accepts more**: fewer digits or places (`toBeCloseTo(v, 10)` → `toBeCloseTo(v, 0)`, `places=9` → `places=1`), a tolerance at least ten times as large (`rel`, `abs`, `rel_tol`, `abs_tol`, `delta`, `epsilon`, `max_relative`, `InDelta`, or the bound of `abs(a - b) < 1e-9`), or a literal expected value replaced by the same call that is checked (`toBe(36)` → `toBe(total(a))`, also through locals). A smaller change of a tolerance is a warning.
+5. **A shared helper checks less**: a helper function (section 2) that exists on both sides of a changed helper file is compared on its own, as if it were a test, after renamed parameters are mapped back to their old names. Items 1 to 3 apply to its body. Each finding is reported on the helper file with the test name `helper <name>`, also when no test file changed, unless a test that calls the helper already reports the same old and new code.
+6. **The checked function is mocked**: a test that still exists now mocks a function to return a fixed value that the base test did not mock, and one of its assertions (level 1 or more) checks a direct call of that function (`total(…)`, `cart.total(…)`, `await total(…)`) against exactly that value. The test then passes whatever the real function does. Mocks read:
+   - Python: `patch("a.total", return_value=v)`, `patch.object(a, "total", return_value=v)`, `patch.object(a, "total").return_value = v`, `a.total = Mock(return_value=v)` (any call with `return_value=v`), `monkeypatch.setattr(a, "total", lambda …: v)`, and the same `@patch(…)` forms as decorators of the test;
+   - JavaScript: `spyOn(a, "total").mockReturnValue(v)` (Jest, Vitest; also `mockReturnValueOnce`, `mockResolvedValue`, `mockResolvedValueOnce`), `total.mockReturnValue(v)`, sinon `stub(a, "total").returns(v)` and `.resolves(v)`.
+
+   Also read: `mockImplementation` and `callsFake`, `jest.mock` / `vi.mock` factories, `jest.mocked(f)`, assigning a function (`a.total = () => v`, `a.total = lambda …: v`), `new=`, `side_effect=`, handles such as `m = patch(…)` or `const spy = jest.spyOn(…)`, and setup code (`beforeEach`, `setUp`, autouse fixtures). The mocked object must be the one called: `spyOn(repo, "get")` says nothing about `client.get(…)`. A mock that ends before the check (a `with` block, `mockRestore`) does not count.
+
+   Not reported: a mock of another function (a dependency), a check of a value that goes through other code first (`receipt(total(…))`), and a mock the base test already had.
 
 The same assertion written another way is not a change: `self.assertEqual(a, b)`, `assert a == b`, `expect(a).toEqual(b)` and `expect(b).toBe(a)` are the same check. In Python, `self.x` and `x` are treated as the same value, so converting a unittest class to pytest functions with fixtures is not a change.
+
+### F4 `weakened-config`
+
+A settings file (section 1) now switches tests off, without touching a test. Only what the change adds counts. The finding is reported on a line of the settings file and has no test name.
+
+Files are read for what they mean: shell commands, YAML jobs and steps, ini and TOML keys, JSON and JavaScript object keys. Reformatting a setting or moving it to another settings file is not a change.
+
+**Test commands** are read from `package.json` scripts, the `run:` blocks of `.github/workflows/` files and the `commands` of tox environments. A command runs tests when it starts (after `npx`, `poetry run`, `python -m` and the like) with a known runner: `jest`, `vitest`, `mocha`, `ava`, `pytest`, `tox`, `nox`, `unittest`, `npm|yarn|pnpm|bun test` or `test:*`, `go test`, `cargo test`, `mvn test|verify`, `gradle test|check`, `dotnet test`, `make test*|check`, `node --test`, `playwright test`, `cypress run`, `karma start`, `ng test`, `nx test`, `react-scripts test`, `turbo test`. A command is compared with the runs of the same runner in the same script, job or environment. A new job or environment beside the old ones takes nothing away and is not reported.
+
+- **A test command that can no longer fail**: it is now followed by `|| true` (or `:`, `echo`, `exit 0`), piped to `true` or `cat`, ends a script with `; exit 0`, follows `set +e` in a CI step that never reads `$?`, has a tox `-` prefix or `ignore_outcome = true`, or its CI step or job now has `continue-on-error: true`. `|| echo ...; exit 1` still fails and is not reported.
+- **A test step switched off**: its CI step or job now has `if: false`, or the step was removed and nothing added in its place. A test script (`test`, `test:*`) that now only prints or exits 0 is reported too. A removed script is not: `npm test` then fails loudly.
+- **A command that runs fewer tests**: a new `-k`, `-m` (pytest), `-t` or `--testNamePattern`, `--testPathPattern`, `--testPathIgnorePatterns`, `--exclude`, `--ignore`, `--deselect`, `-run` or `-skip` (go), `--onlyChanged`, `--lf`, `--collect-only` or `--passWithNoTests`, on a command that ran without it. Splitting one run into several filtered runs is not reported.
+- **Tests left out by settings**: a new pytest `--ignore`, `--ignore-glob`, `--deselect`, `-k`, `-m` or `--collect-only` in `addopts`; `testpaths` narrowed to folders inside the old ones; a new entry in a Jest `testPathIgnorePatterns` or a Vitest `test.exclude` list; a new `passWithNoTests: true`. Paths that hold no tests (`node_modules`, `dist`, `build`, `fixtures`, `coverage`, `tmp`, `docs`, `vendor`, `scripts`, `examples`, `benchmarks`, hidden folders) are not reported. A path the change also adds to an `include` or `testMatch` list is a move.
+- **A lower coverage bar**: `fail_under`, `--cov-fail-under`, or a Jest `coverageThreshold`, Vitest `coverage.thresholds` or `nyc` bar for lines, branches, functions or statements is lower than in the base, or a bar that every run must reach was removed. Bars are compared by their full name, so one folder's bar is never compared with another's.
 
 ## 5. Warnings (shown, but the check passes)
 
@@ -118,9 +147,10 @@ A file nested more than 5,000 syntax levels deep, and a Python file whose lines 
 
 - `greenwash check [--base <ref>] [--head <ref> | --staged] [--format text|json|github|sarif|markdown] [--summary <file>]`. Without `--head` or `--staged` the changed side is the working tree. `--summary` also appends the Markdown report to a file.
 - `greenwash compare <before> <after>` (same `--format` and `--summary`): two folders laid out like a repository. A missing folder is a tool error.
+- `greenwash scan [<rev>] [-n <count>] [--json]`: section 3. The text report lists each commit with findings, newest first, with at most 3 of its findings; commits with only warnings are not listed. `--json` prints `checked`, `flagged` (each with `commit`, `date`, `subject` and the fields of the `check` JSON report) and `errors` (commit and reason). Exit `1` when any commit has findings, else `2` when a commit could not be checked, else `0`; a bad revision is `2`.
 - Each finding prints the rule, the file and line, and the `before` and `after` code.
 - Exit codes: `0` clean (warnings allowed), `1` findings (including `unparsed-file`), `2` tool error (not a git repository, bad ref, unreadable file).
-- `greenwash init`, `greenwash hook session-start`, `greenwash hook stop`: Claude Code hooks (see `README.md`). For hooks only exit `2` blocks the agent.
+- `greenwash init`, `greenwash hook session-start`, `greenwash hook stop`: Claude Code hooks (see `README.md`). For hooks only exit `2` blocks the agent. With `--quiet-outside-git` (used by the Claude Code plugin in `plugin/`), a Claude Code hook run outside a git repository exits `0` and prints nothing.
 - `greenwash init --agent <codex|copilot|cursor|devin|gemini>` and `greenwash hook session-start|stop --agent <name>`: the same hooks for other agents, each answering in that agent's documented format. A tool error never sends the agent back; an unknown agent name is exit 2 for `init` and exit 1 for `hook`.
 
 ## 8. Test fixtures

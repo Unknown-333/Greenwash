@@ -31,7 +31,7 @@ fn reorders(c: char) -> bool {
     matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn shown(s: &str) -> String {
+pub(crate) fn shown(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -177,6 +177,11 @@ fn rule_doc(rule: Rule) -> (&'static str, &'static str, &'static str) {
             "Test file cannot be parsed",
             "A changed test file cannot be parsed in its base or changed version, so greenwash cannot tell whether its tests were weakened. It is never reported as clean.",
             "6-files-that-cannot-be-parsed",
+        ),
+        Rule::WeakenedConfig => (
+            "Settings switch tests off",
+            "A setting newly switches tests off without touching a test: a test script or CI step that now succeeds when tests fail, tests left out by runner settings, or a lower coverage bar.",
+            "f4-weakened-config",
         ),
         Rule::ChangedExpectedValue => (
             "Expected value changed",

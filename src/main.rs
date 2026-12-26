@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 use greenwash::model::{Item, Report};
-use greenwash::{agents, analyze, config, fixture, git::Repo, hooks, report};
+use greenwash::{agents, analyze, config, fixture, git::Repo, hooks, report, scan};
 
 const ROOT_HELP: &str = "\
 Examples:
@@ -32,6 +32,13 @@ Examples:
   greenwash check --base HEAD~1 --head HEAD --format json
 
 Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.";
+
+const SCAN_HELP: &str = "\
+Examples:
+  greenwash scan              # the last 100 commits that touch tests or test settings
+  greenwash scan -n 500 main  # more history, on another branch
+
+Merge commits are not checked. Reads git history only; never runs the code. Exit codes: 0 nothing found, 1 findings, 2 error.";
 
 const COMPARE_HELP: &str = "\
 Paths inside each folder are read as repository paths, so the test-file names apply
@@ -103,6 +110,19 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         summary: Option<PathBuf>,
     },
+    /// Check each recent commit against its parent and list the ones that weakened tests.
+    #[command(after_help = SCAN_HELP)]
+    Scan {
+        /// Newest commit to scan: a commit, branch or tag.
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        /// How many commits that touch tests or test settings to check.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        commits: usize,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare two folders laid out like a repository, without git.
     #[command(after_help = COMPARE_HELP)]
     Compare {
@@ -135,6 +155,9 @@ enum Cmd {
         /// The agent that runs the hook: it decides the input and output format.
         #[arg(long, global = true, value_enum, default_value_t = AgentArg::Claude)]
         agent: AgentArg,
+        /// Claude Code: do nothing, without an error, outside a git repository (the plugin uses this).
+        #[arg(long, global = true)]
+        quiet_outside_git: bool,
     },
     /// Score a fixture set (folders with before/, after/ and expected.json).
     #[command(hide = true)]
@@ -214,7 +237,7 @@ fn run_agent_hook(agent: agents::Agent, which: &HookCmd) -> u8 {
     reply.code
 }
 
-fn run_hook(which: &HookCmd) -> u8 {
+fn run_hook(which: &HookCmd, quiet_outside_git: bool) -> u8 {
     let input = match read_hook_input() {
         Ok(v) => v,
         Err(e) => {
@@ -222,6 +245,15 @@ fn run_hook(which: &HookCmd) -> u8 {
             return 1;
         }
     };
+    // The plugin's hooks run in every project. Outside git there is nothing to check.
+    // A repository git refuses to open is an error to show, not a folder without one.
+    let outside = |e: anyhow::Error| {
+        let why = format!("{e:#}");
+        why.contains("not inside a git repository") && !why.contains("git cannot open")
+    };
+    if quiet_outside_git && hooks::discover(&input).is_err_and(outside) {
+        return 0;
+    }
     match which {
         HookCmd::SessionStart => match hooks::session_start(&input) {
             Ok(()) => 0,
@@ -322,6 +354,17 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             }
             emit(&rep, &base_id, format, summary.as_deref())
         }
+        Cmd::Scan { rev, commits, json } => {
+            let repo = Repo::discover(&std::env::current_dir()?)
+                .map_err(|e| anyhow!("{e:#}\n  `greenwash scan` needs git on PATH and must run inside a git checkout"))?;
+            let out = scan::scan(&repo, &rev, commits)?;
+            print!("{}", if json { scan::json(&out) } else { scan::text(&out, &rev) });
+            if let Some((commit, why)) = out.errors.first() {
+                eprintln!("greenwash: error: could not check {} commit(s); first: {commit}: {why}", out.errors.len());
+            }
+            // Never report "clean" when some commit could not be read.
+            Ok(if !out.flagged.is_empty() { 1 } else if !out.errors.is_empty() { 2 } else { 0 })
+        }
         Cmd::Compare { before, after, format, summary } => {
             // load_dirs names each missing folder or file itself.
             let mut cs = fixture::load_dirs(&before, &after).context("compare takes two folders")?;
@@ -338,8 +381,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             print!("{msg}");
             Ok(0)
         }
-        Cmd::Hook { which, agent } => Ok(match agent.other() {
-            None => run_hook(&which),
+        Cmd::Hook { which, agent, quiet_outside_git } => Ok(match agent.other() {
+            None => run_hook(&which, quiet_outside_git),
             Some(a) => run_agent_hook(a, &which),
         }),
         Cmd::Fixtures { dir } => {

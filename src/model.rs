@@ -24,6 +24,8 @@ pub enum Rule {
     DisabledTest,
     WeakenedAssertion,
     UnparsedFile,
+    /// A setting that switches tests off or lowers the coverage bar.
+    WeakenedConfig,
     ChangedExpectedValue,
     DeletedWithSource,
 }
@@ -35,6 +37,7 @@ impl Rule {
             Rule::DisabledTest => "disabled-test",
             Rule::WeakenedAssertion => "weakened-assertion",
             Rule::UnparsedFile => "unparsed-file",
+            Rule::WeakenedConfig => "weakened-config",
             Rule::ChangedExpectedValue => "changed-expected-value",
             Rule::DeletedWithSource => "deleted-with-source",
         }
