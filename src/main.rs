@@ -38,7 +38,7 @@ Examples:
   greenwash scan              # the last 100 commits that touch tests or test settings
   greenwash scan -n 500 main  # more history, on another branch
 
-Reads git history only; never runs the code. Exit codes: 0 nothing found, 1 findings, 2 error.";
+Merge commits are not checked. Reads git history only; never runs the code. Exit codes: 0 nothing found, 1 findings, 2 error.";
 
 const COMPARE_HELP: &str = "\
 Paths inside each folder are read as repository paths, so the test-file names apply
@@ -246,7 +246,12 @@ fn run_hook(which: &HookCmd, quiet_outside_git: bool) -> u8 {
         }
     };
     // The plugin's hooks run in every project. Outside git there is nothing to check.
-    if quiet_outside_git && hooks::discover(&input).is_err_and(|e| format!("{e:#}").contains("not inside a git repository")) {
+    // A repository git refuses to open is an error to show, not a folder without one.
+    let outside = |e: anyhow::Error| {
+        let why = format!("{e:#}");
+        why.contains("not inside a git repository") && !why.contains("git cannot open")
+    };
+    if quiet_outside_git && hooks::discover(&input).is_err_and(outside) {
         return 0;
     }
     match which {
@@ -356,9 +361,6 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             print!("{}", if json { scan::json(&out) } else { scan::text(&out, &rev) });
             if let Some((commit, why)) = out.errors.first() {
                 eprintln!("greenwash: error: could not check {} commit(s); first: {commit}: {why}", out.errors.len());
-            }
-            if out.checked == 0 && repo.git(&["rev-parse", "--is-shallow-repository"])?.starts_with(b"true") {
-                eprintln!("greenwash: note: this is a shallow clone; fetch more history to scan it");
             }
             // Never report "clean" when some commit could not be read.
             Ok(if !out.flagged.is_empty() { 1 } else if !out.errors.is_empty() { 2 } else { 0 })

@@ -109,7 +109,7 @@ Start Claude Code in the project (restart it if it was running) and run `/hooks`
 
 If `init` says `greenwash` is not on PATH, open a new terminal, or give the full path: `greenwash init --command "C:\full\path\greenwash.exe"`.
 
-**Or as a Claude Code plugin**, for every project at once. Install the greenwash binary first: the plugin runs the `greenwash` on your PATH. Then, in Claude Code:
+**Or as a Claude Code plugin**, for every project at once. Install the greenwash binary first: the plugin runs the `greenwash` on your PATH, version 0.4.0 or later. Then, in Claude Code:
 
 ```
 /plugin marketplace add Unknown-333/Greenwash
@@ -281,7 +281,7 @@ Both hooks find the repository from `CLAUDE_PROJECT_DIR`, then the `cwd` in the 
 | tool error (bad hook input, no repository, git failure) | 1 | the error on stderr; never 2 |
 
 - Each finding blocks once per session, also when `stop_hook_active` is true, so a cheat added while Claude continues after a block still blocks. The loop ends because a finding never blocks twice, and Claude Code itself ends the turn after 8 Stop-hook continuations in a row.
-- If the session record is missing or cannot be read, Stop compares with HEAD and says that the session base is lost. A resume or compaction that finds no record starts a new base, and every Stop says so.
+- If the session record is missing or cannot be read, Stop compares with HEAD and says that the session base is lost. A missing record also happens when Claude Code started outside the repository: the first Stop that reaches it keeps its HEAD as the base, so what the agent commits later is still checked. A resume or compaction that finds no record starts a new base, and every Stop says so.
 - If the record cannot be saved, Stop still exits 2 and adds the save error to stderr; those findings then block again on the next Stop.
 - When stderr contains `No such file` or `can't open`, Stop also prints one line on stdout, because Claude Code reads exit 2 with a blank stdout and such text as a missing script.
 

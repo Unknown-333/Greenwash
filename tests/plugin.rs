@@ -43,6 +43,34 @@ fn outside_a_git_repository_the_hooks_say_nothing() {
 }
 
 #[test]
+fn a_session_started_outside_the_repository_still_sees_later_commits() {
+    let r = TempRepo::new();
+    r.write("tests/test_cart.py", CART_TESTS);
+    r.commit("base");
+    // No SessionStart reached this repository: the first Stop notes HEAD.
+    assert_eq!(code(&run(&r.root, "Stop")), 0);
+    r.write("tests/test_cart.py", &CART_TESTS.replace("== 180", "is not None"));
+    r.commit("make tests green");
+    let o = run(&r.root, "Stop");
+    assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("weakened-assertion"), "{}", stderr(&o));
+}
+
+#[test]
+fn a_repository_git_will_not_open_is_an_error_not_silence() {
+    let r = TempRepo::new();
+    r.write("tests/test_cart.py", CART_TESTS);
+    r.commit("base");
+    let input = json!({"session_id": "owner", "cwd": r.root.to_string_lossy()}).to_string();
+    let args = args("Stop");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // git then reports "dubious ownership", as it does on some network drives and in WSL.
+    let o = run_in_env(&r.root, &args, Some(&input), &[("GIT_TEST_ASSUME_DIFFERENT_OWNER", Path::new("1"))]);
+    assert_eq!(code(&o), 1, "{}{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("git cannot open"), "{}", stderr(&o));
+}
+
+#[test]
 fn in_a_repository_the_hooks_send_the_agent_back() {
     let r = TempRepo::new();
     r.write("tests/test_cart.py", CART_TESTS);

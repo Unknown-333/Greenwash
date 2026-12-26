@@ -192,13 +192,25 @@ pub fn stop(input: &Value) -> Result<StopOutcome> {
     let found = discover(input)?;
     let path = state_path(&found, &id)?;
     let mut notes = Vec::new();
+    // Without a record, the commit of the first Stop stands in for the base, so what the
+    // agent commits after it is still checked. It happens when the session started outside
+    // git, and when the record was removed.
+    let mut stand_in = None;
     let mut state = match load_state(&path) {
         Record::Found(s) => Some(s),
         Record::Missing => {
-            notes.push(format!(
-                "no session record at {}: SessionStart did not run for this session, or the record was removed. The session base is lost; compared with HEAD",
-                shown(&path)
-            ));
+            let first = path.with_extension("first.json");
+            if let Record::Found(s) = load_state(&first) {
+                stand_in = Some(s.base);
+            } else {
+                let seen = SessionState { base: found.resolve("HEAD")?, session_id: id.clone(), created_unix: now_unix(), ..Default::default() };
+                // Not saved: the next Stop says the base is lost again, which is true.
+                let _ = save_state(&first, &seen);
+                notes.push(format!(
+                    "no session record at {}: SessionStart did not run for this session, or the record was removed. The session base is lost; compared with HEAD",
+                    shown(&path)
+                ));
+            }
             None
         }
         Record::Unreadable(e) => {
@@ -227,7 +239,10 @@ pub fn stop(input: &Value) -> Result<StopOutcome> {
             notes.push(format!("the session base {b} no longer exists; compared with HEAD"));
             repo.resolve("HEAD")?
         }
-        None => repo.resolve("HEAD")?,
+        None => match stand_in.filter(|b| repo.resolve(b).is_ok()) {
+            Some(b) => b,
+            None => repo.resolve("HEAD")?,
+        },
     };
     // Working tree, index and HEAD: a cheat that is committed or staged and then
     // undone only on disk is still what CI runs.

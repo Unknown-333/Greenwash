@@ -54,6 +54,13 @@ fn utf8_path(raw: &[u8]) -> Result<String> {
     String::from_utf8(raw.to_vec()).map_err(|_| anyhow!("file name is not valid UTF-8: {}", raw.escape_ascii()))
 }
 
+/// Like `utf8_path`, but the name of a file whose content is never read may be lossy, so
+/// one oddly named document does not make a whole change uncheckable.
+fn listed_path(raw: &[u8]) -> Result<String> {
+    let lossy = String::from_utf8_lossy(raw);
+    if loads(&lossy) { utf8_path(raw) } else { Ok(lossy.into_owned()) }
+}
+
 /// One entry of `git diff --raw -z`. A side is `None` when there is no file there,
 /// or, on the working-tree side, when git did not hash the file.
 struct RawEntry {
@@ -113,7 +120,12 @@ impl Repo {
             .output()
             .with_context(|| "could not run git; is it installed and on PATH?")?;
         if !out.status.success() {
-            bail!("not inside a git repository: {}", cwd.display());
+            let why = String::from_utf8_lossy(&out.stderr);
+            if why.contains("not a git repository") {
+                bail!("not inside a git repository: {}", cwd.display());
+            }
+            // "dubious ownership" and the like: the repository is there, git will not open it.
+            bail!("git cannot open the repository at {}: {}", cwd.display(), why.trim());
         }
         let root = PathBuf::from(text(out.stdout));
         Ok(Repo { root })
@@ -272,7 +284,7 @@ impl Repo {
             let Some(&status) = status.as_bytes().first() else {
                 bail!("unexpected output from git diff: {header}");
             };
-            entries.push(RawEntry { status, old: blob_id(old_mode, old_id), new: blob_id(new_mode, new_id), path: utf8_path(path)? });
+            entries.push(RawEntry { status, old: blob_id(old_mode, old_id), new: blob_id(new_mode, new_id), path: listed_path(path)? });
         }
         Ok(entries)
     }
@@ -306,7 +318,7 @@ impl Repo {
         }
         let untracked = self.git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         for p in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            paths.entry(utf8_path(p)?).or_insert(WtPath { base: None, present: true, sparse: None }).present = true;
+            paths.entry(listed_path(p)?).or_insert(WtPath { base: None, present: true, sparse: None }).present = true;
         }
         // git diff trusts the index for these files, so it cannot see an edit on disk.
         // One that git diff did not list has the same blob in the index and in the base.
@@ -364,7 +376,7 @@ impl Repo {
             let fields: Vec<&str> = meta.split(' ').collect();
             // Stage 0 only: an unmerged file is listed by git diff and read from disk.
             let [_, _, id, "0"] = fields[..] else { continue };
-            let path = utf8_path(&entry[tab + 1..])?;
+            let path = listed_path(&entry[tab + 1..])?;
             if loads(&path) {
                 res.push((path, id.to_string(), tag == b'S' || tag == b's'));
             }

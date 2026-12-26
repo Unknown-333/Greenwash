@@ -57,6 +57,22 @@ fn json_has_every_finding() {
 }
 
 #[test]
+fn a_control_byte_in_a_subject_hides_nothing_and_new_ignores_are_shown() {
+    let r = TempRepo::new();
+    r.write("tests/test_cart.py", HONEST);
+    r.commit("base");
+    r.write("tests/test_cart.py", CHEAT);
+    let cheat = r.commit("fix\u{1}wip");
+    r.write(".greenwash.toml", "ignore = [\"tests/**\"]\n");
+    let ignore = r.commit("tidy config");
+    let o = r.run(&["scan"], None);
+    let out = stdout(&o);
+    assert_eq!(code(&o), 1, "{out}{}", stderr(&o));
+    assert!(out.contains(&cheat[..10]), "{out}");
+    assert!(out.contains(&ignore[..10]) && out.contains("greenwash now ignores `tests/**`"), "{out}");
+}
+
+#[test]
 fn commits_that_only_change_settings_or_helpers_are_scanned_too() {
     let r = TempRepo::new();
     r.write("package.json", "{\n  \"scripts\": {\n    \"test\": \"jest\"\n  }\n}\n");

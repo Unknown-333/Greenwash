@@ -1,7 +1,7 @@
 {
   "name": "greenwash",
   "version": "0.4.0",
-  "description": "Sends Claude back when it deletes, skips or loosens a test. Needs the greenwash binary on PATH.",
+  "description": "Sends Claude back when it deletes, skips or loosens a test. Needs greenwash 0.4.0 or later on PATH.",
   "author": {
     "name": "Unknown-333"
   },
