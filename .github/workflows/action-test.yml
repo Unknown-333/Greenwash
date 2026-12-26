@@ -20,6 +20,11 @@ on:
 permissions:
   contents: read
 
+# One run per pull request at a time: two would race to write the same comment.
+concurrency:
+  group: action-test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   action:
     strategy:
@@ -105,7 +110,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
-            --jq '.[] | select(.body | startswith("<!-- greenwash-report -->")) | .body' | grep weakened-assertion
+            --jq '.[] | select(.body | startswith("<!-- greenwash-report:")) | .body' | grep weakened-assertion
       - name: Report-only mode does not fail
         id: soft
         uses: ./
@@ -175,8 +180,8 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
-            --jq '.[] | select(.body | startswith("<!-- greenwash-report -->")) | .body' > comment.md
-          test "$(grep -c '<!-- greenwash-report -->' comment.md)" = 1
+            --jq '.[] | select(.body | startswith("<!-- greenwash-report:")) | .body' > comment.md
+          test "$(grep -c '<!-- greenwash-report:' comment.md)" = 1
           grep 'greenwash: clean' comment.md
 
   install-script:

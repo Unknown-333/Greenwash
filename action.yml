@@ -105,6 +105,7 @@ runs:
         FAIL: ${{ inputs.fail-on-findings }}
         SUMMARY: ${{ inputs.summary }}
         COMMENT: ${{ inputs.comment }}
+        FOLDER: ${{ inputs.working-directory }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         GH_TOKEN: ${{ inputs.comment == 'true' && github.token || '' }}
         ALLOW_LABEL: ${{ inputs.allow-label }}
@@ -148,14 +149,32 @@ runs:
         fi
         # One comment per pull request, updated in place. A clean run only updates an earlier one.
         comment() {
-          marker='<!-- greenwash-report -->'
+          command -v gh >/dev/null 2>&1 || { echo "::warning::greenwash needs the gh command to comment on the pull request"; return 0; }
+          # gh talks to github.com unless told which server this is (GitHub Enterprise).
+          server="${GITHUB_SERVER_URL:-https://github.com}"
+          export GH_HOST="${server#https://}"
+          [ "$GH_HOST" = github.com ] || export GH_ENTERPRISE_TOKEN="$GH_TOKEN"
+          # One comment per checked folder, so two steps do not overwrite each other. Only
+          # characters that cannot break the marker or the filter below.
+          key=$(printf '%s' "$FOLDER" | tr -c 'A-Za-z0-9._/-' '_')
+          marker="<!-- greenwash-report:$key -->"
           id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
-            --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1) || return 1
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1) || return 1
           [ -n "$id" ] || [ "$code" = 1 ] || return 0
           body="$report.comment"
           {
             printf '%s\n' "$marker"
-            head -c 60000 "$report"
+            if [ "$(wc -c < "$report")" -le 60000 ]; then
+              cat "$report"
+            else
+              # Cut at a line, and close what the cut left open.
+              head -c 60000 "$report" | sed '$d' > "$report.cut"
+              cat "$report.cut"
+              if [ $(( $(grep -c '^ *```' "$report.cut" || true) % 2 )) = 1 ]; then printf '```\n'; fi
+              open=$(( $(grep -o '<details>' "$report.cut" | wc -l) - $(grep -o '</details>' "$report.cut" | wc -l) ))
+              while [ "$open" -gt 0 ]; do printf '\n</details>\n'; open=$(( open - 1 )); done
+              printf '\nThe report is cut here. The job log lists every finding.\n'
+            fi
             printf '\n\nChecked by [greenwash](https://github.com/Unknown-333/Greenwash).\n'
           } > "$body"
           if [ -n "$id" ]; then

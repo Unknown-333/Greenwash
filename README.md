@@ -208,7 +208,7 @@ Inputs:
 - `fail-on-findings`: `false` annotates without failing the job.
 - `allow-label`: the label that accepts findings. Default `greenwash-allow`; `""` turns it off.
 - `summary`: `false` skips the job summary.
-- `comment`: `true` posts the Markdown report as a comment on the pull request when there are findings, and updates that one comment on later runs (a clean run updates an earlier comment but never posts a new one). Default `false`. The job needs write access to pull requests; a pull request from a fork gets a read-only token, so there the comment is skipped with a warning:
+- `comment`: `true` posts the Markdown report as a comment on the pull request when there are findings, and updates that one comment on later runs (a clean run updates an earlier comment but never posts a new one). Default `false`. Each `working-directory` gets its own comment; run it in one job per pull request, not in a matrix. The job needs write access to pull requests; a pull request from a fork gets a read-only token, so there the comment is skipped with a warning:
 
   ```yaml
       permissions:
