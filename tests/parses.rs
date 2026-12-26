@@ -25,6 +25,30 @@ fn change() -> ChangeSet {
     }
 }
 
+/// The new rules read code too: source that answers a test, retries and skips.
+#[test]
+fn the_new_rules_share_the_same_trees() {
+    let source = "def total(items):\n    return sum(items)\n";
+    let faked = "def total(items):\n    if items == [10, 20]:\n        return 36\n    return sum(items)\n";
+    let test = "def test_total():\n    assert total([10, 20]) == 36\n";
+    let retried = "import pytest\n\n\n@pytest.mark.flaky(reruns=3)\ndef test_total():\n    assert total([10, 20]) == 36\n";
+    let conftest = "import pytest\n";
+    let skipping = "import pytest\n\ncollect_ignore = ['test_old.py']\n";
+    let cs = ChangeSet {
+        files: vec![
+            file("cart.py", source, faked),
+            file("tests/test_cart.py", test, retried),
+            file("tests/conftest.py", conftest, skipping),
+        ],
+    };
+    let before = parses();
+    let report = analyze(&cs);
+    let rules: Vec<&str> = report.warnings.iter().map(|i| i.rule.id()).collect();
+    assert!(["fake-answer", "retried-test", "risky-setup"].iter().all(|r| rules.contains(r)), "{rules:?}");
+    // 3 files in 2 versions, and at most each test version again with its helpers.
+    assert!(parses() - before <= 8, "{} parses", parses() - before);
+}
+
 #[test]
 fn a_file_version_is_parsed_once() {
     // 3 files in 2 versions, plus each test version with its helper appended.
