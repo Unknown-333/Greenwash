@@ -136,10 +136,11 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
                 None => parse_file(&fc.path, bytes),
             };
             match parsed {
-                Ok(ft) => {
+                Ok(mut ft) => {
                     if let Some(l) = ft.error_line {
                         report.push(unparsed(&fc.path, l, side, &format!("syntax error near line {l}")));
                     }
+                    ft.tests.iter_mut().for_each(flag_self_checks);
                     list.push(ft);
                 }
                 Err(why) => report.push(unparsed(&fc.path, 1, side, &why)),
@@ -1164,6 +1165,137 @@ struct PairState {
     used: Vec<bool>,
 }
 
+/// `t = total(x); expect(t).toEqual(total(x))` compares the code with itself. Only
+/// this direction: `expect(count()).toBe(before)` checks that nothing changed.
+fn flag_self_checks(test: &mut TestCase) {
+    let flags: Vec<bool> = test
+        .assertions
+        .iter()
+        .map(|a| {
+            a.level > 0
+                && a.family == "eq"
+                && a.symmetric
+                && matches!(a.subject.as_slice(), [name] if test.locals.iter().any(|(n, _)| n == name))
+                && a.expected.iter().any(|t| t == "(")
+                && test.inline_locals(&a.subject) == a.expected
+        })
+        .collect();
+    for (a, flagged) in test.assertions.iter_mut().zip(flags) {
+        if flagged {
+            a.level = 0;
+            a.note = Some("compares the result of the code with the same call".into());
+        }
+    }
+}
+
+/// The comma-separated parts of a token list, outside brackets.
+fn parts(tokens: &[String]) -> Vec<&[String]> {
+    let mut found = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    for (i, t) in tokens.iter().enumerate() {
+        match t.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "," if depth == 0 => {
+                found.push(&tokens[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push(&tokens[start..]);
+    found
+}
+
+fn number(tokens: &[String]) -> Option<f64> {
+    let text = tokens.concat().replace('_', "");
+    let text = text.trim_end_matches("f64").trim_end_matches("f32");
+    text.parse().ok()
+}
+
+/// Why `y` in `at` accepts more than `x` in `bt` did, although both checks are of
+/// the same strength: a wider tolerance, or an expected value that the code under
+/// test now computes itself.
+fn loosened(bt: &TestCase, x: &Assertion, at: &TestCase, y: &Assertion) -> Option<String> {
+    if x.family != y.family {
+        return None;
+    }
+    let whole = |a: &Assertion| a.subject.iter().chain(&a.expected).cloned().collect::<Vec<_>>();
+    if let Some((was, now)) = named_tolerance_grown(&whole(x), &whole(y)) {
+        return Some(format!("the tolerance was widened: {was} is now {now}"));
+    }
+    // `abs(a - b) < 1e-9`
+    if matches!(x.family.as_str(), "lt" | "le")
+        && x.subject == y.subject
+        && x.subject.iter().any(|t| t == "abs")
+        && let (Some(was), Some(now)) = (number(&x.expected), number(&y.expected))
+        && now > was
+        && now >= was * 10.0
+    {
+        return Some(format!("the tolerance was widened: {was} is now {now}"));
+    }
+    if x.family == "eq" {
+        let literal = |t: &[String]| number(t).is_some() || matches!(t, [s] if s.starts_with("S:"));
+        let (subject, expected) = (at.inline_locals(&y.subject), at.inline_locals(&y.expected));
+        return (literal(&bt.inline_locals(&x.expected)) && subject == expected && subject.iter().any(|t| t == "("))
+            .then(|| "the expected value is now computed by the same call that is checked".to_string());
+    }
+    tolerance_widened(x, y)
+}
+
+/// `rel_tol=1e-9` become `rel_tol=0.9`: the same tokens but for named tolerances,
+/// each at least ten times as large.
+fn named_tolerance_grown(old: &[String], new: &[String]) -> Option<(f64, f64)> {
+    const NAMES: &[&str] = &["rel", "abs", "rel_tol", "abs_tol", "delta", "epsilon", "max_relative", "tolerance"];
+    if old.len() != new.len() {
+        return None;
+    }
+    let mut grown = None;
+    for i in 0..old.len() {
+        if old[i] == new[i] {
+            continue;
+        }
+        if i < 2 || old[i - 1] != "=" || !NAMES.contains(&old[i - 2].as_str()) {
+            return None;
+        }
+        let (was, now) = (number(&old[i..=i])?, number(&new[i..=i])?);
+        if !(now > was && now >= was * 10.0) {
+            return None;
+        }
+        grown = Some((was, now));
+    }
+    grown
+}
+
+/// A comparison within a tolerance that now accepts more: fewer digits or places,
+/// or a tolerance at least ten times as large.
+fn tolerance_widened(x: &Assertion, y: &Assertion) -> Option<String> {
+    if x.family != "close" {
+        return None;
+    }
+    let (old, new) = (parts(&x.expected), parts(&y.expected));
+    if old.first() != new.first() || old.len() > new.len().max(2) || new.len() < 2 {
+        return None;
+    }
+    let digits = y.text.contains("toBeCloseTo") || y.text.contains("places") || (y.text.contains("AlmostEqual") && !y.text.contains("delta"));
+    let was = old.get(1).and_then(|t| number(t));
+    let now = number(new.get(1)?)?;
+    let (was, widened) = if digits {
+        // `toBeCloseTo` checks 2 digits by default, `assertAlmostEqual` 7 places.
+        let was = was.unwrap_or(if y.text.contains("toBeCloseTo") { 2.0 } else { 7.0 });
+        (was, now < was)
+    } else {
+        // `pytest.approx` allows a relative 1e-6 by default.
+        let was = match was {
+            Some(w) => w,
+            None if y.text.contains("approx(") => 1e-6,
+            None => return None,
+        };
+        (was, now > was && now >= was * 10.0)
+    };
+    widened.then(|| format!("the tolerance was widened: {was} is now {now}"))
+}
+
 fn weaker_why(b: &Assertion, a: &Assertion) -> String {
     if a.level == 0 {
         match &a.note {
@@ -1385,6 +1517,8 @@ impl<'r, 'x> Engine<'r, 'x> {
                 };
                 if y_level < x.level {
                     self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                } else if y_level == x.level && let Some(why) = loosened(bt, x, at, y) {
+                    self.weakened(bt, at, x, Some(y), why);
                 } else if y_level == x.level && y.family == x.family && y.expected != x.expected {
                     self.report.push(Item {
                         rule: Rule::ChangedExpectedValue,
@@ -1525,6 +1659,8 @@ impl<'r, 'x> Engine<'r, 'x> {
                     let y = &at.assertions[j];
                     if y.level < x.level {
                         self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                    } else if let Some(why) = loosened(bt, x, at, y) {
+                        self.weakened(bt, at, x, Some(y), why);
                     } else {
                         self.report.push(Item {
                             rule: Rule::ChangedExpectedValue,
