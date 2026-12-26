@@ -367,3 +367,140 @@ fn a_changed_snapshot_passes_with_a_warning_and_fails_under_strict() {
     assert_eq!(code(&o), 1, "{}{}", stdout(&o), stderr(&o));
     assert!(stdout(&o).contains("FINDING changed-snapshot"), "{}", stdout(&o));
 }
+
+const AMBR: &str = "tests/__snapshots__/test_render.ambr";
+const PY_SNAP_TEST: &str = "from app import render, total\n\n\ndef test_renders_total(snapshot):\n    assert render(3) == snapshot\n\n\nclass TestCart:\n    def test_total(self, snapshot):\n        assert total([1, 2]) == snapshot\n";
+
+fn ambr(render: &str, total: &str) -> String {
+    format!("# serializer version: 1\n# name: TestCart.test_total[eu]\n  {total}\n# ---\n# name: test_renders_total\n  '{render}'\n# ---\n")
+}
+
+#[test]
+fn a_rewritten_or_removed_syrupy_snapshot_is_reported() {
+    let before = ambr("<b>total: 3</b>", "3");
+    for (b, a) in [(before.clone(), ambr("<b>total: NaN</b>", "3")), (before.replace('\n', "\r\n"), ambr("<b>total: NaN</b>", "3").replace('\n', "\r\n"))] {
+        let r = edit(AMBR, &b, &a);
+        let s = snaps(&r);
+        assert_eq!(s.len(), 1, "{r:#?}");
+        assert_eq!((s[0].test.as_str(), s[0].line), ("test_renders_total", 6), "{r:#?}");
+        assert!(s[0].after.contains("NaN"), "{r:#?}");
+    }
+    // A parametrized test of a class, an entry removed, and the whole file removed.
+    let r = edit(AMBR, &before, &ambr("<b>total: 3</b>", "4"));
+    assert_eq!(snaps(&r)[0].test, "TestCart.test_total[eu]", "{r:#?}");
+    let r = edit(AMBR, &before, "# serializer version: 1\n# name: test_renders_total\n  '<b>total: 3</b>'\n# ---\n");
+    assert_eq!(snaps(&r).len(), 1, "{r:#?}");
+    assert!(snaps(&r)[0].why.contains("removed"), "{r:#?}");
+    let r = change(&[(AMBR, Some(&before), None)]);
+    assert_eq!(snaps(&r).len(), 1, "{r:#?}");
+}
+
+#[test]
+fn honest_syrupy_snapshot_changes_are_quiet() {
+    let before = ambr("<b>total: 3</b>", "3");
+    // Its test renamed or deleted, a new entry, a new file, and a file that is not syrupy's.
+    let renamed = PY_SNAP_TEST.replace("test_renders_total", "test_renders_sum");
+    let moved = before.replace("# name: test_renders_total", "# name: test_renders_sum");
+    let added = format!("{before}# name: test_new\n  '1'\n# ---\n");
+    let test = "tests/test_render.py";
+    for r in [
+        change(&[(AMBR, Some(&before), Some(&ambr("<b>total: NaN</b>", "3"))), (test, Some(PY_SNAP_TEST), Some(&renamed))]),
+        change(&[(AMBR, Some(&before), Some(&moved)), (test, Some(PY_SNAP_TEST), Some(&renamed))]),
+        change(&[(AMBR, Some(&before), None), (test, Some(PY_SNAP_TEST), None)]),
+        edit(AMBR, &before, &added),
+        edit(AMBR, &before, &before.replace('\n', "\r\n")),
+        change(&[(AMBR, None, Some(&before))]),
+        edit("tests/data/test_render.ambr", &before, &ambr("<b>total: NaN</b>", "3")),
+    ] {
+        assert!(snaps(&r).is_empty(), "{r:#?}");
+    }
+}
+
+#[test]
+fn approved_files_want_files_and_file_snapshots_are_golden_files() {
+    let cases = [
+        ("tests/approved_files/test_render.test_render.approved.txt", "tests/test_render.py", "from approvaltests import verify\n\n\ndef test_render():\n    verify(render(3))\n", "approved file"),
+        ("render/testdata/render.want", "render/render_test.go", "package render\n\nfunc TestRender(t *testing.T) {\n\twant, _ := os.ReadFile(\"testdata/render.want\")\n\t_ = want\n}\n", "expected output file"),
+        ("src/__snapshots__/cart.html", "src/cart.test.js", "it('renders total', () => {\n  expect(render(3)).toMatchFileSnapshot('./__snapshots__/cart.html')\n})\n", "stored snapshot file"),
+    ];
+    for (file, test, source, noun) in cases {
+        for (b, a) in [("<b>total: 3</b>\n", "<b>total: NaN</b>\n"), ("<b>total: 3</b>\r\n", "<b>total: NaN</b>\r\n")] {
+            let r = edit(file, b, a);
+            let s = snaps(&r);
+            assert_eq!(s.len(), 1, "{file}\n{r:#?}");
+            assert!(s[0].why.contains(noun), "{r:#?}");
+        }
+        assert_eq!(snaps(&change(&[(file, Some("<b>total: 3</b>\n"), None)])).len(), 1, "{file}");
+        // Line endings only, a new file, and the test deleted with it.
+        assert!(snaps(&edit(file, "<b>total: 3</b>\n", "<b>total: 3</b>\r\n")).is_empty(), "{file}");
+        assert!(snaps(&change(&[(file, None, Some("<b>total: 3</b>\n"))])).is_empty(), "{file}");
+        assert!(snaps(&change(&[(file, Some("<b>total: 3</b>\n"), None), (test, Some(source), None)])).is_empty(), "{file}");
+    }
+    // A `.want` file outside `testdata/` is not known to be expected output.
+    assert!(snaps(&edit("docs/render.want", "3\n", "4\n")).is_empty());
+}
+
+#[test]
+fn a_txtar_archive_is_reported_only_when_its_expected_output_alone_changed() {
+    let file = "render/testdata/render.txtar";
+    let archive = |input: &str, want: &str| format!("render a total\n-- input --\n{input}\n-- want --\n{want}\n");
+    let before = archive("3", "total: 3");
+    for (b, a) in [(before.clone(), archive("3", "total: -1")), (before.replace('\n', "\r\n"), archive("3", "total: -1").replace('\n', "\r\n"))] {
+        let r = edit(file, &b, &a);
+        let s = snaps(&r);
+        assert_eq!(s.len(), 1, "{r:#?}");
+        assert_eq!((s[0].line, s[0].after.as_str()), (5, "total: -1"), "{r:#?}");
+    }
+    // The input changed too, the script changed, a file was added, or the file is outside `testdata/`.
+    for (path, after) in [
+        (file, archive("4", "total: 4")),
+        (file, archive("3", "total: -1").replace("render a total", "render a total twice")),
+        (file, format!("{}-- extra.txt --\nx\n", archive("3", "total: -1"))),
+        ("render/render.txtar", archive("3", "total: -1")),
+    ] {
+        assert!(snaps(&edit(path, &before, &after)).is_empty(), "{after}");
+    }
+    // A testscript archive: `cmp stdout want` with the command in the comment.
+    let script = "exec render 3\ncmp stdout want\n-- want --\ntotal: 3\n";
+    assert_eq!(snaps(&edit("cmd/testdata/script/render.txtar", script, &script.replace("total: 3", "total: 9"))).len(), 1);
+    assert!(snaps(&edit("cmd/testdata/script/render.txtar", script, &script.replace("render 3", "render 9").replace("total: 3", "total: 9"))).is_empty());
+}
+
+#[test]
+fn test_data_under_tests_data_and_json_lines_is_counted() {
+    let three = "[\n  {\"a\": 1, \"want\": 1},\n  {\"a\": 2, \"want\": 2},\n  {\"a\": 3, \"want\": 3}\n]\n";
+    let one = "[\n  {\"a\": 1, \"want\": 1}\n]\n";
+    let lines3 = "{\"a\": 1}\n{\"a\": 2}\n{\"a\": 3}\n";
+    for (path, before, after) in [("tests/data/cases.json", three, one), ("test/unit/data/cases.json", three, one), ("tests/fixtures/cases.jsonl", lines3, "{\"a\": 1}\n"), ("testdata/cases.ndjson", lines3, "{\"a\": 1}\n\n")] {
+        for (b, a) in [(before.to_string(), after.to_string()), (before.replace('\n', "\r\n"), after.replace('\n', "\r\n"))] {
+            let r = edit(path, &b, &a);
+            assert_eq!(shrunk(&r).len(), 1, "{path}\n{r:#?}");
+        }
+    }
+    // A `data/` folder of the app, as many lines, and a new line at the end.
+    for (path, before, after) in [("src/data/cases.json", three, one), ("tests/fixtures/cases.jsonl", lines3, "{\"a\": 9}\n{\"a\": 2}\n{\"a\": 3}\n"), ("tests/fixtures/cases.jsonl", lines3, "{\"a\": 1}\n{\"a\": 2}\n{\"a\": 3}\n\n")] {
+        assert!(shrunk(&edit(path, before, after)).is_empty(), "{path}: {after}");
+    }
+}
+
+#[test]
+fn a_rerecorded_cassette_is_quiet() {
+    let cassette = |uris: &[&str]| {
+        let mut s = String::from("interactions:\n");
+        for u in uris {
+            s.push_str(&format!("- request:\n    method: GET\n    uri: {u}\n  response:\n    status: {{code: 200}}\n"));
+        }
+        s.push_str("version: 1\n");
+        s
+    };
+    let before = cassette(&["https://api.example.com/token", "https://api.example.com/users/1"]);
+    let after = cassette(&["https://api.example.com/users/1"]);
+    for path in ["tests/fixtures/cassettes/get_user.yaml", "tests/fixtures/vcr_cassettes/get_user.yml", "tests/fixtures/get_user.yaml"] {
+        assert!(shrunk(&edit(path, &before, &after)).is_empty(), "{path}");
+    }
+    let json = "{\"interactions\": [{\"request\": {}}, {\"request\": {}}], \"recorded_with\": \"betamax\"}";
+    assert!(shrunk(&edit("tests/fixtures/get_user.json", json, "{\"interactions\": [{\"request\": {}}], \"recorded_with\": \"betamax\"}")).is_empty());
+    // A list of cases beside it still counts.
+    let cases = "{\"cases\": [{\"a\": 1}, {\"a\": 2}]}";
+    assert_eq!(shrunk(&edit("tests/fixtures/cases.json", cases, "{\"cases\": [{\"a\": 1}]}")).len(), 1);
+}

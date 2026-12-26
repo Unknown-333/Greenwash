@@ -1,15 +1,17 @@
 //! Stored snapshots and test data that tests compare with, changed or cut down.
 //!
-//! `changed-snapshot`: an entry of a Jest or Vitest `.snap` file, the body of an insta
-//! `.snap` file or a `.golden` file was rewritten or removed while the test that compares
-//! with it stays. Quiet for a snapshot whose test was renamed or deleted in the same change
+//! `changed-snapshot`: an entry of a Jest or Vitest `.snap` file or a syrupy `.ambr` file,
+//! the body of an insta `.snap` file, or a whole stored output (`.golden`, approvaltests
+//! `*.approved.*`, Go `testdata/*.want`, a file in `__snapshots__/`) was rewritten or removed
+//! while the test that compares with it stays; or only the expected output of a Go
+//! `testdata/*.txtar` archive changed. Quiet for a snapshot whose test was renamed or deleted in the same change
 //! (other rules report that), for new snapshots, for reordered entries, for insta header
 //! lines (`assertion_line`, `expression`) and for a change of Jest's print format alone
 //! (`Object {` to `{`, escaped quotes).
 //!
-//! `shrunk-test-data`: a JSON, YAML or CSV file in a test data folder holds fewer cases:
-//! a list lost entries, or the file lost rows. The same number of entries with other
-//! values is quiet.
+//! `shrunk-test-data`: a JSON, YAML, CSV or JSON Lines file in a test data folder holds
+//! fewer cases: a list lost entries, or the file lost rows. The same number of entries
+//! with other values is quiet, and so are recorded HTTP cassettes.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,18 +22,61 @@ use crate::model::{ChangeSet, FileChange, Item, Report, Rule};
 
 /// Folders that hold data tests read.
 const DATA_DIRS: &[&str] = &["fixtures", "__fixtures__", "testdata", "test_data", "test-data"];
+/// Folders of tests, under which a `data` folder holds test data too.
+const TEST_DIRS: &[&str] = &["test", "tests", "__tests__", "spec", "specs", "testing"];
+
+/// The folders of a path, without its file name.
+fn dirs(path: &str) -> impl Iterator<Item = &str> {
+    path.rsplit_once('/').map(|(d, _)| d).unwrap_or_default().split('/').filter(|d| !d.is_empty())
+}
+
+/// What kind of stored output a file is, read from its name and folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// A Jest or Vitest `.snap`, or an insta `.snap`.
+    Snap,
+    /// A syrupy `.ambr`: entries `# name: test` .. `# ---`.
+    Ambr,
+    /// A whole file the test compares with: `.golden`, approvaltests `*.approved.*`, Go
+    /// `testdata/*.want`, or a file snapshot (`toMatchFileSnapshot`, syrupy single files)
+    /// in a `__snapshots__` folder.
+    Golden,
+    /// A Go `testdata/*.txtar` archive: only its expected-output sections count.
+    Txtar,
+}
+
+fn kind_of(path: &str) -> Option<Kind> {
+    let name = file_name(path);
+    let in_dir = |d: &str| dirs(path).any(|x| x == d);
+    if name.ends_with(".snap") {
+        Some(Kind::Snap)
+    } else if name.ends_with(".ambr") {
+        Some(Kind::Ambr)
+    } else if name.ends_with(".golden") || name.contains(".approved.") || (name.ends_with(".want") && in_dir("testdata")) || in_dir("__snapshots__") {
+        Some(Kind::Golden)
+    } else if name.ends_with(".txtar") && in_dir("testdata") {
+        Some(Kind::Txtar)
+    } else {
+        None
+    }
+}
 
 /// A stored snapshot or golden output.
 pub fn is_snapshot_file(path: &str) -> bool {
-    let name = file_name(path);
-    name.ends_with(".snap") || name.ends_with(".golden")
+    kind_of(path).is_some()
 }
 
-/// A JSON, YAML or CSV file in a test data folder.
+/// A JSON, YAML, CSV or JSON Lines file in a test data folder: `fixtures/`, `testdata/`,
+/// or `data/` under a folder of tests (`tests/data/`).
 pub fn is_test_data(path: &str) -> bool {
     let name = file_name(path);
-    let data = [".json", ".yaml", ".yml", ".csv"].iter().any(|e| name.ends_with(e));
-    data && path.rsplit_once('/').is_some_and(|(dirs, _)| dirs.split('/').any(|d| DATA_DIRS.contains(&d)))
+    let data = [".json", ".yaml", ".yml", ".csv", ".jsonl", ".ndjson"].iter().any(|e| name.ends_with(e));
+    let mut tests = false;
+    data && dirs(path).any(|d| {
+        let found = DATA_DIRS.contains(&d) || (tests && d == "data");
+        tests |= TEST_DIRS.contains(&d);
+        found
+    })
 }
 
 /// Report what the change newly does.
@@ -79,20 +124,24 @@ struct Words {
     jest: bool,
     /// Calls an insta snapshot macro.
     insta: bool,
-    /// Mentions golden files.
-    golden: bool,
+    /// The text in lower case, to tell whether it mentions a kind of stored output.
+    lower: String,
 }
 
 impl Words {
     fn read(text: &str) -> Words {
-        let lower = text.to_ascii_lowercase();
         Words {
             literals: literals(text),
             tokens: tokens(text).map(str::to_string).collect(),
             jest: text.contains("MatchSnapshot") || text.contains("MatchingSnapshot"),
             insta: text.contains("snapshot!"),
-            golden: lower.contains("golden"),
+            lower: text.to_ascii_lowercase(),
         }
+    }
+
+    /// Mentions `word` (in lower case), such as `golden`.
+    fn mentions(&self, word: &str) -> bool {
+        self.lower.contains(word)
     }
 
     /// Every part of `name` (split like `tokens`) is a token here.
@@ -239,9 +288,24 @@ fn snapshot(fc: &FileChange, before: &[u8], after: Option<&[u8]>, ctx: &mut Ctx,
         },
         None => None,
     };
-    if path.ends_with(".golden") {
-        golden(path, before, after_text.as_deref(), ctx, report);
-        return;
+    match kind_of(path) {
+        Some(Kind::Golden) => {
+            golden(path, before, after_text.as_deref(), ctx, report);
+            return;
+        }
+        Some(Kind::Txtar) => {
+            if let (Some(b), Some(a)) = (decode(before), after_text.as_deref()) {
+                txtar(path, &b, a, ctx, report);
+            }
+            return;
+        }
+        Some(Kind::Ambr) => {
+            if let Some(b) = decode(before) {
+                ambr(path, &b, after_text.as_deref(), ctx, report);
+            }
+            return;
+        }
+        Some(Kind::Snap) | None => {}
     }
     let Some(b) = decode(before) else { return };
     if after_text.as_deref() == Some(b.as_str()) {
@@ -654,6 +718,37 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
+/// What a whole-file snapshot is called in the report, the word a test that reads such files
+/// holds, and the name of the test or case it is for.
+fn golden_kind(path: &str) -> (&'static str, &'static str, String) {
+    let name = file_name(path);
+    if let Some(stem) = name.strip_suffix(".golden") {
+        ("golden file", "golden", stem.to_string())
+    } else if let Some((stem, _)) = name.split_once(".approved.") {
+        ("approved file", "verify", stem.to_string())
+    } else if let Some(stem) = name.strip_suffix(".want") {
+        ("expected output file", "testdata", stem.to_string())
+    } else {
+        ("stored snapshot file", "snapshot", name.rsplit_once('.').map_or(name, |(s, _)| s).to_string())
+    }
+}
+
+/// The folder whose tests read files from `dir`: the one above `testdata/`, `__snapshots__/`
+/// or `approved_files/`, else `dir` itself.
+fn owner_dir(dir: &str) -> &str {
+    for sub in ["testdata", "__snapshots__", "approved_files"] {
+        if dir == sub || dir.starts_with(&format!("{sub}/")) {
+            return "";
+        }
+        if let Some((o, rest)) = dir.rsplit_once(&format!("/{sub}"))
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return o;
+        }
+    }
+    dir
+}
+
 fn golden(path: &str, before: &[u8], after: Option<&str>, ctx: &mut Ctx, report: &mut Report) {
     let old = decode(before);
     if let (Some(o), Some(a)) = (&old, after)
@@ -661,14 +756,10 @@ fn golden(path: &str, before: &[u8], after: Option<&str>, ctx: &mut Ctx, report:
     {
         return;
     }
-    let name = file_name(path).strip_suffix(".golden").unwrap_or("").to_string();
+    let (noun, word, name) = golden_kind(path);
     let dir = parent(path);
     // Tests read golden files from `testdata/` next to them (Go), or from a folder below them.
-    let owner = match dir.rsplit_once("/testdata") {
-        Some((o, rest)) if rest.is_empty() || rest.starts_with('/') => o,
-        _ if dir == "testdata" || dir.starts_with("testdata/") => "",
-        _ => dir,
-    };
+    let owner = owner_dir(dir);
     let removed = after.is_none();
     let candidates: Vec<&str> = ctx
         .tests
@@ -691,7 +782,7 @@ fn golden(path: &str, before: &[u8], after: Option<&str>, ctx: &mut Ctx, report:
             // A deleted test that read this file, or any deleted test of the package when the
             // file goes too (its name may be built at run time).
             None => names(b) || (removed && parent(t) == owner),
-            Some(a) => (names(b) && !names(a)) || (b.golden && !a.golden),
+            Some(a) => (names(b) && !names(a)) || (b.mentions(word) && !a.mentions(word)),
         };
         if gone {
             return;
@@ -702,12 +793,181 @@ fn golden(path: &str, before: &[u8], after: Option<&str>, ctx: &mut Ctx, report:
         Some(a) => {
             let o = old.as_deref().unwrap_or("");
             let (i, x, y) = first_diff(o, a);
-            let why = "The golden file was rewritten while the tests that compare with it stay, so they now accept the new output. It may be a real change of the output or a bug written into the golden file.".to_string();
+            let why = format!("The {noun} was rewritten while the tests that compare with it stay, so they now accept the new output. It may be a real change of the output or a bug written into the {noun}.");
             report.push(item(path, i + 1, "", (Some(i + 1), shown_line(x)), (Some(i + 1), shown_line(y)), why));
         }
         None => {
-            let why = "The golden file was removed while the tests that compare with it stay, so they no longer check the old output (or write it again from whatever the code outputs now).".to_string();
+            let why = format!("The {noun} was removed while the tests that compare with it stay, so they no longer check the old output (or write it again from whatever the code outputs now).");
             report.push(item(path, 1, "", (Some(1), shown_line(&first_old)), (None, "file removed"), why));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Go txtar archives
+
+/// A file of a txtar archive that holds expected output: `-- want --`, `-- stdout --`,
+/// `-- out/result.golden --`.
+fn expected_section(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let base = n.rsplit('/').next().unwrap_or(&n);
+    let stem = base.split('.').next().unwrap_or(base);
+    matches!(stem, "want" | "expect" | "expected" | "output" | "out" | "stdout" | "stderr" | "golden")
+        || stem.starts_with("want")
+        || stem.starts_with("expected")
+        || [".golden", ".want", ".out", ".expected"].iter().any(|e| base.ends_with(e))
+}
+
+/// The comment of a txtar archive and its files: `(name, line of the header, text)`.
+fn txtar_parts(text: &str) -> (String, Vec<(String, usize, String)>) {
+    let mut comment = String::new();
+    let mut files: Vec<(String, usize, String)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let l = line.trim_end();
+        if let Some(name) = l.strip_prefix("-- ").and_then(|r| r.strip_suffix(" --")).map(str::trim).filter(|n| !n.is_empty()) {
+            files.push((name.to_string(), i + 1, String::new()));
+            continue;
+        }
+        let body = match files.last_mut() {
+            Some(f) => &mut f.2,
+            None => &mut comment,
+        };
+        body.push_str(l);
+        body.push('\n');
+    }
+    (comment, files)
+}
+
+/// A txtar archive whose expected output changed while its input and script stayed: the
+/// expected value of a case was rewritten. A change of the input is an edit of the case.
+fn txtar(path: &str, before: &str, after: &str, ctx: &mut Ctx, report: &mut Report) {
+    let ((bc, bf), (ac, af)) = (txtar_parts(before), txtar_parts(after));
+    if bc.trim() != ac.trim() || bf.len() != af.len() || bf.iter().zip(&af).any(|(b, a)| b.0 != a.0) {
+        return;
+    }
+    let pairs: Vec<_> = bf.iter().zip(&af).collect();
+    if pairs.iter().any(|(b, a)| !expected_section(&b.0) && !same_body(&b.2, &a.2)) {
+        return;
+    }
+    let Some((b, a)) = pairs.into_iter().find(|(b, a)| !same_body(&b.2, &a.2)) else { return };
+    // The test that reads the archive was removed or renamed: other rules report that.
+    let name = file_name(path).strip_suffix(".txtar").unwrap_or_default().to_string();
+    let dir = parent(path);
+    for t in ctx.tests.clone() {
+        let td = parent(t);
+        if !(td.is_empty() || td == dir || dir.starts_with(&format!("{td}/"))) || ctx.by_path[t].before.is_none() {
+            continue;
+        }
+        if let (Some(wb), wa) = ctx.sides(t)
+            && wb.names(&name)
+            && !wa.is_some_and(|w| w.names(&name))
+        {
+            return;
+        }
+    }
+    let (i, x, y) = first_diff(b.2.trim_end(), a.2.trim_end());
+    let why = format!(
+        "The expected output `{}` of the txtar archive was rewritten while its input stays, so the test now accepts the new output. It may be a real change of the output or a bug written into the archive.",
+        b.0
+    );
+    let (old_line, new_line) = (b.1 + 1 + i, a.1 + 1 + i);
+    report.push(item(path, new_line, "", (Some(old_line), shown_line(x)), (Some(new_line), shown_line(y)), why));
+}
+
+// ---------------------------------------------------------------- syrupy
+
+/// One `# name: <test>` .. `# ---` entry of a syrupy `.ambr` file.
+struct Amber {
+    name: String,
+    line: usize,
+    value: String,
+}
+
+fn ambr_entries(text: &str) -> Vec<Amber> {
+    let mut out: Vec<Amber> = Vec::new();
+    let mut open = false;
+    for (i, line) in text.lines().enumerate() {
+        let l = line.trim_end();
+        if let Some(name) = l.strip_prefix("# name: ") {
+            out.push(Amber { name: name.trim().to_string(), line: i + 1, value: String::new() });
+            open = true;
+        } else if l == "# ---" {
+            open = false;
+        } else if open && let Some(e) = out.last_mut() {
+            e.value.push_str(l);
+            e.value.push('\n');
+        }
+    }
+    out
+}
+
+/// The test function a syrupy snapshot name is for: `TestCart.test_total[eu].1` gives `test_total`.
+fn ambr_test(name: &str) -> &str {
+    let name = match name.rsplit_once('.') {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => name,
+    };
+    let name = name.split('[').next().unwrap_or(name);
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// The test file a `__snapshots__/<file>.ambr` belongs to.
+fn ambr_test_path(path: &str) -> Option<String> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let parent = if dir == "__snapshots__" { "" } else { dir.strip_suffix("/__snapshots__")? };
+    let test = name.strip_suffix(".ambr")?;
+    Some(if parent.is_empty() { format!("{test}.py") } else { format!("{parent}/{test}.py") })
+}
+
+fn ambr(path: &str, before: &str, after: Option<&str>, ctx: &mut Ctx, report: &mut Report) {
+    let Some(test_file) = ambr_test_path(path) else { return };
+    let old = ambr_entries(before);
+    if old.is_empty() || after == Some(before) {
+        return;
+    }
+    let uses: fn(&Words) -> bool = |w| w.mentions("snapshot");
+    let Some(after) = after else {
+        if ctx.test_in(&test_file, uses, &|_| true) != Test::Kept {
+            return;
+        }
+        let why = format!(
+            "The snapshot file was removed while its test file `{test_file}` stays, so the next run writes {} stored snapshot(s) again from whatever the code outputs now, and the tests pass without checking it.",
+            old.len()
+        );
+        let before = format!("{} stored snapshot(s), first `{}`", old.len(), old[0].name);
+        report.push(item(path, 1, "", (Some(old[0].line), &before), (None, "file removed"), why));
+        return;
+    };
+    let new = ambr_entries(after);
+    let new_by_name: HashMap<&str, &Amber> = new.iter().map(|e| (e.name.as_str(), e)).collect();
+    let old_names: HashSet<&str> = old.iter().map(|e| e.name.as_str()).collect();
+    let added_values: HashSet<String> = new.iter().filter(|e| !old_names.contains(e.name.as_str())).map(|e| e.value.trim().to_string()).collect();
+    for e in &old {
+        let test = ambr_test(&e.name).to_string();
+        let state = ctx.test_in(&test_file, uses, &|w: &Words| w.names(&test));
+        match new_by_name.get(e.name.as_str()) {
+            Some(n) => {
+                if same_body(&e.value, &n.value) || state == Test::Gone {
+                    continue;
+                }
+                let (i, x, y) = first_diff(e.value.trim_end(), n.value.trim_end());
+                let why = format!(
+                    "The stored snapshot `{}` was rewritten and its test still compares with it, so the test now accepts the new output. It may be a real change of the output or a bug written into the snapshot.",
+                    e.name
+                );
+                report.push(item(path, n.line + 1 + i, &e.name, (Some(e.line + 1 + i), shown_line(x)), (Some(n.line + 1 + i), shown_line(y)), why));
+            }
+            None => {
+                // Moved to another name (a renamed test or class), not removed.
+                if state != Test::Kept || added_values.contains(e.value.trim()) {
+                    continue;
+                }
+                let why = format!(
+                    "The stored snapshot `{}` was removed while its test stays, so the next run writes it again from whatever the code outputs now and the test passes without checking it.",
+                    e.name
+                );
+                let first = e.value.trim().lines().next().unwrap_or("");
+                report.push(item(path, e.line, &e.name, (Some(e.line + 1), shown_line(first)), (None, "removed"), why));
+            }
         }
     }
 }
@@ -940,11 +1200,20 @@ fn test_data(path: &str, before: &[u8], after: &[u8], report: &mut Report) {
         return;
     }
     let lower = path.to_ascii_lowercase();
+    // Recorded HTTP exchanges (VCR cassettes) change length on every honest re-record.
+    if dirs(&lower).any(|d| d.contains("cassette")) {
+        return;
+    }
+    let lines = |t: &str| t.lines().filter(|l| !l.trim().is_empty()).count();
     let lost: Option<(String, usize, usize)> = if lower.ends_with(".csv") {
         match (csv_rows(&b), csv_rows(&a)) {
             (Some(x), Some(y)) if y < x => Some(("rows".to_string(), x, y)),
             _ => None,
         }
+    } else if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
+        // One case per line.
+        let (x, y) = (lines(&b), lines(&a));
+        (y < x).then(|| ("rows".to_string(), x, y))
     } else {
         let lists = |t: &str| -> Option<Lists> {
             if lower.ends_with(".json") {
@@ -957,6 +1226,10 @@ fn test_data(path: &str, before: &[u8], after: &[u8], report: &mut Report) {
             }
         };
         let (Some(lb), Some(la)) = (lists(&b), lists(&a)) else { return };
+        // A cassette kept elsewhere: its `interactions` are recorded, not written as cases.
+        if lb.contains_key("$.interactions") {
+            return;
+        }
         let mut shrunk: Vec<(String, usize, usize)> = Vec::new();
         for (p, &(n, counts)) in &lb {
             let (m, counts_after) = la.get(p).copied().unwrap_or((0, false));
