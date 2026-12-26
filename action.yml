@@ -43,6 +43,13 @@ inputs:
     description: Set to "false" to skip writing the Markdown report to the job summary.
     required: false
     default: "true"
+  comment:
+    description: >-
+      Set to "true" to post findings as a pull request comment, and keep that one comment up to
+      date on later runs. Needs `permissions: pull-requests: write`. A pull request from a fork gets
+      a read-only token, so there the comment is skipped with a warning. Needs greenwash 0.2 or newer.
+    required: false
+    default: "false"
 
 outputs:
   exit-code:
@@ -97,6 +104,9 @@ runs:
         BEFORE: ${{ github.event.before }}
         FAIL: ${{ inputs.fail-on-findings }}
         SUMMARY: ${{ inputs.summary }}
+        COMMENT: ${{ inputs.comment }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        GH_TOKEN: ${{ inputs.comment == 'true' && github.token || '' }}
         ALLOW_LABEL: ${{ inputs.allow-label }}
         # "true" only on a pull request that carries the label; the label names never reach the script.
         LABELED: ${{ inputs.allow-label != '' && contains(github.event.pull_request.labels.*.name, inputs.allow-label) }}
@@ -124,13 +134,43 @@ runs:
           fi
         fi
         set -- --base "$BASE" --head HEAD --format github
-        # The job summary needs greenwash 0.2 or newer; an older pinned version just skips it.
-        if [ "$SUMMARY" != false ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] && greenwash check --help 2>/dev/null | grep -q -- '--summary'; then
-          set -- "$@" --summary "$GITHUB_STEP_SUMMARY"
+        # The Markdown report needs greenwash 0.2 or newer; an older pinned version just skips it.
+        report=""
+        if greenwash check --help 2>/dev/null | grep -q -- '--summary'; then
+          report=$(mktemp "${RUNNER_TEMP:-/tmp}/greenwash-XXXXXX")
+          set -- "$@" --summary "$report"
         fi
         code=0
         greenwash check "$@" || code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ -s "$report" ] && [ "$SUMMARY" != false ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        # One comment per pull request, updated in place. A clean run only updates an earlier one.
+        comment() {
+          marker='<!-- greenwash-report -->'
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1) || return 1
+          [ -n "$id" ] || [ "$code" = 1 ] || return 0
+          body="$report.comment"
+          {
+            printf '%s\n' "$marker"
+            head -c 60000 "$report"
+            printf '\n\nChecked by [greenwash](https://github.com/Unknown-333/Greenwash).\n'
+          } > "$body"
+          if [ -n "$id" ]; then
+            gh api --silent -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body"
+          else
+            gh api --silent "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F "body=@$body"
+          fi
+        }
+        case "$COMMENT" in
+          [Tt][Rr][Uu][Ee])
+            if [ -n "$PR_NUMBER" ] && [ -s "$report" ] && { [ "$code" = 0 ] || [ "$code" = 1 ]; }; then
+              comment || echo "::warning::greenwash could not comment on the pull request. It needs 'permissions: pull-requests: write', and forks get a read-only token."
+            fi
+            ;;
+        esac
         if [ "$code" = 1 ] && [ "$LABELED" = true ]; then
           printf 'greenwash: findings accepted by the "%s" label\n' "$ALLOW_LABEL"
           exit 0
