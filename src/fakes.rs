@@ -175,7 +175,7 @@ struct Src<'a> {
 
 fn suspects(cs: &ChangeSet) -> Vec<Src<'_>> {
     let mut out = Vec::new();
-    for f in &cs.files {
+    for f in cs.files.iter().filter(|f| f.before != f.after) {
         let Some((lang, fam)) = source_family(&f.path) else { continue };
         let Some(bytes) = f.after.as_deref().filter(|b| !b.is_empty() && b.len() <= MAX_SOURCE) else { continue };
         let Some(after) = decode(bytes) else { continue };
@@ -1151,20 +1151,22 @@ thread_local! {
 }
 
 fn candidates(cs: &ChangeSet) -> Rc<Vec<Cand>> {
-    let srcs = suspects(cs);
-    if srcs.is_empty() {
-        return Rc::default();
-    }
-    let fams: HashSet<Family> = srcs.iter().map(|s| s.fam).collect();
+    // Looked up by content before any text check: a large change is checked once.
     let mut h = DefaultHasher::new();
-    for f in cs.files.iter().filter(|f| source_family(&f.path).is_some_and(|(_, fam)| fams.contains(&fam))) {
+    let mut any = false;
+    for f in cs.files.iter().filter(|f| f.before != f.after && source_family(&f.path).is_some()) {
+        any = true;
         (&f.path, &f.before, &f.after).hash(&mut h);
+    }
+    if !any {
+        return Rc::default();
     }
     let key = h.finish();
     if let Some(hit) = FOUND.with(|m| m.borrow().iter().find(|(k, _)| *k == key).map(|(_, v)| Rc::clone(v))) {
         return hit;
     }
-    let found = Rc::new(find(cs, &srcs));
+    let srcs = suspects(cs);
+    let found = Rc::new(if srcs.is_empty() { Vec::new() } else { find(cs, &srcs) });
     FOUND.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= 8 {
