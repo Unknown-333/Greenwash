@@ -119,6 +119,18 @@ fn a_changed_test_script_is_named_and_a_removed_one_blocks() {
     assert!(err.contains("removed") && err.contains(file), "{err}");
 }
 
+/// Refused before it runs, so no interpreter is needed.
+#[test]
+fn a_removed_script_of_an_interpreter_blocks() {
+    let r = repo();
+    r.write("ci/check.js", "process.exit(0);\n");
+    r.commit("script");
+    start(&r, "s2");
+    r.remove("ci/check.js");
+    let err = blocked(&stop(&r, "s2", Some("node ci/check.js")));
+    assert!(err.contains("removed") && err.contains("ci/check.js"), "{err}");
+}
+
 #[test]
 fn a_test_command_that_cannot_start_is_reported_not_blocked() {
     let r = repo();

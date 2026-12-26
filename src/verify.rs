@@ -233,11 +233,9 @@ pub fn scripts(command: &str, dir: &Path) -> Vec<String> {
         let Some((program, args)) = program_and_args(&part) else { continue };
         let interpreted = matches!(stem(program).as_str(), "sh" | "bash" | "node" | "python" | "python3" | "py" | "pwsh" | "powershell")
             && !args.iter().any(|a| a == "-c" || a == "-m" || a == "-e");
-        let script = if is_path(program) {
-            Some(program)
-        } else {
-            args.iter().find(|a| interpreted && !a.starts_with('-')).map(String::as_str).filter(|a| dir.join(a).is_file())
-        };
+        // The argument of an interpreter is listed even when it is not on disk: the session may
+        // have removed it. A word that names no file in the base or on disk is dropped later.
+        let script = if is_path(program) { Some(program) } else { args.iter().find(|a| interpreted && !a.starts_with('-')).map(String::as_str) };
         let Some(script) = script else { continue };
         let rel = script.replace('\\', "/");
         let rel = rel.strip_prefix("./").unwrap_or(&rel);
