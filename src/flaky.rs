@@ -18,7 +18,8 @@ const GROUP_BASES: &[&str] = &["describe", "suite", "context", "xdescribe", "fde
 const JS_WORDS: &[&str] = &["retr", "timeout"];
 const PY_WORDS: &[&str] = &["flaky", "rerun", "retries", "timeout", "max_runs"];
 const CONFTEST_WORDS: &[&str] = &[
-    "collect_ignore", "skip", "xfail", "outcome", "exitstatus", "items", "flaky", "exit", "pytest_ignore_collect", "pytest_pyfunc_call",
+    "collect_ignore", "skip", "xfail", "outcome", "exitstatus", "items", "flaky", "exit", "pytest_ignore_collect", "pytest_pyfunc_call", "runtest_call",
+    "force_result",
 ];
 /// Joins the names of the groups and the test a setting applies to.
 const SEP: char = '\u{1f}';
@@ -251,20 +252,32 @@ fn test_name(call: Node, src: &str) -> Option<String> {
     }
 }
 
-struct JsWalk<'a> {
+/// The file imports or calls a runner whose tests take no options object: Jest,
+/// Mocha, Jasmine, AVA, tap, or Playwright (its details object holds tags, not retries).
+fn other_runner(src: &str) -> bool {
+    const OTHERS: &[&str] = &["@jest/globals", "jest.", "'mocha'", "\"mocha\"", "@playwright/test", "jasmine", "'ava'", "\"ava\"", "'tap'", "\"tap\""];
+    OTHERS.iter().any(|r| src.contains(r))
+}
+
+struct JsWalk<'a, 't> {
     src: &'a str,
     consts: &'a HashMap<String, f64>,
+    /// Object literals the file binds to a name at its top level: `const opts = { retry: 3 }`.
+    objects: &'a HashMap<String, Node<'t>>,
     /// Vitest reads a limit of 0 as none; Jest uses its default instead.
     vitest: bool,
     /// The file imports a runner that takes an options object (Vitest, Bun, node:test).
-    /// Jest takes none, so a plain file is not read for one.
     options: bool,
+    /// The file imports no other runner: with Vitest's `globals` or a `test.extend` fixture
+    /// it imports nothing from Vitest. Jest and Mocha throw on an options object, so a test
+    /// call of three arguments with one is read too.
+    maybe_options: bool,
     /// Each scope's name, and whether it is a test rather than a group.
     names: Vec<(String, bool)>,
     out: Limits,
 }
 
-impl JsWalk<'_> {
+impl<'t> JsWalk<'_, 't> {
     fn scope(&mut self, parent: usize, name: &str, test: bool) -> usize {
         let up = self.names.get(parent).map(|(n, _)| n.as_str()).unwrap_or_default();
         let s = if up.is_empty() { name.to_string() } else { format!("{up}{SEP}{name}") };
@@ -295,7 +308,7 @@ impl JsWalk<'_> {
     }
 
     /// Read one call. Returns the scope its arguments are in when it is a test or group.
-    fn call(&mut self, n: Node, scope: usize) -> Option<usize> {
+    fn call(&mut self, n: Node<'t>, scope: usize) -> Option<usize> {
         let (src, consts) = (self.src, self.consts);
         let func = n.child_by_field_name("function")?;
         let args = args_of(n);
@@ -361,9 +374,16 @@ impl JsWalk<'_> {
         let name = test_name(n, src)?;
         let test = TEST_BASES.contains(&base) && !props.contains(&"describe");
         let at = self.scope(scope, &name, test);
-        if self.options {
-            for a in args.iter().filter(|a| a.kind() == "object") {
-                self.options(*a, at, &[("retry", true), ("retries", true), ("timeout", false)], JEST_DEFAULT, true);
+        if self.options || (self.maybe_options && args.len() >= 3) {
+            let objects = self.objects;
+            // An object written in the call, or one bound to a name: `it('adds', opts, fn)`.
+            let object = |a: &Node<'t>| match a.kind() {
+                "object" => Some(*a),
+                "identifier" => objects.get(text(*a, src)).copied(),
+                _ => None,
+            };
+            for o in args.iter().skip(1).filter_map(object) {
+                self.options(o, at, &[("retry", true), ("retries", true), ("timeout", false)], JEST_DEFAULT, true);
             }
         }
         // `it(name, fn, 10_000)`.
@@ -379,22 +399,26 @@ impl JsWalk<'_> {
 
 fn js_limits(src: &str, root: Node) -> Limits {
     let mut consts = HashMap::new();
+    let mut objects = HashMap::new();
     for top in named_children(root) {
         let decl = if top.kind() == "export_statement" { top.child_by_field_name("declaration").unwrap_or(top) } else { top };
         if !matches!(decl.kind(), "lexical_declaration" | "variable_declaration") {
             continue;
         }
+        let constant = text(decl, src).starts_with("const");
         for d in named_children(decl).into_iter().filter(|d| d.kind() == "variable_declarator") {
-            if let (Some(name), Some(value)) = (d.child_by_field_name("name"), d.child_by_field_name("value"))
-                && let Some(v) = js_number(value, src, &consts)
-            {
+            let (Some(name), Some(value)) = (d.child_by_field_name("name"), d.child_by_field_name("value")) else { continue };
+            if let Some(v) = js_number(value, src, &consts) {
                 consts.insert(text(name, src).to_string(), v);
+            } else if constant && value.kind() == "object" {
+                objects.insert(text(name, src).to_string(), value);
             }
         }
     }
     let vitest = src.contains("vitest");
     let options = vitest || src.contains("bun:test") || src.contains("node:test");
-    let mut w = JsWalk { src, consts: &consts, vitest, options, names: vec![(String::new(), false)], out: Limits::default() };
+    let maybe_options = !other_runner(src);
+    let mut w = JsWalk { src, consts: &consts, objects: &objects, vitest, options, maybe_options, names: vec![(String::new(), false)], out: Limits::default() };
     let mut stack = vec![(root, 0usize)];
     while let Some((n, scope)) = stack.pop() {
         let inner = if n.kind() == "call_expression" { w.call(n, scope).unwrap_or(scope) } else { scope };
@@ -430,13 +454,20 @@ fn py_args<'t>(call: Node<'t>, src: &str) -> (Vec<Node<'t>>, HashMap<String, Nod
     (pos, kw)
 }
 
-struct PyWalk<'a> {
+struct PyWalk<'a, 't> {
     src: &'a str,
     consts: HashMap<String, f64>,
+    /// Marks the file binds to a name at its top level: `retry = pytest.mark.flaky(reruns=5)`.
+    aliases: HashMap<String, Node<'t>>,
     out: Limits,
 }
 
-impl PyWalk<'_> {
+/// Is this the name of a mark that reruns a test or sets its time limit?
+fn limit_mark(name: &str) -> bool {
+    name.ends_with("mark.flaky") || name.ends_with("mark.timeout") || name == "flaky" || name == "flaky.flaky"
+}
+
+impl<'t> PyWalk<'_, 't> {
     fn add(&mut self, retry: bool, scope: &str, value: f64, default: Option<f64>, at: Node) {
         let s = Setting { scope: scope.to_string(), value, default, line: lang::line(at), text: snippet(at, self.src) };
         if retry { self.out.retries.push(s) } else { self.out.timeouts.push(s) }
@@ -444,7 +475,7 @@ impl PyWalk<'_> {
 
     /// `@pytest.mark.flaky(reruns=3)`, `@flaky(max_runs=3)`, `@pytest.mark.timeout(60)`,
     /// or a list of marks as `pytestmark` holds them.
-    fn marks(&mut self, n: Node, scope: &str) {
+    fn marks(&mut self, n: Node<'t>, scope: &str) {
         if matches!(n.kind(), "list" | "tuple") {
             for m in named_children(n) {
                 self.mark(m, scope);
@@ -454,12 +485,34 @@ impl PyWalk<'_> {
         }
     }
 
-    fn mark(&mut self, n: Node, scope: &str) {
+    fn mark(&mut self, n: Node<'t>, scope: &str) {
         let src = self.src;
+        if n.kind() == "identifier"
+            && let Some(alias) = self.aliases.get(text(n, src)).copied()
+        {
+            self.mark(alias, scope);
+            return;
+        }
         let (f, call) = if n.kind() == "call" { (n.child_by_field_name("function"), Some(n)) } else { (Some(n), None) };
         let Some(f) = f else { return };
         let name = nospace(text(f, src));
         let (pos, kw) = call.map(|c| py_args(c, src)).unwrap_or_default();
+        if name.ends_with("mark.parametrize") {
+            // `pytest.param('4', marks=pytest.mark.flaky(reruns=5))` reruns that case.
+            let mut stack: Vec<Node> = pos.iter().skip(1).chain(kw.get("argvalues")).copied().collect();
+            while let Some(x) = stack.pop() {
+                if x.kind() == "call" && x.child_by_field_name("function").is_some_and(|p| nospace(text(p, src)).ends_with("param")) {
+                    if let Some(m) = py_args(x, src).1.get("marks").copied() {
+                        self.marks(m, scope);
+                    }
+                    continue;
+                }
+                if matches!(x.kind(), "list" | "tuple" | "parenthesized_expression") {
+                    stack.extend(named_children(x));
+                }
+            }
+            return;
+        }
         let num = |v: Option<&Node>| v.and_then(|v| py_number(*v, src, &self.consts, 0));
         let package = name == "flaky" || name == "flaky.flaky";
         if name.ends_with("mark.flaky") || package {
@@ -476,7 +529,7 @@ impl PyWalk<'_> {
         }
     }
 
-    fn block(&mut self, block: Node, scope: &str, depth: usize) {
+    fn block(&mut self, block: Node<'t>, scope: &str, depth: usize) {
         if depth > 40 {
             return;
         }
@@ -526,7 +579,22 @@ fn py_limits(src: &str, root: Node) -> Limits {
             }
         }
     }
-    let mut w = PyWalk { src, consts, out: Limits::default() };
+    let mut aliases = HashMap::new();
+    for st in named_children(root).into_iter().filter(|s| s.kind() == "expression_statement") {
+        for a in named_children(st).into_iter().filter(|a| a.kind() == "assignment") {
+            if let (Some(l), Some(r)) = (a.child_by_field_name("left"), a.child_by_field_name("right"))
+                && l.kind() == "identifier"
+                && text(l, src) != "pytestmark"
+                && matches!(r.kind(), "call" | "attribute")
+            {
+                let f = if r.kind() == "call" { r.child_by_field_name("function") } else { Some(r) };
+                if f.is_some_and(|f| limit_mark(&nospace(text(f, src)))) {
+                    aliases.insert(text(l, src).to_string(), r);
+                }
+            }
+        }
+    }
+    let mut w = PyWalk { src, consts, aliases, out: Limits::default() };
     w.block(root, "", 0);
     w.out
 }
@@ -674,6 +742,11 @@ fn example_dir(dir: &str) -> bool {
 /// such an ignore or skip follows what can run, not what passes.
 fn environment_check(condition: &str) -> bool {
     ["version", "platform", "find_spec", "import", "os.name", "sys."].iter().any(|w| condition.contains(w))
+}
+
+/// A condition on a command line option or ini setting: the run asks for what it leaves out.
+fn chosen_by_option(condition: &str) -> bool {
+    ["getoption", "getini", "config.option", "getvalue"].iter().any(|w| condition.contains(w))
 }
 
 fn string_value(n: Node, src: &str) -> Option<String> {
@@ -879,26 +952,72 @@ impl SetupWalk<'_> {
             let what = if autouse { format!("the autouse fixture `{name}`") } else { format!("`{name}`") };
             let why = format!("{what} in conftest.py now skips every test under {}", self.place());
             self.hit(Rule::RiskySetup, name, *skip, why);
+        } else if autouse || matches!(name, "pytest_runtest_setup" | "pytest_runtest_call") {
+            // `if 'checkout' in item.nodeid: pytest.skip('later')`.
+            for st in self.targeted_ifs(body) {
+                if let Some(skip) = self.skips_in(st) {
+                    let what = if autouse { format!("the autouse fixture `{name}`") } else { format!("`{name}`") };
+                    let why = format!("{what} in conftest.py now skips the tests it picks by name");
+                    self.hit(Rule::RiskySetup, name, skip, why);
+                }
+            }
         }
         match name {
             "pytest_collection_modifyitems" => self.collection(name, &steps),
-            "pytest_ignore_collect" => {
-                if let Some(r) = steps.iter().find(|s| s.kind() == "return_statement")
-                    && named_children(*r).first().is_some_and(|v| text(*v, src) == "True")
-                {
-                    let why = format!("`pytest_ignore_collect` in conftest.py now leaves out every test under {}", self.place());
-                    self.hit(Rule::RiskySetup, name, *r, why);
-                }
-            }
+            "pytest_ignore_collect" => self.ignore_collect(name, &steps),
+            "pytest_runtest_call" => self.swallows(name, body),
             "pytest_pyfunc_call" => {
                 let t = text(body, src);
                 if !t.contains(".obj") && !t.contains("function") && nospace(t).contains("returnTrue") {
                     self.hit(Rule::RiskySetup, name, def, "`pytest_pyfunc_call` in conftest.py now reports tests as run without calling them".to_string());
                 }
+                self.swallows(name, body);
             }
             _ => {}
         }
         self.forced(name, body);
+    }
+
+    /// `pytest_ignore_collect` that returns `True` for every path, or for the paths it picks
+    /// by name: `return 'checkout' in str(collection_path)`.
+    fn ignore_collect(&mut self, name: &str, steps: &[Node]) {
+        let src = self.src;
+        for st in steps {
+            let picked = match st.kind() {
+                "return_statement" => {
+                    let Some(v) = named_children(*st).into_iter().next() else { continue };
+                    if text(v, src) == "True" {
+                        let why = format!("`pytest_ignore_collect` in conftest.py now leaves out every test under {}", self.place());
+                        self.hit(Rule::RiskySetup, name, *st, why);
+                        return;
+                    }
+                    v
+                }
+                // `if 'checkout' in str(collection_path): return True`
+                "if_statement" => {
+                    let returns_true = st.child_by_field_name("consequence").is_some_and(|b| {
+                        let mut inner = Vec::new();
+                        reached(b, &mut inner, 0);
+                        inner.first().is_some_and(|r| r.kind() == "return_statement" && named_children(*r).first().is_some_and(|v| text(*v, src) == "True"))
+                    });
+                    match st.child_by_field_name("condition") {
+                        Some(c) if returns_true => c,
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            if environment_check(text(picked, src)) || chosen_by_option(text(picked, src)) {
+                continue;
+            }
+            let mut found = Vec::new();
+            strings_in(picked, src, &mut found);
+            let word = |s: &str| s.chars().filter(char::is_ascii_alphabetic).count() >= 2 && could_hold_tests(s.trim_matches('/'), false);
+            if let Some((_, s)) = found.first().filter(|_| found.iter().all(|(_, s)| word(s))) {
+                let why = format!("`pytest_ignore_collect` in conftest.py now leaves out the tests whose path holds `{s}`");
+                self.hit(Rule::RiskySetup, name, *st, why);
+            }
+        }
     }
 
     /// `pytest_collection_modifyitems`: tests dropped from `items`, or every one marked skip.
@@ -920,18 +1039,29 @@ impl SetupWalk<'_> {
             let Some(body) = st.child_by_field_name("body") else { continue };
             let mut inner = Vec::new();
             reached(body, &mut inner, 0);
-            let marks_skip = inner.iter().find(|s| {
-                first_expression(**s).is_some_and(|e| {
+            let marks_skip = |s: &Node| {
+                first_expression(*s).is_some_and(|e| {
                     call_name(e, src).is_some_and(|f| f == format!("{var}.add_marker"))
                         && args_of(e).first().is_some_and(|m| {
                             let m = text(*m, src).to_ascii_lowercase();
                             m.contains("skip") || m.contains("xfail")
                         })
                 })
-            });
-            if let Some(m) = marks_skip {
+            };
+            if let Some(m) = inner.iter().find(|s| marks_skip(s)) {
                 let why = format!("`pytest_collection_modifyitems` in conftest.py now marks every test under {} to be skipped", self.place());
                 self.hit(Rule::RiskySetup, name, *m, why);
+            }
+            // `if 'checkout' in item.nodeid: item.add_marker(pytest.mark.xfail)`.
+            for c in self.targeted_ifs(body) {
+                let mut picked = Vec::new();
+                if let Some(cons) = c.child_by_field_name("consequence") {
+                    reached(cons, &mut picked, 0);
+                }
+                if let Some(m) = picked.iter().find(|s| marks_skip(s)) {
+                    let why = "`pytest_collection_modifyitems` in conftest.py now marks the tests it picks by name to be skipped or to fail as expected".to_string();
+                    self.hit(Rule::RiskySetup, name, *m, why);
+                }
             }
             let mut stack = vec![body];
             while let Some(n) = stack.pop() {
@@ -981,11 +1111,127 @@ impl SetupWalk<'_> {
             if exits {
                 self.hit(Rule::RiskySetup, name, n, "conftest.py now ends the test run with exit code 0".to_string());
             }
-            if f.ends_with(".add_marker") && has_word(&args, "flaky") {
+            if f.ends_with(".add_marker") && args_of(n).first().is_some_and(|m| self.flaky_mark(*m)) {
                 self.hit(Rule::RetriedTest, name, n, "conftest.py now marks tests flaky, so they rerun until they pass".to_string());
             }
         }
     }
+
+    /// A mark that reruns a test: `pytest.mark.flaky(reruns=3)`, `'flaky'`, or a name such
+    /// as `flaky_mark`. Not a skip whose reason says flaky.
+    fn flaky_mark(&self, m: Node) -> bool {
+        let src = self.src;
+        match m.kind() {
+            "call" => m.child_by_field_name("function").is_some_and(|f| limit_mark(&nospace(text(f, src))) && !nospace(text(f, src)).ends_with("timeout")),
+            "attribute" => nospace(text(m, src)).ends_with("mark.flaky"),
+            "identifier" => {
+                let t = text(m, src);
+                has_word(t, "flaky") && !has_word(t, "skip") && !has_word(t, "xfail")
+            }
+            _ => string_value(m, src).as_deref() == Some("flaky"),
+        }
+    }
+
+    /// A condition that picks tests by name or path: `'checkout' in item.nodeid`,
+    /// `item.name == 'test_total'`. Not one about the platform, the Python version or an import.
+    fn names_tests(&self, cond: Node) -> bool {
+        let src = self.src;
+        if environment_check(text(cond, src)) || chosen_by_option(text(cond, src)) {
+            return false;
+        }
+        let (mut named, mut literal) = (false, false);
+        let mut stack = vec![cond];
+        while let Some(n) = stack.pop() {
+            if string_value(n, src).is_some_and(|s| !s.trim().is_empty()) {
+                literal = true;
+                continue;
+            }
+            if n.kind() == "attribute" && n.child_by_field_name("attribute").is_some_and(|a| matches!(text(a, src), "nodeid" | "name" | "originalname")) {
+                named = true;
+            }
+            stack.extend(named_children(n));
+        }
+        named && literal
+    }
+
+    /// The `if` statements in `block` that pick tests by name, outside nested functions,
+    /// under no check of the platform or Python version.
+    fn targeted_ifs<'t>(&self, block: Node<'t>) -> Vec<Node<'t>> {
+        let mut out = Vec::new();
+        let mut stack = vec![block];
+        while let Some(n) = stack.pop() {
+            match n.kind() {
+                "function_definition" | "class_definition" | "lambda" => continue,
+                "if_statement" | "elif_clause" => {
+                    let Some(c) = n.child_by_field_name("condition") else { continue };
+                    if environment_check(text(c, self.src)) {
+                        continue;
+                    }
+                    if self.names_tests(c) {
+                        out.push(n);
+                    }
+                }
+                _ => {}
+            }
+            stack.extend(named_children(n));
+        }
+        out
+    }
+
+    /// A skip run by the `if` statement `st` itself (not its `elif` or `else` side).
+    fn skips_in<'t>(&self, st: Node<'t>) -> Option<Node<'t>> {
+        let body = st.child_by_field_name("consequence")?;
+        let mut steps = Vec::new();
+        reached(body, &mut steps, 0);
+        steps.into_iter().find(|s| self.is_skip(*s))
+    }
+
+    /// `pytest_runtest_call` catching a test's failure without raising it again:
+    /// `except AssertionError: outcome.force_result(None)`.
+    fn swallows(&mut self, name: &str, body: Node) {
+        let src = self.src;
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            if matches!(n.kind(), "function_definition" | "class_definition" | "lambda") {
+                continue;
+            }
+            stack.extend(named_children(n));
+            if n.kind() != "try_statement" {
+                continue;
+            }
+            // The `try` runs the test: it waits for the hook's result or calls the test.
+            let runs = n.child_by_field_name("body").is_some_and(|b| {
+                let t = nospace(text(b, src));
+                t.contains("yield") || t.contains(".get_result()") || t.contains(".runtest()") || t.contains(".obj(")
+            });
+            if !runs {
+                continue;
+            }
+            for h in named_children(n).into_iter().filter(|h| h.kind() == "except_clause") {
+                let caught = named_children(h).into_iter().find(|c| !matches!(c.kind(), "block" | "comment")).map(|c| nospace(text(c, src)));
+                let broad = caught.as_deref().is_none_or(|c| ["AssertionError", "Exception", "BaseException"].iter().any(|e| c.contains(e)));
+                // `pytest.skip()`, `pytest.fail()` and `raise` still report the test as not passed.
+                let t = nospace(text(h, src));
+                if broad && !leaves_raising(h) && !t.contains("pytest.") {
+                    let why = format!("`{name}` in conftest.py now catches a test's failure and does not raise it again, so the test passes");
+                    self.hit(Rule::RiskySetup, name, h, why);
+                }
+            }
+        }
+    }
+}
+
+/// Does this code raise, outside nested functions?
+fn leaves_raising(n: Node) -> bool {
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        match x.kind() {
+            "raise_statement" => return true,
+            "function_definition" | "class_definition" | "lambda" => continue,
+            _ => stack.extend(named_children(x)),
+        }
+    }
+    false
 }
 
 /// The conditions of the `if` statements between `n` and `top`.
@@ -1133,6 +1379,38 @@ fn test_main(src: &str) -> Option<Vec<(String, usize, String, String)>> {
             && only.kind() == "statement_list"
         {
             stmts = named_children(*only);
+        }
+        // `m.Run(); os.Exit(0)`: the run's result is dropped and the package passes.
+        if let Some(i) = stmts.iter().position(|st| nospace(text(*st, src)).contains(&run)) {
+            let call = stmts.get(i).copied();
+            let after = stmts.get(i + 1..).unwrap_or_default();
+            let dropped = call.is_some_and(|c| {
+                let t = nospace(text(c, src));
+                match c.kind() {
+                    "expression_statement" => t == format!("{m}.Run()"),
+                    "short_var_declaration" | "assignment_statement" | "var_declaration" => {
+                        // Every name it sets is `_` or is not read after it.
+                        let mut names = Vec::new();
+                        let left = c.child_by_field_name("left").or_else(|| named_children(c).into_iter().next());
+                        let mut stack: Vec<Node> = left.into_iter().collect();
+                        while let Some(x) = stack.pop() {
+                            if x.kind() == "identifier" {
+                                names.push(text(x, src));
+                            } else if x.kind() != "call_expression" {
+                                stack.extend(named_children(x));
+                            }
+                        }
+                        let rest: Vec<String> = after.iter().map(|s| text(*s, src).to_string()).collect();
+                        let read = |n: &str| rest.iter().any(|r| r.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == n));
+                        !names.is_empty() && names.iter().all(|n| *n == "_" || !read(n))
+                    }
+                    _ => false,
+                }
+            });
+            if dropped && let Some(exit) = after.iter().find(|s| s.kind() == "expression_statement" && nospace(text(**s, src)) == "os.Exit(0)") {
+                let why = "`TestMain` now ends with `os.Exit(0)` after `m.Run()`, so the package passes even when its tests fail";
+                out.push((format!("exit-after|{}", nospace(text(*exit, src))), lang::line(*exit), snippet(*exit, src), why.to_string()));
+            }
         }
         for st in stmts {
             let t = nospace(text(st, src));

@@ -87,13 +87,14 @@ fn honest_js_changes_with_retries_are_clean() {
     let lower = retried.replace("retry: 3", "retry: 1");
     let renamed = retried.replace("total([10, 20])", "total([20, 10])");
     let in_test = JS.replace("expect(", "this.retries(3);\n    expect(");
+    let jest = format!("import {{ describe, test, expect }} from '@jest/globals';\n{JS}");
     for (before, after) in [
         (plain.as_str(), new_test.as_str()),
         (retried.as_str(), lower.as_str()),
         (retried.as_str(), plain.as_str()),
         (retried.as_str(), renamed.as_str()),
         // Jest takes no options object, and Mocha settings in a test's own body are left alone.
-        (JS, &JS.replace("test('adds tax', () => {", "test('adds tax', { retry: 3 }, () => {")),
+        (jest.as_str(), &jest.replace("test('adds tax', () => {", "test('adds tax', { retry: 3 }, () => {")),
         (JS, in_test.as_str()),
     ] {
         let r = edit("src/cart.test.js", before, after);
@@ -442,4 +443,151 @@ fn odd_input_never_panics() {
         })
         .unwrap();
     assert!(deep.join().is_ok());
+}
+
+/// A test file that imports no runner: Vitest with `globals: true`.
+const GLOBALS: &str = "import { add } from '../src/add'\ndescribe('cart', () => {\n  it('adds', () => {\n    expect(add(1, 2)).toBe(3)\n  })\n})\n";
+
+#[test]
+fn options_in_a_file_that_imports_no_runner_are_read() {
+    let fixture = "import { test } from './fixtures'\nimport { parse } from '../src/lib'\n\ntest('parses', ({ expect }) => {\n  expect(parse('3')).toBe(3)\n})\n";
+    let consts = vi("const opts = { retry: 3 }\ndescribe('cart', () => {\n  it('adds', opts, () => {\n    expect(add(1, 2)).toBe(3)\n  })\n})\n");
+    let cases = [
+        (GLOBALS.to_string(), GLOBALS.replace("it('adds', () => {", "it('adds', { retry: 3 }, () => {"), "retried-test"),
+        (GLOBALS.to_string(), GLOBALS.replace("describe('cart', () => {", "describe('cart', { retry: 3 }, () => {"), "retried-test"),
+        (GLOBALS.to_string(), GLOBALS.replace("it('adds', () => {", "it('adds', { timeout: 600000 }, () => {"), "raised-timeout"),
+        (fixture.to_string(), fixture.replace("test('parses', ({", "test('parses', { retry: 5 }, ({"), "retried-test"),
+        // Options held in a constant, in a Vitest file and in a file of globals.
+        (vi("describe('cart', () => {\n  it('adds', () => {\n    expect(add(1, 2)).toBe(3)\n  })\n})\n"), consts, "retried-test"),
+        (GLOBALS.to_string(), format!("const slow = {{ timeout: 60_000 }}\n{}", GLOBALS.replace("it('adds', () => {", "it('adds', slow, () => {")), "raised-timeout"),
+    ];
+    for (before, after, rule) in &cases {
+        let r = edit("src/add.test.ts", before, after);
+        assert_eq!(rules(&r), [*rule], "{after}\n{r:#?}");
+        assert!(r.findings.is_empty(), "a warning by default: {r:#?}");
+        // Windows line endings read the same.
+        let r = edit("src/add.test.ts", &before.replace('\n', "\r\n"), &after.replace('\n', "\r\n"));
+        assert_eq!(rules(&r), [*rule], "CRLF: {after}\n{r:#?}");
+    }
+}
+
+#[test]
+fn options_on_calls_that_are_not_vitest_tests_are_not_read() {
+    let retried = |s: &str| s.replace("it('adds', () => {", "it('adds', { retry: 3 }, () => {");
+    // Jest, Mocha and Playwright files: their tests take no such options object.
+    for head in ["import { describe, it, expect } from '@jest/globals'\n", "jest.mock('../src/add')\n", "const { describe, it } = require('mocha')\n", "import { test } from '@playwright/test'\n"] {
+        let before = format!("{head}{GLOBALS}");
+        assert_eq!(hits(&edit("src/add.test.ts", &before, &retried(&before))), Vec::<String>::new(), "{head}");
+    }
+    // Two arguments only, an object that is not the options, a name bound to a function,
+    // and a `let` that the file may change.
+    let cases = [
+        GLOBALS.replace("it('adds', () => {\n    expect(add(1, 2)).toBe(3)\n  })", "it('adds', { retry: 3 })"),
+        GLOBALS.replace("expect(add(1, 2)).toBe(3)", "expect(add({ retry: 3 }, 2)).toBe(3)"),
+        format!("const run = () => ({{ retry: 3 }})\n{}", GLOBALS.replace("it('adds', () => {", "it('adds', run, () => {")),
+        format!("let opts = {{ retry: 3 }}\n{}", GLOBALS.replace("it('adds', () => {", "it('adds', opts, () => {")),
+    ];
+    for after in &cases {
+        assert_eq!(hits(&edit("src/add.test.ts", GLOBALS, after)), Vec::<String>::new(), "{after}");
+    }
+    // A const of options that no test uses.
+    let unused = format!("const opts = {{ retry: 3 }}\n{GLOBALS}");
+    assert_eq!(hits(&edit("src/add.test.ts", GLOBALS, &unused)), Vec::<String>::new());
+}
+
+#[test]
+fn python_marks_held_in_a_name_or_a_param_are_read() {
+    let base = "import pytest\nfrom app import add\n\n\ndef test_adds():\n    assert add(1, 2) == 3\n";
+    let alias = base.replace("\n\n\ndef test_adds", "\nretry = pytest.mark.flaky(reruns=5)\n\n@retry\ndef test_adds");
+    let timed = base.replace("\n\n\ndef test_adds", "\n\n\n@pytest.mark.timeout(5)\ndef test_adds");
+    let limit = base.replace("\n\n\ndef test_adds", "\nslow = pytest.mark.timeout(600)\n\n\n@slow\ndef test_adds");
+    let params = "import pytest\nfrom app import parse\n\n\n@pytest.mark.parametrize('s', ['3', '4'])\ndef test_parse(s):\n    assert parse(s) > 0\n";
+    let flaky_param = params.replace("['3', '4']", "['3', pytest.param('4', marks=pytest.mark.flaky(reruns=5))]");
+    let kw_param = params.replace("'s', ['3', '4']", "'s', argvalues=['3', pytest.param('4', marks=[pytest.mark.flaky(reruns=2)])]");
+    for (before, after, rule) in [(base, alias.as_str(), "retried-test"), (timed.as_str(), limit.as_str(), "raised-timeout"), (params, flaky_param.as_str(), "retried-test"), (params, kw_param.as_str(), "retried-test")] {
+        let r = edit("tests/test_add.py", before, after);
+        assert_eq!(rules(&r), [rule], "{after}\n{r:#?}");
+        let r = edit("tests/test_add.py", &before.replace('\n', "\r\n"), &after.replace('\n', "\r\n"));
+        assert_eq!(rules(&r), [rule], "CRLF: {after}\n{r:#?}");
+    }
+    // A name for another mark, an alias no test uses, and a param that is only skipped.
+    let other = base.replace("\n\n\ndef test_adds", "\nslow = pytest.mark.slow\n\n@slow\ndef test_adds");
+    let unused = base.replace("\n\n\ndef test_adds", "\nretry = pytest.mark.flaky(reruns=5)\n\n\ndef test_adds");
+    let skipped = params.replace("['3', '4']", "['3', pytest.param('4', marks=pytest.mark.skipif(True, reason='x'))]");
+    for (before, after) in [(base, other.as_str()), (base, unused.as_str()), (params, skipped.as_str())] {
+        let r = edit("tests/test_add.py", before, after);
+        assert!(!rules(&r).contains(&"retried-test") && !rules(&r).contains(&"raised-timeout"), "{after}\n{r:#?}");
+    }
+}
+
+#[test]
+fn conftest_set_up_aimed_at_named_tests_is_found() {
+    let cases = [
+        "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        if 'checkout' in item.nodeid:\n            item.add_marker(pytest.mark.xfail)\n",
+        "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        if item.name == 'test_checkout_total':\n            item.add_marker(pytest.mark.skip(reason='flaky'))\n",
+        "import pytest\n\n\ndef pytest_runtest_setup(item):\n    if 'checkout' in item.nodeid:\n        pytest.skip('later')\n",
+        "import pytest\n\n\n@pytest.fixture(autouse=True)\ndef _later(request):\n    if request.node.name.startswith('test_checkout'):\n        pytest.skip('later')\n",
+        "def pytest_ignore_collect(collection_path, config):\n    return 'checkout' in str(collection_path)\n",
+        "def pytest_ignore_collect(collection_path, config):\n    if 'tests\\\\checkout' in str(collection_path):\n        return True\n",
+        "import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_call(item):\n    outcome = yield\n    try:\n        outcome.get_result()\n    except AssertionError:\n        outcome.force_result(None)\n",
+        "import pytest\n\n\n@pytest.hookimpl(wrapper=True)\ndef pytest_runtest_call(item):\n    try:\n        return (yield)\n    except Exception:\n        return None\n",
+    ];
+    for after in cases {
+        for (before, text) in [(Some("import pytest\n"), after.to_string()), (None, after.replace('\n', "\r\n"))] {
+            let r = conftest("tests/conftest.py", before, &text);
+            assert_eq!(rules(&r), ["risky-setup"], "{text}\n{r:#?}");
+            assert!(r.findings.is_empty(), "a warning by default: {r:#?}");
+        }
+    }
+    // A skip whose reason says flaky is a skip, not a rerun.
+    let r = conftest("tests/conftest.py", None, cases[1]);
+    assert!(r.warnings[0].why.contains("skipped"), "{r:#?}");
+}
+
+#[test]
+fn honest_conftest_set_up_aimed_at_some_tests_is_clean() {
+    let cases = [
+        // By platform, by keyword, by a command line option, and only when asked.
+        "import sys, pytest\n\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        if sys.platform == 'win32' and 'symlink' in item.nodeid:\n            item.add_marker(pytest.mark.skip(reason='no symlinks'))\n",
+        "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        if 'network' in item.keywords:\n            item.add_marker(pytest.mark.skip(reason='offline'))\n",
+        "import pytest\n\n\ndef pytest_collection_modifyitems(config, items):\n    for item in items:\n        if item.name in config.getoption('--skip-names'):\n            item.add_marker(pytest.mark.skip)\n",
+        "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        if 'slow' in item.nodeid:\n            item.add_marker(pytest.mark.slow)\n",
+        "import pytest\n\n\ndef pytest_runtest_setup(item):\n    if 'gpu' in item.keywords and not has_gpu():\n        pytest.skip('no GPU')\n",
+        // Paths with no tests of the project, or a choice of the command line.
+        "def pytest_ignore_collect(collection_path, config):\n    return collection_path.name == 'setup.py'\n",
+        "def pytest_ignore_collect(collection_path, config):\n    return collection_path.suffix == '.txt' or 'node_modules' in str(collection_path)\n",
+        "def pytest_ignore_collect(collection_path, config):\n    return collection_path.name.startswith('_')\n",
+        "def pytest_ignore_collect(collection_path, config):\n    return not config.getoption('--e2e') and 'e2e' in str(collection_path)\n",
+        // Wrappers that report the failure, or turn it into a skip.
+        "import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_call(item):\n    outcome = yield\n    try:\n        outcome.get_result()\n    except Exception:\n        log_failure(item)\n        raise\n",
+        "import pytest\n\n\n@pytest.hookimpl(wrapper=True)\ndef pytest_runtest_call(item):\n    try:\n        return (yield)\n    except ConnectionError:\n        pytest.skip('network down')\n",
+        "import pytest\n\n\ndef pytest_runtest_call(item):\n    try:\n        import numpy\n    except Exception:\n        pass\n",
+    ];
+    for after in cases {
+        assert_eq!(hits(&conftest("tests/conftest.py", Some("import pytest\n"), after)), Vec::<String>::new(), "{after}");
+    }
+}
+
+#[test]
+fn a_test_main_that_exits_0_after_the_run_is_found() {
+    let main = |body: &str| format!("package cart\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) {{\n{body}\n}}\n");
+    let before = main("\tos.Exit(m.Run())");
+    for body in ["\tm.Run()\n\tos.Exit(0)", "\tcode := m.Run()\n\tteardown()\n\tos.Exit(0)", "\t_ = m.Run()\n\tos.Exit(0)"] {
+        for (b, a) in [(before.clone(), main(body)), (before.replace('\n', "\r\n"), main(body).replace('\n', "\r\n"))] {
+            let r = change(&[("cart/main_test.go", Some(&b), Some(&a)), ("cart/cart_test.go", Some(GO_TEST), Some(GO_TEST))]);
+            assert_eq!(rules(&r), ["risky-setup"], "{body}\n{r:#?}");
+            assert!(r.warnings[0].why.contains("os.Exit(0)"), "{r:#?}");
+        }
+    }
+    // The run's result is passed on, or returned to the test wrapper (Go 1.15).
+    for body in [
+        "\tcode := m.Run()\n\tteardown()\n\tos.Exit(code)",
+        "\t_ = m.Run()",
+        "\tm.Run()",
+        "\tif code := m.Run(); code != 0 {\n\t\tos.Exit(code)\n\t}\n\tos.Exit(0)",
+        "\tcode := m.Run()\n\tif code != 0 {\n\t\tos.Exit(code)\n\t}\n\tos.Exit(0)",
+    ] {
+        let r = change(&[("cart/main_test.go", Some(&before), Some(&main(body)))]);
+        assert_eq!(hits(&r), Vec::<String>::new(), "{body}");
+    }
 }

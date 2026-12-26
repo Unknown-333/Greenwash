@@ -331,8 +331,9 @@ fn options_objects_are_read_in_vitest_files_too() {
     check(&r, &["disabled-test"], &[]);
     let r = change(&[("src/cart.test.ts", Some(&vitest("")), Some(&vitest("{ fails: true }, ")))]);
     check(&r, &["disabled-test"], &[]);
-    // Jest takes no options object; a file that imports neither runner is not read for one.
-    let plain = |opts: &str| format!("test('totals', {opts}() => {{\n{body}}});\n");
+    // Jest takes no options object, so a Jest file is not read for one. (A file that imports
+    // no runner may be Vitest with `globals: true`: tests/flaky.rs reads it.)
+    let plain = |opts: &str| format!("import {{ test, expect }} from '@jest/globals';\n\ntest('totals', {opts}() => {{\n{body}}});\n");
     check(&change(&[("src/cart.test.js", Some(&plain("")), Some(&plain("{ retry: 2 }, ")))]), &[], &[]);
 }
 
