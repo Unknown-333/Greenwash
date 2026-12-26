@@ -8,7 +8,7 @@ use crate::suite::{
     Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
     table_has_with_locals,
 };
-use crate::{extract_go, extract_js, extract_py, extract_rust, helpers};
+use crate::{extract_go, extract_js, extract_py, extract_rust, helpers, mocks};
 
 /// The deepest syntax tree a test file may have; a deeper one is `unparsed-file`. The readers
 /// recurse once per level, so a deeper tree can overflow even the 512 MiB stack `main` gives
@@ -141,6 +141,15 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
     let m = match_tests(&b, &a);
     let mut eng = Engine { b: &b, a: &a, report: &mut report, pool_used: HashSet::new() };
     eng.compare(&m, &before_files, &after_files, &deleted_sources, &added_other);
+    let code = |path: &str, after: bool| {
+        let file = cs.files.iter().find(|f| f.path == path);
+        file.and_then(|f| if after { f.after.as_deref() } else { f.before.as_deref() }).and_then(decode).unwrap_or_default()
+    };
+    for (bi, ai) in m.pair.iter().enumerate().filter_map(|(bi, ai)| ai.map(|ai| (bi, ai))) {
+        if let Some(item) = mocks::check(b[bi], a[ai], &code(&b[bi].file, false), &code(&a[ai].file, true)) {
+            report.push(item);
+        }
+    }
     focus_findings(&before_files, &after_files, &mut report);
     report.sort();
     report

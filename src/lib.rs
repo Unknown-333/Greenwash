@@ -14,6 +14,7 @@ pub mod git;
 pub mod helpers;
 pub mod hooks;
 pub mod lang;
+pub mod mocks;
 pub mod model;
 pub mod report;
 pub mod scan;
