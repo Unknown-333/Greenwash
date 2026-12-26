@@ -146,10 +146,9 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
         let file = cs.files.iter().find(|f| f.path == path);
         file.and_then(|f| if after { f.after.as_deref() } else { f.before.as_deref() }).and_then(decode).unwrap_or_default()
     };
-    for (bi, ai) in m.pair.iter().enumerate().filter_map(|(bi, ai)| ai.map(|ai| (bi, ai))) {
-        if let Some(item) = mocks::check(b[bi], a[ai], &code(&b[bi].file, false), &code(&a[ai].file, true)) {
-            report.push(item);
-        }
+    let pairs: Vec<(&TestCase, &TestCase)> = m.pair.iter().enumerate().filter_map(|(bi, ai)| ai.map(|ai| (b[bi], a[ai]))).collect();
+    for item in mocks::check(&pairs, &after_files, &code) {
+        report.push(item);
     }
     focus_findings(&before_files, &after_files, &mut report);
     report.sort();
