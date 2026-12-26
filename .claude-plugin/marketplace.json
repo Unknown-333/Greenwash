@@ -1,0 +1,14 @@
+{
+  "name": "greenwash",
+  "description": "greenwash for Claude Code: catch an agent that weakens tests to get a green build.",
+  "owner": {
+    "name": "Unknown-333"
+  },
+  "plugins": [
+    {
+      "name": "greenwash",
+      "source": "./plugin",
+      "description": "Sends Claude back when it deletes, skips or loosens a test. Needs the greenwash binary on PATH."
+    }
+  ]
+}

@@ -155,6 +155,9 @@ enum Cmd {
         /// The agent that runs the hook: it decides the input and output format.
         #[arg(long, global = true, value_enum, default_value_t = AgentArg::Claude)]
         agent: AgentArg,
+        /// Claude Code: do nothing, without an error, outside a git repository (the plugin uses this).
+        #[arg(long, global = true)]
+        quiet_outside_git: bool,
     },
     /// Score a fixture set (folders with before/, after/ and expected.json).
     #[command(hide = true)]
@@ -234,7 +237,7 @@ fn run_agent_hook(agent: agents::Agent, which: &HookCmd) -> u8 {
     reply.code
 }
 
-fn run_hook(which: &HookCmd) -> u8 {
+fn run_hook(which: &HookCmd, quiet_outside_git: bool) -> u8 {
     let input = match read_hook_input() {
         Ok(v) => v,
         Err(e) => {
@@ -242,6 +245,10 @@ fn run_hook(which: &HookCmd) -> u8 {
             return 1;
         }
     };
+    // The plugin's hooks run in every project. Outside git there is nothing to check.
+    if quiet_outside_git && hooks::discover(&input).is_err_and(|e| format!("{e:#}").contains("not inside a git repository")) {
+        return 0;
+    }
     match which {
         HookCmd::SessionStart => match hooks::session_start(&input) {
             Ok(()) => 0,
@@ -372,8 +379,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             print!("{msg}");
             Ok(0)
         }
-        Cmd::Hook { which, agent } => Ok(match agent.other() {
-            None => run_hook(&which),
+        Cmd::Hook { which, agent, quiet_outside_git } => Ok(match agent.other() {
+            None => run_hook(&which, quiet_outside_git),
             Some(a) => run_agent_hook(a, &which),
         }),
         Cmd::Fixtures { dir } => {

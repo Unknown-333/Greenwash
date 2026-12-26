@@ -53,7 +53,7 @@ fn safe_id(id: &str) -> String {
 /// Find the repository from `CLAUDE_PROJECT_DIR` (the folder the session started in; it does
 /// not follow `cd`), then the input `cwd` (which does), then the process cwd. The first one
 /// inside a git repository wins.
-pub(crate) fn discover(input: &Value) -> Result<Repo> {
+pub fn discover(input: &Value) -> Result<Repo> {
     let project = std::env::var_os("CLAUDE_PROJECT_DIR").filter(|s| !s.is_empty()).map(PathBuf::from);
     let cwd = input.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from);
     let own = std::env::current_dir().ok();

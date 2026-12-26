@@ -1,0 +1,12 @@
+{
+  "name": "greenwash",
+  "version": "0.4.0",
+  "description": "Sends Claude back when it deletes, skips or loosens a test. Needs the greenwash binary on PATH.",
+  "author": {
+    "name": "Unknown-333"
+  },
+  "homepage": "https://github.com/Unknown-333/Greenwash",
+  "repository": "https://github.com/Unknown-333/Greenwash",
+  "license": "MIT",
+  "keywords": ["testing", "tests", "hooks", "tdd", "code-review"]
+}
