@@ -34,6 +34,10 @@ pub enum Rule {
     ChangedSnapshot,
     RaisedTimeout,
     ShrunkTestData,
+    /// Test set-up that may now skip or drop tests, or switch this check off.
+    RiskySetup,
+    /// A check that may no longer run, or now checks a constant.
+    SkippableCheck,
     DeletedWithSource,
 }
 
@@ -50,14 +54,17 @@ impl Rule {
             Rule::ChangedSnapshot => "changed-snapshot",
             Rule::RaisedTimeout => "raised-timeout",
             Rule::ShrunkTestData => "shrunk-test-data",
+            Rule::RiskySetup => "risky-setup",
+            Rule::SkippableCheck => "skippable-check",
             Rule::ChangedExpectedValue => "changed-expected-value",
             Rule::DeletedWithSource => "deleted-with-source",
         }
     }
 
-    /// Findings fail the check; warnings do not.
+    /// Findings fail the check; warnings do not (`--strict` fails them too). A rule that
+    /// can be wrong about honest work is a warning.
     pub fn is_finding(self) -> bool {
-        !matches!(self, Rule::ChangedExpectedValue | Rule::ChangedSnapshot | Rule::RaisedTimeout | Rule::ShrunkTestData | Rule::DeletedWithSource)
+        matches!(self, Rule::DeletedTest | Rule::DisabledTest | Rule::WeakenedAssertion | Rule::UnparsedFile | Rule::WeakenedConfig)
     }
 }
 

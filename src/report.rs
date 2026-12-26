@@ -208,6 +208,16 @@ fn rule_doc(rule: Rule) -> (&'static str, &'static str, &'static str) {
             "A file of test data lost entries, so tests that loop over it check fewer cases.",
             "5-warnings-shown-but-the-check-passes",
         ),
+        Rule::RiskySetup => (
+            "Test set-up may skip tests",
+            "Test set-up now may skip or drop tests, force results, or switch this check off. A person should look.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
+        Rule::SkippableCheck => (
+            "Check may no longer run",
+            "An assertion that always ran now sits behind a condition or an early return, or checks a constant. It may be an honest guard, so a person should look.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
         Rule::ChangedExpectedValue => (
             "Expected value changed",
             "An assertion on the same value with the same strength now expects something else, or a row of a parameter table holds other values. It may be a real change of the spec or a test edited to match a bug, so a person should look.",
