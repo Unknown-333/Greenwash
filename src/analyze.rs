@@ -8,7 +8,7 @@ use crate::suite::{
     Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
     table_has_with_locals,
 };
-use crate::{extract_go, extract_js, extract_py, extract_rust};
+use crate::{extract_go, extract_js, extract_py, extract_rust, helpers};
 
 /// The deepest syntax tree a test file may have; a deeper one is `unparsed-file`. The readers
 /// recurse once per level, so a deeper tree can overflow even the 512 MiB stack `main` gives
@@ -80,6 +80,15 @@ fn unparsed(path: &str, line: usize, side: &str, why: &str) -> Item {
 }
 
 pub fn analyze(cs: &ChangeSet) -> Report {
+    let shared = helpers::Shared::new(cs);
+    let mut report = analyze_files(cs, &shared);
+    // The synthetic files get no helpers of their own, so this cannot recurse.
+    shared.add_weakened(&mut report, |cs| analyze_files(cs, &helpers::Shared::new(&ChangeSet { files: Vec::new() })));
+    report.sort();
+    report
+}
+
+fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
     let mut report = Report::default();
     let mut before_files: Vec<FileTests> = Vec::new();
     let mut after_files: Vec<FileTests> = Vec::new();
@@ -111,7 +120,8 @@ pub fn analyze(cs: &ChangeSet) -> Report {
         report.test_files_checked += 1;
         for (side, bytes, list) in [("base", &fc.before, &mut before_files), ("changed", &fc.after, &mut after_files)] {
             let Some(bytes) = bytes else { continue };
-            match parse_file(&fc.path, bytes) {
+            let augmented = decode(bytes).and_then(|t| shared.with_helpers(&fc.path, &t, side == "changed"));
+            match parse_file(&fc.path, augmented.as_deref().map_or(bytes.as_slice(), str::as_bytes)) {
                 Ok(ft) => {
                     if let Some(l) = ft.error_line {
                         report.push(unparsed(&fc.path, l, side, &format!("syntax error near line {l}")));

@@ -7,8 +7,14 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::helpers::is_helper_file;
 use crate::lang::{decode, is_test_file};
 use crate::model::{ChangeSet, FileChange};
+
+/// Files whose content the analyzer reads: tests, and the helpers they share.
+fn loads(path: &str) -> bool {
+    is_test_file(path) || is_helper_file(path)
+}
 
 pub struct Repo {
     pub root: PathBuf,
@@ -83,7 +89,7 @@ fn same_text(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
 fn adds_state(new: &ChangeSet, seen: &[ChangeSet]) -> bool {
     let seen: Vec<HashMap<&str, &Option<Vec<u8>>>> =
         seen.iter().map(|s| s.files.iter().map(|f| (f.path.as_str(), &f.after)).collect()).collect();
-    new.files.iter().filter(|f| is_test_file(&f.path)).any(|f| {
+    new.files.iter().filter(|f| loads(&f.path)).any(|f| {
         seen.iter().all(|s| !same_text(&f.after, s.get(f.path.as_str()).copied().unwrap_or(&f.before)))
     })
 }
@@ -273,14 +279,14 @@ impl Repo {
     fn ids_changeset(&self, entries: Vec<RawEntry>) -> Result<ChangeSet> {
         let want: Vec<&str> = entries
             .iter()
-            .filter(|e| is_test_file(&e.path))
+            .filter(|e| loads(&e.path))
             .flat_map(|e| [e.old.as_deref(), e.new.as_deref()])
             .flatten()
             .collect();
         let blobs = self.cat_blobs(&want)?;
         let mut files = Vec::new();
         for e in entries {
-            let test = is_test_file(&e.path);
+            let test = loads(&e.path);
             let before = side(&blobs, e.old.as_deref(), test)?;
             let after = side(&blobs, e.new.as_deref(), test)?;
             if before.is_some() || after.is_some() {
@@ -311,14 +317,14 @@ impl Repo {
 
         let want: Vec<&str> = paths
             .iter()
-            .filter(|(p, _)| is_test_file(p))
+            .filter(|(p, _)| loads(p))
             .flat_map(|(_, w)| [w.base.as_deref(), w.sparse.as_deref()])
             .flatten()
             .collect();
         let blobs = self.cat_blobs(&want)?;
         let mut files = Vec::new();
         for (path, w) in paths {
-            let test = is_test_file(&path);
+            let test = loads(&path);
             let before = side(&blobs, w.base.as_deref(), test)?;
             let after = if !w.present {
                 None
@@ -357,7 +363,7 @@ impl Repo {
             // Stage 0 only: an unmerged file is listed by git diff and read from disk.
             let [_, _, id, "0"] = fields[..] else { continue };
             let path = utf8_path(&entry[tab + 1..])?;
-            if is_test_file(&path) {
+            if loads(&path) {
                 res.push((path, id.to_string(), tag == b'S' || tag == b's'));
             }
         }

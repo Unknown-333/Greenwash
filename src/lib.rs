@@ -11,6 +11,7 @@ pub mod extract_py;
 pub mod extract_rust;
 pub mod fixture;
 pub mod git;
+pub mod helpers;
 pub mod hooks;
 pub mod lang;
 pub mod model;
