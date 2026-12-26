@@ -4,24 +4,29 @@
 //! Read in changed source files of JavaScript, TypeScript, Python, Go and Rust; never in a
 //! test, a test helper or a settings file. Two shapes are reported:
 //!
-//! - **A fixed answer for the test's input.** A new branch returns a constant for one
-//!   input: `if (a === 10 && b === 20) return 36`, `if items == [10, 20]: return 36`, a
-//!   `switch` or `match` arm, or a lookup table with a few entries keyed on the input. Only
-//!   when a test calls the function with exactly that input and expects exactly that
-//!   constant. The input must fix at least two values (two parameters, or two elements of a
-//!   list), not all trivial (0, 1, empty, null), and the function may hold at most two such
-//!   answers: one special case for one value and a mapping table stay quiet.
+//! - **A fixed answer for the test's input.** A new branch of a function or method returns a
+//!   constant for one input: `if (a === 10 && b === 20) return 36`, the same `if` nested
+//!   (`if (a === 10) { if (b === 20) ... }`) or assigning a name the next statement returns,
+//!   `if items == [10, 20]: return 36`, a `switch`, Go `switch {`, Python `match` or Rust
+//!   `match` arm (with a guard too), Rust `matches!`, or a lookup table with a few entries
+//!   keyed on the input (an object, `Map`, dict or Go map). Only when a test calls the
+//!   function with exactly that input and expects exactly that constant, and the base already
+//!   asked for it: a test written in the same change as the code it checks is new work. The
+//!   input must fix at least two values (two parameters, or two elements of a list), not all
+//!   trivial (0, 1, empty, null), and the function may hold at most two such answers: one
+//!   special case for one value and a mapping table stay quiet.
 //! - **A check for the test runner** (`process.env.JEST_WORKER_ID`, `VITEST`,
-//!   `NODE_ENV === 'test'`, `'pytest' in sys.modules`, `PYTEST_CURRENT_TEST`,
-//!   `testing.Testing()`, `cfg!(test)`) whose branch returns a constant, when a test expects
-//!   it, or the function takes input and the constant is a number or a list. Switching
-//!   something off under test (`return`, `false`, `null`, `0`) and settings stay quiet.
+//!   `import.meta.env.VITEST`, `NODE_ENV === 'test'`, `'pytest' in sys.modules`,
+//!   `PYTEST_CURRENT_TEST`, `testing.Testing()`, `cfg!(test)`, a `#[cfg(test)]` twin of a
+//!   `#[cfg(not(test))]` function) whose branch returns a constant, when a test expects it, or
+//!   the function takes input and the constant is a number or a list. Switching something off
+//!   under test (`return`, `false`, `null`, `0`) and settings stay quiet.
 //!
 //! The tests that prove the first shape are usually unchanged, so `wanted` tells the readers
 //! of a change which unchanged test files to add, and only when a changed source file holds a
 //! suspect branch. A file whose added lines fail a text check is never parsed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -147,9 +152,32 @@ fn pins_text(l: &str) -> bool {
     eq || after_each(l, "{").any(lit_start)
 }
 
-/// A line that answers with a literal: `return 36`, `=> 36`, `? 36`, `: 36`, `{ 36 }`.
+/// A line that answers with a literal: `return 36`, `=> 36`, `? 36`, `: 36`, `{ 36 }`, or
+/// gives a name a literal to return later (`r = 36`).
 fn answers_text(l: &str) -> bool {
-    ["return", "=>", "? ", ": ", "{"].iter().any(|p| after_each(l, p).any(lit_start)) || l.trim_end_matches([',', ';']).parse::<f64>().is_ok()
+    ["return", "=>", "? ", ": ", "{"].iter().any(|p| after_each(l, p).any(lit_start)) || l.trim_end_matches([',', ';']).parse::<f64>().is_ok() || assigns_text(l)
+}
+
+/// `r = 36`, also after `if (...)`: a lower-case name, not declared on the line (`let r`)
+/// and not a keyword argument (`f(x=1)`), given a literal.
+fn assigns_text(l: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    l.match_indices('=').any(|(at, _)| {
+        let (before, after) = (l.get(..at).unwrap_or_default().trim_end(), l.get(at + 1..).unwrap_or_default());
+        if before.ends_with(['=', '!', '<', '>', '+', '-', '*', '/', '%', '&', '|', '^', ':', '?']) || after.starts_with(['=', '>']) {
+            return false;
+        }
+        let name = before.rsplit(|c: char| !word(c)).next().unwrap_or_default();
+        let head = before.strip_suffix(name).unwrap_or_default().trim_end();
+        let declared = ["let", "const", "var", "mut"].iter().any(|k| head.ends_with(k)) || head.ends_with(['(', ',']);
+        name.chars().any(char::is_lowercase) && !name.starts_with(|c: char| c.is_ascii_digit()) && !declared && lit_start(after)
+    })
+}
+
+/// A JavaScript `Map` entry: `['10,20', 36],` on its own line, or `new Map([['10,20', 36]])`.
+fn map_entry_text(l: &str) -> bool {
+    let t = l.trim_end_matches([',', ';', ')']);
+    after_each(l, "Map([[").any(lit_start) || (t.ends_with(']') && t.strip_prefix('[').is_some_and(lit_start))
 }
 
 /// Does `t` mention a way to tell that a test runner is running?
@@ -161,8 +189,27 @@ fn runner_text(fam: Family, t: &str) -> bool {
         }
         Family::Py => ["'pytest'", "\"pytest\"", "PYTEST_CURRENT_TEST"].iter().any(|m| t.contains(m)),
         Family::Go => t.contains("testing.Testing()"),
-        Family::Rust => t.contains("cfg!(test)") || t.contains("cfg!(not(test))"),
+        // `#[cfg(not(test))]` beside a `#[cfg(test)]` twin of the same function.
+        Family::Rust => t.contains("cfg!(test)") || t.contains("cfg!(not(test))") || t.contains("cfg(not(test))"),
     }
+}
+
+/// The variable read by `process.env.X`, `process.env['X']`, `import.meta.env.X` or
+/// `import.meta.env['X']`; `t` is compact, with `'` for quotes.
+fn js_env(t: &str) -> Option<&str> {
+    let rest = t.strip_prefix("process.env").or_else(|| t.strip_prefix("import.meta.env"))?;
+    let name = rest.strip_prefix('.').or_else(|| rest.strip_prefix("['").and_then(|r| r.strip_suffix("']")))?;
+    is_ident(name).then_some(name)
+}
+
+/// An environment variable that only a JavaScript test runner sets.
+fn js_runner_var(t: &str) -> bool {
+    js_env(t).is_some_and(|v| matches!(v, "JEST_WORKER_ID" | "VITEST" | "VITEST_WORKER_ID"))
+}
+
+/// `os.environ.get('PYTEST_CURRENT_TEST')` or `os.getenv('PYTEST_CURRENT_TEST')`, compact.
+fn py_runner_env(t: &str) -> bool {
+    matches!(t, "os.environ.get('PYTEST_CURRENT_TEST')" | "os.getenv('PYTEST_CURRENT_TEST')")
 }
 
 /// A changed source file that may hold a fixed answer.
@@ -171,6 +218,8 @@ struct Src<'a> {
     lang: Lang,
     fam: Family,
     after: String,
+    /// The file is in the base too.
+    had_base: bool,
 }
 
 fn suspects(cs: &ChangeSet) -> Vec<Src<'_>> {
@@ -182,9 +231,11 @@ fn suspects(cs: &ChangeSet) -> Vec<Src<'_>> {
         let before = f.before.as_deref().and_then(decode).unwrap_or_default();
         let added = added_lines(&before, &after);
         let runner = runner_text(fam, &after) && added.iter().any(|l| runner_text(fam, l) || answers_text(l));
-        let input = added.iter().any(|l| pins_text(l)) && added.iter().any(|l| answers_text(l));
+        let entry = |l: &&str| fam == Family::Js && map_entry_text(l);
+        let pins = |l: &&str| pins_text(l) || entry(l) || (fam == Family::Rust && l.contains("matches!("));
+        let input = added.iter().any(pins) && added.iter().any(|l| answers_text(l) || entry(l));
         if runner || input {
-            out.push(Src { path: &f.path, lang, fam, after });
+            out.push(Src { path: &f.path, lang, fam, after, had_base: f.before.is_some() });
         }
     }
     out
@@ -372,8 +423,10 @@ enum Expr {
     Json(Box<Expr>),
     /// `x.join(sep)`; also a JavaScript object key, which is `x.join(',')` for a list.
     Join(String, Box<Expr>),
-    /// `(a, b)`
-    Tuple(Vec<Expr>),
+    /// `(a, b)` and Go `[2]int{a, b}` (`(`), JavaScript `[a, b]` (`[`).
+    Seq(char, Vec<Expr>),
+    /// JavaScript `` `${a},${b}` ``: the parts, each turned into a string.
+    Template(Vec<Expr>),
 }
 
 fn js_num(x: f64) -> String {
@@ -415,7 +468,8 @@ impl Expr {
                 Val::Seq('[', xs) => Val::Str(xs.iter().map(js_string).collect::<Option<Vec<_>>>()?.join(sep)),
                 v => Val::Str(js_string(&v)?),
             },
-            Expr::Tuple(es) => Val::Seq('(', es.iter().map(|e| e.eval(args)).collect::<Option<Vec<_>>>()?),
+            Expr::Seq(c, es) => Val::Seq(*c, es.iter().map(|e| e.eval(args)).collect::<Option<Vec<_>>>()?),
+            Expr::Template(parts) => Val::Str(parts.iter().map(|e| js_string(&e.eval(args)?)).collect::<Option<Vec<_>>>()?.concat()),
         })
     }
 
@@ -426,7 +480,7 @@ impl Expr {
             }
             Expr::Lit(_) => {}
             Expr::Idx(e, _) | Expr::Json(e) | Expr::Join(_, e) => e.args(out),
-            Expr::Tuple(es) => es.iter().for_each(|e| e.args(out)),
+            Expr::Seq(_, es) | Expr::Template(es) => es.iter().for_each(|e| e.args(out)),
         }
     }
 }
@@ -449,7 +503,7 @@ fn strong(pins: &[Pin]) -> bool {
         .map(|p| match (&p.at, &p.is) {
             (Expr::Idx(..), _) => 1,
             (Expr::Arg(_), Val::Seq(_, xs)) => xs.len(),
-            (Expr::Json(_) | Expr::Join(..), Val::Str(s)) if s.contains(',') => 2,
+            (Expr::Json(_) | Expr::Join(..) | Expr::Template(_), Val::Str(s)) if s.contains(',') => 2,
             _ => 0,
         })
         .sum();
@@ -465,6 +519,19 @@ enum Shape {
     Input(Vec<Pin>),
     /// A constant when the test runner is detected; the check, whitespace removed.
     Runner(String),
+}
+
+/// The kind of literal table a lookup reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Table {
+    /// JavaScript `{ '10,20': 36 }[key]`
+    Object,
+    /// JavaScript `new Map([...]).get(key)`
+    Map,
+    /// Python `{(10, 20): 36}[key]` and `.get(key)`
+    Dict,
+    /// Go `map[[2]int]int{{10, 20}: 36}[key]`
+    GoMap,
 }
 
 /// A branch of a function that answers with a constant.
@@ -530,6 +597,15 @@ fn kids(n: Node) -> Vec<Node> {
     named_children(n).into_iter().filter(|c| !matches!(c.kind(), "comment" | "line_comment" | "block_comment")).collect()
 }
 
+/// The elements of a Go composite literal `T{a, b}` or `{a, b}`, when none has a key.
+fn go_elements(n: Node) -> Option<Vec<Node>> {
+    let body = if n.kind() == "composite_literal" { n.child_by_field_name("body")? } else { n };
+    if body.kind() != "literal_value" {
+        return None;
+    }
+    kids(body).into_iter().map(|e| if e.kind() == "literal_element" { kids(e).into_iter().next() } else { None }).collect()
+}
+
 fn is_js_fn(n: Node) -> bool {
     matches!(n.kind(), "arrow_function" | "function_expression" | "function")
 }
@@ -547,16 +623,35 @@ fn is_nested(n: Node, fam: Family) -> bool {
     }
 }
 
-/// A Rust item marked as a test or compiled only for tests (`#[test]`, `#[cfg(test)]`).
-fn rust_test_item(n: Node, src: &str) -> bool {
+/// The attributes of a Rust item, whitespace removed: `#[cfg(test)]`.
+fn rust_attrs(n: Node, src: &str) -> Vec<String> {
+    let mut out = Vec::new();
     let mut prev = n.prev_named_sibling();
     while let Some(p) = prev.filter(|p| matches!(p.kind(), "attribute_item" | "line_comment" | "block_comment")) {
-        if p.kind() == "attribute_item" && text(p, src).contains("test") {
-            return true;
+        if p.kind() == "attribute_item" {
+            out.push(compact(text(p, src)));
         }
         prev = p.prev_named_sibling();
     }
-    false
+    out
+}
+
+/// A Rust item marked as a test or compiled only for tests (`#[test]`, `#[cfg(test)]`).
+fn rust_test_item(n: Node, src: &str) -> bool {
+    rust_attrs(n, src).iter().any(|a| a.contains("test"))
+}
+
+/// A `#[cfg(test)]` function with a `#[cfg(not(test))]` twin of the same name beside it: the
+/// tests call a different body than the program does.
+fn rust_test_twin(n: Node, src: &str) -> bool {
+    let name = |f: Node| f.child_by_field_name("name").map(|x| text(x, src));
+    let has = |f: Node, attr: &str| rust_attrs(f, src).iter().any(|a| a == attr);
+    n.kind() == "function_item"
+        && name(n).is_some()
+        && has(n, "#[cfg(test)]")
+        && n.parent().is_some_and(|p| {
+            named_children(p).into_iter().any(|s| s.kind() == "function_item" && s.id() != n.id() && name(s) == name(n) && has(s, "#[cfg(not(test))]"))
+        })
 }
 
 struct Func<'t> {
@@ -604,9 +699,10 @@ fn as_function<'t>(n: Node<'t>, cx: &Cx) -> Option<Func<'t>> {
     let (name, f) = match (cx.fam, n.kind()) {
         (Family::Js, "variable_declarator") => (field(n, "name")?, field(n, "value").filter(|v| is_js_fn(*v))?),
         (Family::Js, "pair") => (field(n, "key")?, field(n, "value").filter(|v| is_js_fn(*v))?),
-        (Family::Js, "function_declaration") | (Family::Py, "function_definition") | (Family::Go, "function_declaration") | (Family::Rust, "function_item") => {
-            (field(n, "name")?, n)
-        }
+        (Family::Js, "function_declaration" | "method_definition")
+        | (Family::Py, "function_definition")
+        | (Family::Go, "function_declaration" | "method_declaration")
+        | (Family::Rust, "function_item") => (field(n, "name")?, n),
         _ => return None,
     };
     let name = cx.text(name).to_string();
@@ -621,11 +717,15 @@ fn as_function<'t>(n: Node<'t>, cx: &Cx) -> Option<Func<'t>> {
     Some(Func { name, params, node: f, body: field(f, "body")? })
 }
 
-fn functions<'t>(root: Node<'t>, cx: &Cx) -> Vec<Func<'t>> {
-    let mut out = Vec::new();
+/// The functions of a file, and (Rust) the `#[cfg(test)]` twins of its functions.
+fn functions<'t>(root: Node<'t>, cx: &Cx) -> (Vec<Func<'t>>, Vec<Func<'t>>) {
+    let (mut out, mut twins) = (Vec::new(), Vec::new());
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         if cx.fam == Family::Rust && matches!(n.kind(), "function_item" | "mod_item" | "impl_item") && rust_test_item(n, cx.src) {
+            if rust_test_twin(n, cx.src) {
+                twins.extend(as_function(n, cx));
+            }
             continue;
         }
         if let Some(f) = as_function(n, cx) {
@@ -634,36 +734,69 @@ fn functions<'t>(root: Node<'t>, cx: &Cx) -> Vec<Func<'t>> {
         stack.extend(named_children(n));
     }
     out.sort_by_key(|f| f.node.start_byte());
-    out
+    twins.sort_by_key(|f| f.node.start_byte());
+    (out, twins)
 }
 
-/// Names bound to a runner check or a literal table.
+/// Names bound to a runner check, a literal table or (JavaScript `const`) a value.
 #[derive(Clone, Default)]
 struct Scope<'t> {
     runner: HashMap<String, bool>,
     tables: HashMap<String, Node<'t>>,
+    /// `None` for a name declared twice, which may be two different values.
+    consts: HashMap<String, Option<Node<'t>>>,
 }
 
 /// `name = value` for a simple declaration or assignment.
 fn binding<'t>(n: Node<'t>, cx: &Cx) -> Option<(String, Node<'t>)> {
+    // The one element of a Go `expression_list`.
+    let one = |list: Node<'t>| -> Option<Node<'t>> {
+        if list.kind() != "expression_list" {
+            return Some(list);
+        }
+        list.named_child(0).filter(|_| list.named_child_count() == 1)
+    };
     let (name, value) = match (cx.fam, n.kind()) {
         (Family::Js, "variable_declarator") => (n.child_by_field_name("name")?, n.child_by_field_name("value")?),
         (Family::Py, "assignment") => (n.child_by_field_name("left")?, n.child_by_field_name("right")?),
+        // Go `var t = ...` and `t := ...`, one name and one value.
+        (Family::Go, "var_spec" | "const_spec") => {
+            let mut c = n.walk();
+            let names: Vec<Node> = n.children_by_field_name("name", &mut c).collect();
+            let [name] = names[..] else { return None };
+            (name, one(n.child_by_field_name("value")?)?)
+        }
+        (Family::Go, "short_var_declaration") => (one(n.child_by_field_name("left")?)?, one(n.child_by_field_name("right")?)?),
         _ => return None,
     };
     (name.kind() == "identifier").then(|| (cx.text(name).to_string(), unparen(value)))
 }
 
+/// A literal table: a JavaScript object or `new Map([...])`, a Python dict, a Go map.
+fn is_table(n: Node, cx: &Cx) -> bool {
+    match (cx.fam, n.kind()) {
+        (Family::Js, "object") | (Family::Py, "dictionary") => true,
+        (Family::Js, "new_expression") => n.child_by_field_name("constructor").is_some_and(|c| cx.text(c) == "Map"),
+        (Family::Go, "composite_literal") => n.child_by_field_name("type").is_some_and(|t| t.kind() == "map_type"),
+        _ => false,
+    }
+}
+
 impl<'t> Scope<'t> {
-    /// Add the bindings under `top`, not looking inside functions.
-    fn add(&mut self, top: Node<'t>, cx: &Cx) {
+    /// Add the bindings under `top`, not looking inside functions. `local`: `top` is a
+    /// function body, whose `const` values may be computed from its parameters.
+    fn add(&mut self, top: Node<'t>, cx: &Cx, local: bool) {
         let mut stack = vec![top];
         while let Some(n) = stack.pop() {
             if let Some((name, value)) = binding(n, cx) {
-                if matches!(value.kind(), "object" | "dictionary") {
+                let constant = n.parent().and_then(|p| p.child_by_field_name("kind")).is_some_and(|k| cx.text(k) == "const");
+                if is_table(value, cx) {
                     self.tables.insert(name, value);
-                } else if let Some(p) = (At { f: None, cx, scope: self, id: 0 }).detect(value) {
+                } else if let Some(p) = (At { f: None, cx, scope: self, id: 0, depth: Cell::new(0) }).detect(value) {
                     self.runner.insert(name, p);
+                } else if local && cx.fam == Family::Js && constant {
+                    let seen = self.consts.contains_key(&name);
+                    self.consts.insert(name, (!seen).then_some(value));
                 }
             }
             stack.extend(named_children(n).into_iter().filter(|c| !is_nested(*c, cx.fam)));
@@ -671,12 +804,17 @@ impl<'t> Scope<'t> {
     }
 }
 
+/// How deep `const` names are followed into their values.
+const MAX_ALIAS: usize = 4;
+
 /// Reads the branches of one function.
 struct At<'a, 't> {
     f: Option<&'a Func<'t>>,
     cx: &'a Cx<'a>,
     scope: &'a Scope<'t>,
     id: usize,
+    /// `const` names being followed.
+    depth: Cell<usize>,
 }
 
 impl<'a, 't> At<'a, 't> {
@@ -697,16 +835,52 @@ impl<'a, 't> At<'a, 't> {
         n.child_by_field_name("operator").map(|o| self.cx.text(o))
     }
 
+    /// The value of a JavaScript `const` that is not a parameter, while not too deep.
+    fn alias(&self, name: &str) -> Option<Node<'t>> {
+        if self.depth.get() >= MAX_ALIAS || self.params().iter().any(|p| p == name) {
+            return None;
+        }
+        self.scope.consts.get(name).copied().flatten()
+    }
+
+    /// `f` one `const` deeper.
+    fn follow<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.depth.set(self.depth.get() + 1);
+        let r = f();
+        self.depth.set(self.depth.get().saturating_sub(1));
+        r
+    }
+
     fn uses_param(&self, n: Node) -> bool {
         let params = self.params();
         let mut stack = vec![n];
         while let Some(x) = stack.pop() {
-            if x.kind() == "identifier" && params.iter().any(|p| p == self.cx.text(x)) {
-                return true;
+            if x.kind() == "identifier" {
+                let name = self.cx.text(x);
+                if params.iter().any(|p| p == name) {
+                    return true;
+                }
+                if let Some(v) = self.alias(name)
+                    && self.follow(|| self.uses_param(v))
+                {
+                    return true;
+                }
             }
             stack.extend(named_children(x));
         }
         false
+    }
+
+    /// The constant a `case` label, a match pattern or a table key is. Go `[2]int{10, 20}`
+    /// and `{10, 20}` are `(10, 20)`.
+    fn pattern(&self, n: Node) -> Option<Val> {
+        if n.byte_range().len() > MAX_EXPR {
+            return None;
+        }
+        if self.cx.fam == Family::Go && matches!(n.kind(), "composite_literal" | "literal_value") {
+            return Some(Val::Seq('(', go_elements(n)?.into_iter().map(|e| self.pattern(e)).collect::<Option<Vec<_>>>()?));
+        }
+        self.lit(n).map(|(v, _)| v)
     }
 
     /// A value computed from the parameters, or a constant.
@@ -715,18 +889,36 @@ impl<'a, 't> At<'a, 't> {
             return None;
         }
         let n = unparen(n);
+        if n.kind() == "identifier"
+            && let Some(v) = self.alias(self.cx.text(n))
+        {
+            return self.follow(|| self.expr(v));
+        }
         if !self.uses_param(n) {
             return self.lit(n).map(|(v, _)| Expr::Lit(v));
         }
         let field = |f: &str| n.child_by_field_name(f);
+        let all = |items: Vec<Node>| items.into_iter().map(|e| self.expr(e)).collect::<Option<Vec<_>>>();
         match (self.cx.fam, n.kind()) {
             (_, "identifier") => self.params().iter().position(|p| p == self.cx.text(n)).map(Expr::Arg),
             (Family::Js, "subscript_expression") => {
                 let k = self.cx.text(field("index")?).parse().ok()?;
                 Some(Expr::Idx(Box::new(self.expr(field("object")?)?), k))
             }
-            (Family::Py, "tuple") | (Family::Rust, "tuple_expression") => {
-                Some(Expr::Tuple(kids(n).into_iter().map(|e| self.expr(e)).collect::<Option<Vec<_>>>()?))
+            (Family::Py, "tuple") | (Family::Rust, "tuple_expression") => Some(Expr::Seq('(', all(kids(n))?)),
+            (Family::Js, "array") => Some(Expr::Seq('[', all(kids(n))?)),
+            (Family::Go, "composite_literal" | "literal_value") => Some(Expr::Seq('(', all(go_elements(n)?)?)),
+            (Family::Js, "template_string") => {
+                let mut parts = Vec::new();
+                for c in kids(n) {
+                    match c.kind() {
+                        "string_fragment" => parts.push(Expr::Lit(Val::Str(self.cx.text(c).to_string()))),
+                        "template_substitution" => parts.push(self.expr(*kids(c).first()?)?),
+                        // An escape sequence.
+                        _ => return None,
+                    }
+                }
+                Some(Expr::Template(parts))
             }
             (Family::Js, "call_expression") => {
                 let func = field("function")?;
@@ -758,6 +950,7 @@ impl<'a, 't> At<'a, 't> {
         }
         let n = unparen(n);
         let pair = match n.kind() {
+            "macro_invocation" if self.cx.fam == Family::Rust => return self.rust_matches(n),
             "binary_expression" | "boolean_operator" => (n.child_by_field_name("left")?, n.child_by_field_name("right")?, self.op(n)?),
             "comparison_operator" => {
                 let mut c = n.walk();
@@ -784,6 +977,27 @@ impl<'a, 't> At<'a, 't> {
         }
     }
 
+    /// Rust `matches!((a, b), (10, 20))`: parameters, and a constant pattern.
+    fn rust_matches(&self, n: Node) -> Option<Vec<Pin>> {
+        if n.child_by_field_name("macro").is_none_or(|m| self.cx.text(m) != "matches") {
+            return None;
+        }
+        let tree = kids(n).into_iter().find(|c| c.kind() == "token_tree")?;
+        let t = norm(lang::tokens(tree, self.cx.src, self.cx.lang));
+        let parts = split_top(inside(&t, "(", ")")?);
+        let [subject, pattern] = parts[..] else { return None };
+        let arg = |x: &[String]| match x {
+            [one] => self.params().iter().position(|p| p == one).map(Expr::Arg),
+            _ => None,
+        };
+        let at = match inside(subject, "(", ")").map(split_top) {
+            Some(items) if items.len() >= 2 => Expr::Seq('(', items.into_iter().map(arg).collect::<Option<Vec<_>>>()?),
+            _ => arg(subject)?,
+        };
+        let is = val(pattern);
+        is_lit(&is).then(|| vec![Pin { at, is }])
+    }
+
     /// Whether `n` is true while a test runner runs (`Some(true)`), false then
     /// (`Some(false)`), or not a runner check.
     fn detect(&self, n: Node) -> Option<bool> {
@@ -795,19 +1009,22 @@ impl<'a, 't> At<'a, 't> {
         match n.kind() {
             "identifier" => self.scope.runner.get(&t).copied(),
             "unary_expression" if n.child(0).is_some_and(|o| self.cx.text(o) == "!") => self.detect(n.named_child(0)?).map(|p| !p),
-            "binary_expression" => {
-                let (l, r) = (compact(self.cx.text(n.child_by_field_name("left")?)), compact(self.cx.text(n.child_by_field_name("right")?)));
+            "binary_expression" if self.cx.fam == Family::Js => {
+                let side = |f: &str| n.child_by_field_name(f).map(|s| compact(self.cx.text(s)).replace('"', "'"));
+                let (l, r) = (side("left")?, side("right")?);
                 let negated = match self.op(n)? {
                     "===" | "==" => false,
                     "!==" | "!=" => true,
                     _ => return None,
                 };
-                let is = |a: &str, b: &str| (l == a && r == b) || (r == a && l == b);
-                let node_env = is("process.env.NODE_ENV", "'test'") || is("process.env.NODE_ENV", "\"test\"");
-                let typeof_runner = ["typeofjest", "typeofvi"].iter().any(|a| is(a, "'undefined'") || is(a, "\"undefined\""));
+                let either = |a: &dyn Fn(&str) -> bool, b: &dyn Fn(&str) -> bool| (a(&l) && b(&r)) || (a(&r) && b(&l));
+                let node_env = either(&|s| js_env(s) == Some("NODE_ENV"), &|s| s == "'test'");
+                // `typeof jest !== 'undefined'`, `process.env.VITEST !== undefined`
+                let typeof_runner = either(&|s| s.strip_prefix("typeof").is_some_and(|x| x == "jest" || x == "vi" || js_runner_var(x)), &|s| s == "'undefined'");
+                let set = either(&js_runner_var, &|s| s == "undefined" || s == "null");
                 if node_env {
                     Some(!negated)
-                } else if typeof_runner {
+                } else if typeof_runner || set {
                     Some(negated)
                 } else {
                     None
@@ -818,14 +1035,19 @@ impl<'a, 't> At<'a, 't> {
                 let ops: Vec<&str> = n.children_by_field_name("operators", &mut c).map(|o| self.cx.text(o)).collect();
                 let op = ops.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
                 let [a, b] = kids(n)[..] else { return None };
-                let module = compact(self.cx.text(a)).replace('"', "'") == "'pytest'" && self.cx.text(b) == "sys.modules";
-                (module && matches!(op.as_str(), "in" | "not in")).then_some(op == "in")
+                let (a, b) = (compact(self.cx.text(a)).replace('"', "'"), compact(self.cx.text(b)));
+                // `'pytest' in sys.modules`, `'PYTEST_CURRENT_TEST' in os.environ`
+                let member = (a == "'pytest'" && b == "sys.modules") || (a == "'PYTEST_CURRENT_TEST'" && b == "os.environ");
+                if member && matches!(op.as_str(), "in" | "not in") {
+                    return Some(op == "in");
+                }
+                // `os.getenv('PYTEST_CURRENT_TEST') is not None`
+                (py_runner_env(&a) && b == "None" && matches!(op.as_str(), "is" | "is not")).then_some(op == "is not")
             }
             _ => match (self.cx.fam, t.as_str()) {
-                (Family::Js, "process.env.JEST_WORKER_ID" | "process.env.VITEST")
-                | (Family::Py, "os.environ.get('PYTEST_CURRENT_TEST')")
-                | (Family::Go, "testing.Testing()")
-                | (Family::Rust, "cfg!(test)") => Some(true),
+                (Family::Js, t) if js_runner_var(t) => Some(true),
+                (Family::Py, t) if py_runner_env(t) => Some(true),
+                (Family::Go, "testing.Testing()") | (Family::Rust, "cfg!(test)") => Some(true),
                 (Family::Rust, "cfg!(not(test))") => Some(false),
                 _ => None,
             },
@@ -852,18 +1074,22 @@ impl<'a, 't> At<'a, 't> {
             || (n.kind() == "expression_statement" && kids(n).first().is_some_and(|c| c.kind() == "return_expression"))
     }
 
-    /// The constant a `return` gives back.
-    fn return_value(&self, n: Node) -> Option<(Val, String)> {
+    /// What a `return` gives back.
+    fn returned(n: Node) -> Option<Node> {
         match n.kind() {
             "return_statement" | "return_expression" => {
                 let v = kids(n).into_iter().next()?;
                 // Go wraps the value in a list.
-                let v = if v.kind() == "expression_list" { kids(v).into_iter().next().filter(|_| v.named_child_count() == 1)? } else { v };
-                self.lit(v)
+                if v.kind() == "expression_list" { kids(v).into_iter().next().filter(|_| v.named_child_count() == 1) } else { Some(v) }
             }
-            "expression_statement" => self.return_value(kids(n).into_iter().next()?),
+            "expression_statement" => Self::returned(kids(n).into_iter().next()?),
             _ => None,
         }
+    }
+
+    /// The constant a `return` gives back.
+    fn return_value(&self, n: Node) -> Option<(Val, String)> {
+        self.lit(Self::returned(n)?)
     }
 
     fn statements(block: Node<'t>) -> Vec<Node<'t>> {
@@ -900,6 +1126,8 @@ impl<'a, 't> At<'a, 't> {
                 "return_statement" | "return_expression" => return true,
                 "arrow_function" => return is("body"),
                 "parenthesized_expression" => true,
+                // Go `return TABLE[key]`
+                "expression_list" if self.cx.fam == Family::Go => p.named_child_count() == 1,
                 "ternary_expression" => !is("condition"),
                 // `TABLE[key] ?? compute()`
                 "binary_expression" if !rust => matches!(self.op(p), Some("??" | "||")) && is("left"),
@@ -934,21 +1162,40 @@ impl<'a, 't> At<'a, 't> {
         match (self.cx.fam, n.kind()) {
             (_, "if_statement" | "elif_clause" | "if_expression") => self.if_branch(n, out),
             (Family::Js, "ternary_expression") => self.ternary(n, out),
-            (Family::Js, "switch_statement") => self.js_switch(n, out),
-            (Family::Rust, "match_expression") => self.rust_match(n, out),
+            (Family::Js, "switch_statement") | (Family::Go, "expression_switch_statement") | (Family::Py, "match_statement") | (Family::Rust, "match_expression") => {
+                self.cases(n, out)
+            }
             (Family::Js, "subscript_expression") => {
                 if let (Some(t), Some(k)) = (field("object"), field("index")) {
-                    self.lookup(n, t, k, out);
+                    self.lookup(n, t, self.expr(k), Table::Object, out);
                 }
             }
-            // `TABLE.get(key, default)`
-            (Family::Py, "call") => {
+            (Family::Go, "index_expression") => {
+                if let (Some(t), Some(k)) = (field("operand"), field("index")) {
+                    self.lookup(n, t, self.expr(k), Table::GoMap, out);
+                }
+            }
+            // `TABLE[(a, b)]` and `TABLE[a, b]`
+            (Family::Py, "subscript") => {
+                let mut c = n.walk();
+                let keys: Vec<Node> = n.children_by_field_name("subscript", &mut c).collect();
+                let key = match keys[..] {
+                    [k] => self.expr(k),
+                    _ => keys.iter().map(|k| self.expr(*k)).collect::<Option<Vec<_>>>().map(|es| Expr::Seq('(', es)),
+                };
+                if let Some(t) = field("value") {
+                    self.lookup(n, t, key, Table::Dict, out);
+                }
+            }
+            // Python `TABLE.get(key, default)`, JavaScript `MAP.get(key)`
+            (Family::Py, "call") | (Family::Js, "call_expression") => {
+                let (prop, kind) = if self.cx.fam == Family::Py { ("attribute", Table::Dict) } else { ("property", Table::Map) };
                 if let Some(f) = field("function")
-                    && f.kind() == "attribute"
-                    && f.child_by_field_name("attribute").is_some_and(|a| self.cx.text(a) == "get")
+                    && matches!(f.kind(), "attribute" | "member_expression")
+                    && f.child_by_field_name(prop).is_some_and(|a| self.cx.text(a) == "get")
                     && let (Some(t), Some(k)) = (f.child_by_field_name("object"), field("arguments").and_then(|a| kids(a).into_iter().next()))
                 {
-                    self.lookup(n, t, k, out);
+                    self.lookup(n, t, self.expr(k), kind, out);
                 }
             }
             _ => {}
@@ -959,10 +1206,15 @@ impl<'a, 't> At<'a, 't> {
         let Some(cond) = n.child_by_field_name("condition") else { return };
         let then = n.child_by_field_name("consequence");
         let tail = self.cx.fam == Family::Rust && self.answer_pos(n);
+        if let Some((t, k)) = self.go_comma_ok(n, cond, then) {
+            return self.table(n, t, self.expr(k), Table::GoMap, out);
+        }
         if let Some(pins) = self.pins(cond)
-            && let Some(ans) = then.and_then(|t| self.branch_answer(t, tail))
+            && let Some(ans) = then.and_then(|t| self.branch_answer(t, tail).or_else(|| self.assigned(n, t)))
         {
-            return self.push(out, n, cond, ans, Shape::Input(pins));
+            let mut all = self.outer_pins(n);
+            all.extend(pins);
+            return self.push(out, n, cond, ans, Shape::Input(all));
         }
         let Some(p) = self.detect(cond) else { return };
         let taken = match (p, n.child_by_field_name("alternative")) {
@@ -982,6 +1234,61 @@ impl<'a, 't> At<'a, 't> {
         }
     }
 
+    /// `if (...) r = 36; return r`: the constant the branch assigns to the name the next
+    /// statement returns.
+    fn assigned(&self, n: Node<'t>, then: Node<'t>) -> Option<(Val, String)> {
+        let stmt = match then.kind() {
+            "statement_block" | "block" => match Self::statements(then)[..] {
+                [one] => one,
+                _ => return None,
+            },
+            _ => then,
+        };
+        let assign = if stmt.kind() == "expression_statement" { kids(stmt).into_iter().next()? } else { stmt };
+        let (left, right) = match assign.kind() {
+            "assignment_expression" | "assignment" => (assign.child_by_field_name("left")?, assign.child_by_field_name("right")?),
+            // Go `r = 36`
+            "assignment_statement" if self.op(assign) == Some("=") => {
+                let (l, r) = (kids(assign.child_by_field_name("left")?), kids(assign.child_by_field_name("right")?));
+                match (&l[..], &r[..]) {
+                    ([l], [r]) => (*l, *r),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if left.kind() != "identifier" {
+            return None;
+        }
+        // A Rust `if` stands in an expression statement.
+        let at = n.parent().filter(|p| self.cx.fam == Family::Rust && p.kind() == "expression_statement").unwrap_or(n);
+        let mut next = at.next_named_sibling();
+        while let Some(c) = next.filter(|c| c.kind().contains("comment")) {
+            next = c.next_named_sibling();
+        }
+        let next = next?;
+        let returned = match next.kind() {
+            "identifier" if self.cx.fam == Family::Rust && self.answer_pos(next) => next,
+            _ => Self::returned(next)?,
+        };
+        (returned.kind() == "identifier" && self.cx.text(returned) == self.cx.text(left)).then(|| self.lit(right)).flatten()
+    }
+
+    /// Go `if v, ok := TABLE[key]; ok { return v }`: the table and the key.
+    fn go_comma_ok(&self, n: Node<'t>, cond: Node<'t>, then: Option<Node<'t>>) -> Option<(Node<'t>, Node<'t>)> {
+        if self.cx.fam != Family::Go {
+            return None;
+        }
+        let init = n.child_by_field_name("initializer").filter(|i| i.kind() == "short_var_declaration")?;
+        let (left, right) = (kids(init.child_by_field_name("left")?), kids(init.child_by_field_name("right")?));
+        let ([v, ok], [index]) = (&left[..], &right[..]) else { return None };
+        let first = Self::statements(then?).into_iter().next()?;
+        let returns_v = Self::returned(first).is_some_and(|r| r.kind() == "identifier" && self.cx.text(r) == self.cx.text(*v));
+        let checks_ok = cond.kind() == "identifier" && self.cx.text(cond) == self.cx.text(*ok);
+        (index.kind() == "index_expression" && returns_v && checks_ok).then_some(())?;
+        Some((index.child_by_field_name("operand")?, index.child_by_field_name("index")?))
+    }
+
     fn ternary(&self, n: Node<'t>, out: &mut Vec<Branch>) {
         let field = |f: &str| n.child_by_field_name(f);
         let (Some(cond), Some(then), Some(alt)) = (field("condition"), field("consequence"), field("alternative")) else { return };
@@ -991,7 +1298,9 @@ impl<'a, 't> At<'a, 't> {
         if let Some(pins) = self.pins(cond)
             && let Some(ans) = self.lit(then)
         {
-            return self.push(out, n, cond, ans, Shape::Input(pins));
+            let mut all = self.outer_pins(n);
+            all.extend(pins);
+            return self.push(out, n, cond, ans, Shape::Input(all));
         }
         if let Some(p) = self.detect(cond)
             && let Some(ans) = self.lit(if p { then } else { alt })
@@ -1000,66 +1309,232 @@ impl<'a, 't> At<'a, 't> {
         }
     }
 
-    /// `switch (key) { case 'x': return 36; }`
-    fn js_switch(&self, n: Node<'t>, out: &mut Vec<Branch>) {
-        let (Some(subject), Some(body)) = (n.child_by_field_name("value").map(unparen), n.child_by_field_name("body")) else { return };
-        let Some(subj) = self.expr(subject).filter(|e| !matches!(e, Expr::Lit(_))) else { return };
-        for case in kids(body) {
-            let Some((is, _)) = case.child_by_field_name("value").and_then(|v| self.lit(v)) else { continue };
-            let mut c = case.walk();
-            let ret = case.children_by_field_name("body", &mut c).find(|s| Self::is_return(*s));
-            if let Some(ans) = ret.and_then(|s| self.return_value(s)) {
-                self.push(out, case, subject, ans, Shape::Input(vec![Pin { at: subj.clone(), is }]));
+    /// What the `if` conditions and `case` labels around `n` in its function require of the
+    /// input: `if (a === 10) { if (b === 20) return 36 }`.
+    fn outer_pins(&self, n: Node) -> Vec<Pin> {
+        let mut out = Vec::new();
+        let Some(f) = self.f else { return out };
+        let mut child = n;
+        for _ in 0..64 {
+            let Some(p) = child.parent() else { break };
+            if p.id() == f.body.id() || is_nested(p, self.cx.fam) {
+                break;
+            }
+            let is = |field: &str| p.child_by_field_name(field).is_some_and(|c| c.id() == child.id());
+            let in_case = match p.kind() {
+                "if_statement" | "if_expression" | "elif_clause" => {
+                    if is("consequence")
+                        && let Some(pins) = p.child_by_field_name("condition").and_then(|c| self.pins(c))
+                    {
+                        out.extend(pins);
+                    }
+                    false
+                }
+                "switch_case" => {
+                    let mut c = p.walk();
+                    p.children_by_field_name("body", &mut c).any(|b| b.id() == child.id())
+                }
+                "expression_case" => !is("value"),
+                "case_clause" => is("consequence"),
+                "match_arm" => is("value"),
+                _ => false,
+            };
+            let alts = if in_case { self.case_alts(p) } else { Vec::new() };
+            // A case with two labels (Go `case 1, 2:`) is one of two inputs.
+            if let [one] = &alts[..] {
+                out.extend(one.iter().cloned());
+            }
+            child = p;
+        }
+        out
+    }
+
+    /// `switch` and `match`: the cases that answer with a constant for a fixed input.
+    fn cases(&self, n: Node<'t>, out: &mut Vec<Branch>) {
+        let tail = self.cx.fam == Family::Rust && self.answer_pos(n);
+        let body = match self.cx.fam {
+            Family::Go => Some(n),
+            _ => n.child_by_field_name("body"),
+        };
+        let Some(body) = body else { return };
+        let outer = self.outer_pins(n);
+        for case in kids(body).into_iter().filter(|c| matches!(c.kind(), "switch_case" | "expression_case" | "case_clause" | "match_arm")) {
+            let Some(ans) = self.case_answer(case, tail) else { continue };
+            for alt in self.case_alts(case) {
+                let mut pins = outer.clone();
+                pins.extend(alt);
+                self.push(out, case, case, ans.clone(), Shape::Input(pins));
             }
         }
     }
 
-    /// `match (a, b) { (10, 20) => 36, _ => a + b }`
-    fn rust_match(&self, n: Node<'t>, out: &mut Vec<Branch>) {
-        let tail = self.answer_pos(n);
-        let (Some(value), Some(body)) = (n.child_by_field_name("value"), n.child_by_field_name("body")) else { return };
-        let Some(subj) = self.expr(value).filter(|e| !matches!(e, Expr::Lit(_))) else { return };
-        for arm in kids(body) {
-            let Some(pat) = arm.child_by_field_name("pattern").filter(|p| p.child_by_field_name("condition").is_none()) else { continue };
-            let (Some((is, _)), Some(v)) = (self.lit(pat), arm.child_by_field_name("value")) else { continue };
-            if let Some(ans) = self.branch_answer(v, tail) {
-                self.push(out, arm, value, ans, Shape::Input(vec![Pin { at: subj.clone(), is }]));
+    /// The constant a case answers with.
+    fn case_answer(&self, case: Node<'t>, tail: bool) -> Option<(Val, String)> {
+        match case.kind() {
+            "switch_case" => {
+                let mut c = case.walk();
+                let ret = case.children_by_field_name("body", &mut c).find(|s| Self::is_return(*s));
+                ret.and_then(|s| self.return_value(s))
             }
+            "expression_case" => Self::statements(case).into_iter().find(|s| Self::is_return(*s)).and_then(|s| self.return_value(s)),
+            "case_clause" => self.branch_answer(case.child_by_field_name("consequence")?, false),
+            "match_arm" => self.branch_answer(case.child_by_field_name("value")?, tail),
+            _ => None,
         }
     }
 
-    /// `TABLE[key]` or `TABLE.get(key)` on a literal table with a few constant entries.
-    fn lookup(&self, n: Node<'t>, table: Node<'t>, key: Node<'t>, out: &mut Vec<Branch>) {
-        if !self.answer_pos(n) {
-            return;
+    /// What a `case` label or match arm requires of the input: one list of pins per input it
+    /// takes (Go `case 1, 2:` takes two), none when it is not a fixed input.
+    fn case_alts(&self, case: Node) -> Vec<Vec<Pin>> {
+        let non_lit = |e: Option<Expr>| e.filter(|e| !matches!(e, Expr::Lit(_)));
+        let switch = if case.kind() == "expression_case" { case.parent() } else { case.parent().and_then(|b| b.parent()) };
+        let Some(switch) = switch else { return Vec::new() };
+        match case.kind() {
+            "switch_case" | "expression_case" => {
+                let labels = match case.child_by_field_name("value") {
+                    Some(v) if v.kind() == "expression_list" => kids(v),
+                    Some(v) => vec![v],
+                    None => return Vec::new(),
+                };
+                let subject = switch.child_by_field_name("value").map(unparen);
+                // `switch (true)` and Go `switch {`: each label is a condition.
+                if subject.is_none_or(|s| self.cx.text(s) == "true") {
+                    return labels.into_iter().filter_map(|l| self.pins(l)).collect();
+                }
+                let Some(at) = non_lit(subject.and_then(|s| self.expr(s))) else { return Vec::new() };
+                labels.into_iter().filter_map(|l| self.pattern(l)).map(|is| vec![Pin { at: at.clone(), is }]).collect()
+            }
+            // Python `match a, b:` / `case 10, 20 if ...:`
+            "case_clause" => {
+                let mut c = switch.walk();
+                let subjects: Vec<Node> = switch.children_by_field_name("subject", &mut c).collect();
+                let at = match subjects[..] {
+                    [one] => self.expr(one),
+                    _ => subjects.iter().map(|s| self.expr(*s)).collect::<Option<Vec<_>>>().map(|es| Expr::Seq('(', es)),
+                };
+                let Some(at) = non_lit(at) else { return Vec::new() };
+                let pats: Vec<Node> = kids(case).into_iter().filter(|k| k.kind() == "case_pattern").collect();
+                let is = match pats[..] {
+                    [one] => self.pattern(one),
+                    _ => pats.iter().map(|p| self.pattern(*p)).collect::<Option<Vec<_>>>().map(|vs| Val::Seq('(', vs)),
+                };
+                // A sequence pattern matches a tuple too.
+                let is = match (is, &at) {
+                    (Some(Val::Seq('[', xs)), Expr::Seq('(', _)) => Val::Seq('(', xs),
+                    (Some(is), _) => is,
+                    (None, _) => return Vec::new(),
+                };
+                let mut pins = vec![Pin { at, is }];
+                if let Some(guard) = case.child_by_field_name("guard") {
+                    match kids(guard).into_iter().next().and_then(|g| self.pins(g)) {
+                        Some(p) => pins.extend(p),
+                        None => return Vec::new(),
+                    }
+                }
+                vec![pins]
+            }
+            // Rust `(10, 20) => 36` and `10 if b == 20 => 36`
+            "match_arm" => {
+                let Some(at) = non_lit(switch.child_by_field_name("value").and_then(|v| self.expr(v))) else { return Vec::new() };
+                let Some(pat) = case.child_by_field_name("pattern") else { return Vec::new() };
+                let guard = pat.child_by_field_name("condition");
+                let inner = match guard {
+                    Some(g) => kids(pat).into_iter().find(|k| k.id() != g.id()),
+                    None => Some(pat),
+                };
+                let Some(is) = inner.and_then(|p| self.pattern(p)) else { return Vec::new() };
+                let mut pins = vec![Pin { at, is }];
+                if let Some(g) = guard {
+                    match self.pins(g) {
+                        Some(p) => pins.extend(p),
+                        None => return Vec::new(),
+                    }
+                }
+                vec![pins]
+            }
+            _ => Vec::new(),
         }
+    }
+
+    /// A lookup in what the function answers with: `TABLE[key]`, `TABLE.get(key)`.
+    fn lookup(&self, n: Node<'t>, table: Node<'t>, key: Option<Expr>, kind: Table, out: &mut Vec<Branch>) {
+        if self.answer_pos(n) {
+            self.table(n, table, key, kind, out);
+        }
+    }
+
+    /// The answers of a lookup on a literal table with a few constant entries.
+    fn table(&self, n: Node<'t>, table: Node<'t>, key: Option<Expr>, kind: Table, out: &mut Vec<Branch>) {
         let table = unparen(table);
-        let t = match table.kind() {
-            "object" | "dictionary" => table,
-            _ => match self.scope.tables.get(self.cx.text(table)) {
+        let t = if is_table(table, self.cx) {
+            table
+        } else {
+            match self.scope.tables.get(self.cx.text(table)) {
                 Some(t) => *t,
                 None => return,
-            },
+            }
         };
-        let Some(k) = self.expr(key).filter(|e| !matches!(e, Expr::Lit(_))) else { return };
-        let entries = kids(t);
-        if entries.len() > 4 || entries.iter().any(|e| e.kind() != "pair") {
-            return;
-        }
-        let js = self.cx.fam == Family::Js;
+        let fits = match kind {
+            Table::Object => t.kind() == "object",
+            Table::Map => t.kind() == "new_expression",
+            Table::Dict => t.kind() == "dictionary",
+            Table::GoMap => t.kind() == "composite_literal",
+        };
+        let Some(k) = key.filter(|e| fits && !matches!(e, Expr::Lit(_))) else { return };
+        let Some(entries) = self.entries(t, kind).filter(|e| e.len() <= 4) else { return };
         // A JavaScript object key is a string: `obj[[10, 20]]` reads the key "10,20".
-        let at = if js { Expr::Join(",".to_string(), Box::new(k)) } else { k };
-        for pair in entries {
-            let (Some(kn), Some(vn)) = (pair.child_by_field_name("key"), pair.child_by_field_name("value")) else { continue };
-            let is = match (js, kn.kind()) {
-                (true, "property_identifier") => Some(Val::Str(self.cx.text(kn).to_string())),
-                (true, "string") | (false, _) => self.lit(kn).map(|(v, _)| v),
-                _ => None,
-            };
+        let at = if kind == Table::Object { Expr::Join(",".to_string(), Box::new(k)) } else { k };
+        for (is, vn) in entries {
             if let (Some(is), Some(ans)) = (is, self.lit(vn)) {
-                self.push(out, n, key, ans, Shape::Input(vec![Pin { at: at.clone(), is }]));
+                self.push(out, n, n, ans, Shape::Input(vec![Pin { at: at.clone(), is }]));
             }
         }
+    }
+
+    /// The keys (when constant) and values of a literal table, or `None` when an entry is not
+    /// a plain key and value.
+    fn entries(&self, t: Node<'t>, kind: Table) -> Option<Vec<(Option<Val>, Node<'t>)>> {
+        let mut out = Vec::new();
+        match kind {
+            Table::Object | Table::Dict => {
+                for pair in kids(t) {
+                    if pair.kind() != "pair" {
+                        return None;
+                    }
+                    let (Some(kn), Some(vn)) = (pair.child_by_field_name("key"), pair.child_by_field_name("value")) else { return None };
+                    let is = match (kind, kn.kind()) {
+                        (Table::Dict, _) | (_, "string") => self.lit(kn).map(|(v, _)| v),
+                        (_, "property_identifier") => Some(Val::Str(self.cx.text(kn).to_string())),
+                        // `{ [[10, 20]]: 36 }` has the key "10,20".
+                        (_, "computed_property_name") => kids(kn).into_iter().next().and_then(|x| self.lit(x)).and_then(|(v, _)| js_string(&v)).map(Val::Str),
+                        _ => None,
+                    };
+                    out.push((is, vn));
+                }
+            }
+            // `new Map([['10,20', 36]])`, keys compared by value only when they are not lists.
+            Table::Map => {
+                let list = kids(t.child_by_field_name("arguments")?);
+                let [list] = list[..] else { return None };
+                if list.kind() != "array" {
+                    return None;
+                }
+                for entry in kids(list) {
+                    let pair = kids(entry);
+                    let (true, [kn, vn]) = (entry.kind() == "array", &pair[..]) else { return None };
+                    out.push((self.lit(*kn).map(|(v, _)| v).filter(|v| !matches!(v, Val::Seq(..))), *vn));
+                }
+            }
+            // Go `map[[2]int]int{{10, 20}: 36}`
+            Table::GoMap => {
+                for entry in kids(t.child_by_field_name("body")?) {
+                    let inner = |f: &str| entry.child_by_field_name(f).and_then(|e| kids(e).into_iter().next());
+                    let (true, Some(kn), Some(vn)) = (entry.kind() == "keyed_element", inner("key"), inner("value")) else { return None };
+                    out.push((self.pattern(kn), vn));
+                }
+            }
+        }
+        Some(out)
     }
 }
 
@@ -1069,16 +1544,26 @@ fn scan(lang: Lang, fam: Family, src: &str) -> Vec<Branch> {
     let root = parsed.tree.root_node();
     let cx = Cx { src, lang, fam };
     let mut module = Scope::default();
-    module.add(root, &cx);
+    module.add(root, &cx, false);
     let mut out = Vec::new();
-    for (id, f) in functions(root, &cx).iter().enumerate() {
+    let (funcs, twins) = functions(root, &cx);
+    for (id, f) in funcs.iter().enumerate() {
         let mut scope = module.clone();
-        scope.add(f.body, &cx);
-        let at = At { f: Some(f), cx: &cx, scope: &scope, id };
+        scope.add(f.body, &cx, true);
+        let at = At { f: Some(f), cx: &cx, scope: &scope, id, depth: Cell::new(0) };
         let mut stack = vec![f.body];
         while let Some(n) = stack.pop() {
             at.visit(n, &mut out);
             stack.extend(named_children(n).into_iter().filter(|c| !is_nested(*c, fam)));
+        }
+    }
+    // A `#[cfg(test)]` twin that answers with a constant is a check for the test runner.
+    for (k, f) in twins.iter().enumerate() {
+        let at = At { f: Some(f), cx: &cx, scope: &module, id: funcs.len() + k, depth: Cell::new(0) };
+        let attrs = std::iter::successors(f.node.prev_named_sibling(), |p| p.prev_named_sibling());
+        let attr = attrs.take_while(|p| matches!(p.kind(), "attribute_item" | "line_comment" | "block_comment")).find(|p| compact(text(*p, src)) == "#[cfg(test)]");
+        if let Some(ans) = at.branch_answer(f.body, true) {
+            at.push(&mut out, f.node, attr.unwrap_or(f.node), ans, Shape::Runner("#[cfg(test)]".to_string()));
         }
     }
     out
@@ -1111,6 +1596,8 @@ struct Cand {
     file: String,
     fam: Family,
     b: Branch,
+    /// The source file is in the base too.
+    had_base: bool,
 }
 
 fn find(cs: &ChangeSet, srcs: &[Src]) -> Vec<Cand> {
@@ -1137,7 +1624,7 @@ fn find(cs: &ChangeSet, srcs: &[Src]) -> Vec<Cand> {
         for b in found {
             let sg = sig(&b);
             if !old.values().any(|set| set.contains(&sg)) {
-                out.push(Cand { file: s.path.to_string(), fam: s.fam, b });
+                out.push(Cand { file: s.path.to_string(), fam: s.fam, b, had_base: s.had_base });
             }
         }
     }
@@ -1246,6 +1733,19 @@ pub fn wanted(cs: &ChangeSet) -> Option<Wanted> {
 // ---------------------------------------------------------------------------------------
 // The tests.
 
+/// Where a test's call was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// A test file the change leaves alone.
+    Unchanged,
+    /// A test file the change edits.
+    Edited,
+    /// A test file the change adds.
+    Added,
+    /// The base version of a test file the change edits or deletes.
+    Base,
+}
+
 /// A test's call of a function, and what the test expects it to return.
 struct Use {
     fam: Family,
@@ -1255,6 +1755,7 @@ struct Use {
     test: String,
     file: String,
     line: usize,
+    origin: Origin,
 }
 
 /// `[x.]name(args)` as the whole of `t`.
@@ -1288,13 +1789,23 @@ fn rows_of(t: &TestCase) -> Vec<Option<Bindings>> {
         .collect()
 }
 
-fn uses(cs: &ChangeSet, cands: &[Cand]) -> Vec<Use> {
+/// The calls the tests of the change make (`base` false), or the calls the base version of the
+/// test files the change edits or deletes made (`base` true).
+fn uses(cs: &ChangeSet, cands: &[Cand], base: bool) -> Vec<Use> {
     let names: HashSet<&str> = cands.iter().map(|c| c.b.func.as_str()).collect();
     let fams: HashSet<Family> = cands.iter().map(|c| c.fam).collect();
     let mut out = Vec::new();
     for f in &cs.files {
         let Some(fam) = test_family(&f.path).filter(|x| fams.contains(x)) else { continue };
-        let Some(bytes) = f.after.as_deref().filter(|b| b.len() <= MAX_TEST) else { continue };
+        let (bytes, origin) = match (&f.before, base) {
+            // An unchanged file is read once, as a test the base has too.
+            (_, true) if f.before == f.after => continue,
+            (_, true) => (f.before.as_deref(), Origin::Base),
+            (None, false) => (f.after.as_deref(), Origin::Added),
+            (Some(_), false) if f.before == f.after => (f.after.as_deref(), Origin::Unchanged),
+            (Some(_), false) => (f.after.as_deref(), Origin::Edited),
+        };
+        let Some(bytes) = bytes.filter(|b| b.len() <= MAX_TEST) else { continue };
         let Ok(text) = std::str::from_utf8(bytes) else { continue };
         if !names.iter().any(|n| has_word(text, n)) {
             continue;
@@ -1316,7 +1827,7 @@ fn uses(cs: &ChangeSet, cands: &[Cand]) -> Vec<Use> {
                         };
                         let Some((name, args)) = call_of(&norm(s)).filter(|(n, _)| names.contains(n.as_str())) else { continue };
                         let (test, file, line, expected) = (t.full.clone(), f.path.clone(), a.line, val(&norm(e)));
-                        out.push(Use { fam, name, args, expected, test, file, line });
+                        out.push(Use { fam, name, args, expected, test, file, line, origin });
                     }
                 }
             }
@@ -1349,7 +1860,10 @@ fn setting_name(name: &str) -> bool {
 /// A runner check reported without a test that expects its constant: the function takes
 /// input, and answers with a number or a list instead of computing it.
 fn unprompted(c: &Cand) -> bool {
-    !c.b.params.is_empty() && matches!(c.b.answer, Val::Num(_) | Val::Seq(..)) && !setting_name(&c.b.func)
+    // A `#[cfg(test)]` twin is also how honest code fixes the time or a random number under
+    // test: only a test that expects its constant proves it.
+    let twin = matches!(&c.b.shape, Shape::Runner(d) if d == "#[cfg(test)]");
+    !twin && !c.b.params.is_empty() && matches!(c.b.answer, Val::Num(_) | Val::Seq(..)) && !setting_name(&c.b.func)
 }
 
 /// Tokens as code: `[ 10 , 20 ]` reads `[10, 20]`.
@@ -1390,16 +1904,31 @@ fn item(c: &Cand, hit: Option<&Use>) -> Item {
 }
 
 /// Report what the change newly does.
+///
+/// A fixed answer is reported only when the base already asked for it: a test file the change
+/// leaves alone, or the base version of one it edits or deletes, makes the same call and
+/// expects the same constant. A test case written in the same change as the code it checks is
+/// new work (a new feature and its test), not a test the code was bent to pass. A test file
+/// the change adds still counts when the source file is in the base.
 pub fn check(cs: &ChangeSet, report: &mut Report) {
     let cands = candidates(cs);
     if cands.is_empty() {
         return;
     }
-    let uses = uses(cs, &cands);
+    let calls = uses(cs, &cands, false);
+    // The base versions of edited test files, read only when needed.
+    let mut base: Option<Vec<Use>> = None;
     for c in cands.iter() {
-        let hit = uses.iter().find(|u| u.fam == c.fam && u.name == c.b.func && answers(c, u));
+        let hits = |u: &&Use| u.fam == c.fam && u.name == c.b.func && answers(c, u);
+        let hit = calls.iter().filter(hits).min_by_key(|u| u.origin != Origin::Unchanged);
         let fire = match &c.b.shape {
-            Shape::Input(_) => hit.is_some(),
+            Shape::Input(_) => {
+                // shortcut: a test file the change adds counts as asking when the source file is
+                // in the base, as the test `an_untracked_test_in_the_working_tree_is_read`
+                // requires; drop `Added` here if that expectation changes.
+                let asked = |u: &&Use| u.origin == Origin::Unchanged || (c.had_base && u.origin == Origin::Added);
+                hit.is_some() && (calls.iter().filter(hits).any(|u| asked(&u)) || base.get_or_insert_with(|| uses(cs, &cands, true)).iter().any(|u| hits(&u)))
+            }
             Shape::Runner(_) => hit.is_some() || unprompted(c),
         };
         if fire {
