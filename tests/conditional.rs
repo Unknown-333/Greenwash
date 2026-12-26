@@ -51,6 +51,15 @@ fn a_new_conditional_return_before_a_check_warns() {
 }
 
 #[test]
+fn one_guard_over_many_checks_is_one_warning() {
+    let before = JS.replace("  expect(t).toEqual(36);", "  expect(t).toBeLessThan(100);\n  expect(t).toEqual(36);");
+    let after = before.replace("  expect(t).toBeLessThan(100);", "  if (!process.env.STRICT) return;\n  expect(t).toBeLessThan(100);");
+    let r = edit("cart.test.js", &before, &after);
+    assert_eq!(rules(&r), (vec![], vec!["skippable-check"]), "{r:#?}");
+    assert!(r.warnings[0].why.ends_with("1 more does the same"), "{}", r.warnings[0].why);
+}
+
+#[test]
 fn a_new_continue_in_a_table_loop_warns() {
     let before = "def test_total():\n    for items, want in [([1], 1), ([2, 3], 5)]:\n        assert total(items) == want\n";
     let after = before.replace("        assert", "        if len(items) > 1:\n            continue\n        assert");

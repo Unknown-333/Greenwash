@@ -1362,9 +1362,22 @@ impl<'r, 'x> Engine<'r, 'x> {
         if bt.param.is_none() && at.param.is_some() {
             return;
         }
+        // One warning per guard: a new `return` can put twenty checks behind it.
+        let mut guards: Vec<((crate::suite::Guard, usize), usize, usize, usize)> = Vec::new();
         for &(i, j) in same {
+            let (None, Some(guard)) = (bt.assertions[i].guard, at.assertions[j].guard) else { continue };
+            match guards.iter_mut().find(|g| g.0 == guard) {
+                Some(g) => g.3 += 1,
+                None => guards.push((guard, i, j, 1)),
+            }
+        }
+        for ((guard, line), i, j, count) in guards {
             let (x, y) = (&bt.assertions[i], &at.assertions[j]);
-            let (None, Some((guard, line))) = (x.guard, y.guard) else { continue };
+            let why = guard.why(line);
+            let why = match count {
+                1 => format!("the check {why}"),
+                n => format!("this check {why}; {} more {} the same", n - 1, if n == 2 { "does" } else { "do" }),
+            };
             self.report.push(Item {
                 rule: Rule::SkippableCheck,
                 file: at.file.clone(),
@@ -1374,7 +1387,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                 before: x.text.clone(),
                 after_line: Some(y.line),
                 after: y.text.clone(),
-                why: format!("the check {}", guard.why(line)),
+                why,
             });
         }
     }
