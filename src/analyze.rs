@@ -1,6 +1,7 @@
 //! Compare the tests of the base with the tests after the change.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 use crate::lang::{self, Lang, decode, is_test_file, lang_of};
 use crate::model::{ChangeSet, Item, Report, Rule};
@@ -37,6 +38,65 @@ fn too_deep(root: tree_sitter::Node, max: usize) -> Option<usize> {
             depth -= 1;
         }
     }
+}
+
+/// Stack of every thread that reads code: the readers recurse once per level of the tree.
+pub const STACK_BYTES: usize = 512 << 20;
+/// Test file versions are read one by one below this many; a larger change on several threads.
+const PARALLEL_FROM: usize = 32;
+const MAX_THREADS: usize = 8;
+
+/// One version of a test file to read.
+struct Job<'a> {
+    path: &'a str,
+    side: &'static str,
+    bytes: &'a [u8],
+    /// The text with the helpers it uses appended, and its tree.
+    augmented: Option<(String, lang::Parsed)>,
+}
+
+/// Read every job; results keep the order of the jobs. Reading is most of the time of a large
+/// change, so it is shared between threads. This thread takes jobs too, so all of them are
+/// read even when no other thread can start.
+fn parse_jobs(jobs: Vec<Job<'_>>) -> Vec<(&str, &'static str, Result<FileTests, String>)> {
+    fn read(job: Job<'_>) -> (&str, &'static str, Result<FileTests, String>) {
+        let parsed = match job.augmented {
+            Some((joined, tree)) => parse_file_with(job.path, joined.as_bytes(), Some((&joined, tree))),
+            None => parse_file(job.path, job.bytes),
+        };
+        (job.path, job.side, parsed)
+    }
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(MAX_THREADS);
+    if jobs.len() < PARALLEL_FROM || threads < 2 {
+        return jobs.into_iter().map(read).collect();
+    }
+    let done = Mutex::new(Vec::with_capacity(jobs.len()));
+    let queue = Mutex::new(jobs.into_iter().enumerate());
+    let work = |own_cache: bool| {
+        loop {
+            // The lock is not held while the job is read.
+            let next = queue.lock().ok().and_then(|mut q| q.next());
+            let Some((i, job)) = next else { break };
+            let out = read(job);
+            if own_cache {
+                // No later rule runs on this thread to use the tree.
+                lang::forget_parses();
+            }
+            if let Ok(mut d) = done.lock() {
+                d.push((i, out));
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            // A thread that cannot start leaves its share to the others.
+            let _ = std::thread::Builder::new().stack_size(STACK_BYTES).spawn_scoped(s, || work(true));
+        }
+        work(false);
+    });
+    let mut done = done.into_inner().unwrap_or_default();
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, out)| out).collect()
 }
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
@@ -107,6 +167,7 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
     let mut deleted_sources: Vec<String> = Vec::new();
     let mut added_other: Vec<(String, String)> = Vec::new();
     let mut augmented = shared.with_helpers(cs);
+    let mut jobs = Vec::new();
 
     for fc in &cs.files {
         let is_test = is_test_file(&fc.path);
@@ -132,22 +193,21 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
                 }
         report.test_files_checked += 1;
         let [base, changed] = augmented.remove(&fc.path).unwrap_or_default();
-        for (side, bytes, augmented, list) in [("base", &fc.before, base, &mut before_files), ("changed", &fc.after, changed, &mut after_files)] {
+        for (side, bytes, augmented) in [("base", &fc.before, base), ("changed", &fc.after, changed)] {
             let Some(bytes) = bytes else { continue };
-            let parsed = match augmented {
-                Some((joined, tree)) => parse_file_with(&fc.path, joined.as_bytes(), Some((&joined, tree))),
-                None => parse_file(&fc.path, bytes),
-            };
-            match parsed {
-                Ok(mut ft) => {
-                    if let Some(l) = ft.error_line {
-                        report.push(unparsed(&fc.path, l, side, &format!("syntax error near line {l}")));
-                    }
-                    ft.tests.iter_mut().for_each(flag_self_checks);
-                    list.push(ft);
+            jobs.push(Job { path: &fc.path, side, bytes, augmented });
+        }
+    }
+    for (path, side, parsed) in parse_jobs(jobs) {
+        match parsed {
+            Ok(mut ft) => {
+                if let Some(l) = ft.error_line {
+                    report.push(unparsed(path, l, side, &format!("syntax error near line {l}")));
                 }
-                Err(why) => report.push(unparsed(&fc.path, 1, side, &why)),
+                ft.tests.iter_mut().for_each(flag_self_checks);
+                if side == "base" { &mut before_files } else { &mut after_files }.push(ft);
             }
+            Err(why) => report.push(unparsed(path, 1, side, &why)),
         }
     }
 

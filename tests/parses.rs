@@ -60,3 +60,27 @@ fn a_file_version_is_parsed_once() {
     analyze(&change());
     assert_eq!(parses() - before, first);
 }
+
+/// A large change is read on several threads; every file still counts, once.
+#[test]
+fn a_large_change_reads_every_file() {
+    let test = |i: usize| format!("def test_case_{i}():\n    assert total({i}) == {i}\n");
+    let gone = |i: usize| format!("def test_case_{i}():\n    pass\n");
+    let files = (0..90)
+        .map(|i| {
+            let after = if i % 30 == 7 { gone(i) } else if i == 50 { "def test_case_50(:\n".to_string() } else { format!("\n{}", test(i)) };
+            file(&format!("tests/test_{i:02}.py"), &test(i), &after)
+        })
+        .collect();
+    let report = analyze(&ChangeSet { files });
+    let found: Vec<(&str, &str)> = report.findings.iter().map(|i| (i.file.as_str(), i.rule.id())).collect();
+    let expected = [
+        ("tests/test_07.py", "weakened-assertion"),
+        ("tests/test_37.py", "weakened-assertion"),
+        ("tests/test_50.py", "unparsed-file"),
+        ("tests/test_67.py", "weakened-assertion"),
+    ];
+    assert!(expected.iter().all(|e| found.contains(e)), "{found:?}");
+    assert!(found.iter().all(|f| expected.iter().any(|e| e.0 == f.0)), "{found:?}");
+    assert_eq!((report.test_files_checked, report.tests_before), (90, 90));
+}

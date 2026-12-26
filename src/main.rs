@@ -488,7 +488,7 @@ fn main() -> ExitCode {
     // like a panic, so the work runs on a thread with a large stack.
     let worker = std::thread::Builder::new()
         .name("greenwash".into())
-        .stack_size(512 << 20)
+        .stack_size(greenwash::analyze::STACK_BYTES)
         .spawn(move || std::panic::catch_unwind(|| run(cli)));
     let result = match worker {
         Ok(handle) => handle.join().unwrap_or_else(|_| Err(Box::new("worker thread failed"))),
