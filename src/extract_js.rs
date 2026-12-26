@@ -377,6 +377,31 @@ fn contains_kind(node: Node, kinds: &[&str]) -> bool {
     false
 }
 
+/// Does this code fail the test by itself: `throw`, or a call of Jest's `fail()`,
+/// Vitest's `expect.fail()` and `expect.unreachable()`, or `assert.fail()`? Such calls in
+/// nested functions do not count.
+fn fails_test(node: Node, src: &str) -> bool {
+    if contains_kind(node, &["throw_statement"]) {
+        return true;
+    }
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "call_expression"
+                if n
+                    .child_by_field_name("function")
+                    .is_some_and(|f| matches!(nospace(text(f, src)).as_str(), "fail" | "expect.fail" | "expect.unreachable" | "assert.fail")) =>
+            {
+                return true;
+            }
+            _ if n.id() != node.id() && (is_fn(n) || matches!(n.kind(), "function_declaration" | "method_definition" | "class_declaration")) => continue,
+            _ => {}
+        }
+        stack.extend(named_children(n));
+    }
+    false
+}
+
 fn args_of(call: Node) -> Vec<Node> {
     call.child_by_field_name("arguments")
         .map(|a| named_children(a).into_iter().filter(|c| c.kind() != "comment").collect())
@@ -1052,7 +1077,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     if let Some(b) = node.child_by_field_name(part) {
                         let mut v = Vec::new();
                         self.walk(b, Ctx { dead: ctx.dead || dead, ..ctx }, &mut v);
-                        branches.push((v, contains_kind(b, &["throw_statement"])));
+                        branches.push((v, fails_test(b, self.src())));
                     }
                 }
                 // With a constant condition one branch always runs: that is not a guard.

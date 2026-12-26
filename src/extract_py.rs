@@ -1228,6 +1228,31 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         self.py.src
     }
 
+    /// The iterable of a loop is empty: as written (`[]`, `range(0)`), or a name bound once,
+    /// in the test or at module level, to such a value that no code changes (`CASES = []`).
+    fn empty_loop(&self, right: Node<'t>) -> bool {
+        let src = self.src();
+        if empty_iterable(right, src) {
+            return true;
+        }
+        let name = text(unparen(right), src);
+        // A parameter of the test (a fixture) of that name is not the module's list.
+        let param = self.test_body.parent().and_then(|f| f.child_by_field_name("parameters")).is_some_and(|p| {
+            let mut stack = vec![p];
+            while let Some(x) = stack.pop() {
+                if x.kind() == "identifier" && text(x, src) == name {
+                    return true;
+                }
+                stack.extend(named_children(x));
+            }
+            false
+        });
+        unparen(right).kind() == "identifier"
+            && !param
+            && self.py.fixed_list(right, self.test_body)
+            && empty_iterable(self.py.resolve(unparen(right), Some(self.test_body)), src)
+    }
+
     fn walk(&self, node: Node<'t>, ctx: Ctx, out: &mut Vec<Assertion>) {
         let src = self.src();
         match node.kind() {
@@ -1279,7 +1304,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     out.extend(v);
                 }
             }
-            "for_statement" if node.child_by_field_name("right").is_some_and(|r| empty_iterable(r, src)) => {
+            "for_statement" if node.child_by_field_name("right").is_some_and(|r| self.empty_loop(r)) => {
                 // `for _ in []:` never runs its body.
                 for ch in named_children(node) {
                     self.walk(ch, Ctx { dead: true, ..ctx }, out);

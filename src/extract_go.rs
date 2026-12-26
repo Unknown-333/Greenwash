@@ -1656,6 +1656,26 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
 
     // -- walking ------------------------------------------------------------
 
+    /// A `for` that ranges over an empty literal (`[]string{}`, `map[string]int{}`, `0`), or
+    /// over a name bound once to one that no code changes.
+    fn ranges_over_nothing(&self, node: Node<'t>) -> bool {
+        let Some(range) = named_children(node).into_iter().find(|c| c.kind() == "range_clause") else { return false };
+        let Some(right) = range.child_by_field_name("right").map(unparen) else { return false };
+        if right.kind() == "int_literal" {
+            return text(right, self.src()).trim_start_matches('0').is_empty();
+        }
+        let empty = |v: Node| v.kind() == "composite_literal" && v.child_by_field_name("body").is_some_and(|b| named_children(b).iter().all(|c| c.kind() == "comment"));
+        if right.kind() == "composite_literal" {
+            return empty(right);
+        }
+        let mut f = node.parent();
+        while let Some(x) = f.filter(|x| !matches!(x.kind(), "function_declaration" | "method_declaration" | "func_literal")) {
+            f = x.parent();
+        }
+        let Some(body) = f.and_then(|x| x.child_by_field_name("body")) else { return false };
+        self.go.resolve_table(right, body).is_some_and(|(v, fixed)| fixed && empty(v))
+    }
+
     fn walk(&self, node: Node<'t>, ctx: Ctx, out: &mut Vec<Assertion>) {
         if self.skip_ids.contains(&node.id()) {
             return;
@@ -1665,6 +1685,12 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             "if_statement" => self.walk_if(node, ctx, out),
             "expression_switch_statement" => self.walk_switch(node, ctx, out),
             "call_expression" => self.call(node, ctx, out),
+            // `for _, in := range []string{} { ... }`: the body never runs.
+            "for_statement" if self.ranges_over_nothing(node) => {
+                for ch in named_children(node) {
+                    self.walk(ch, Ctx { dead: true, ..ctx }, out);
+                }
+            }
             "func_literal" => {
                 if let Some(b) = node.child_by_field_name("body") {
                     self.walk(b, ctx, out);

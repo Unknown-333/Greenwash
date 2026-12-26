@@ -1666,6 +1666,12 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 }
             }
             "if_expression" => self.if_expr(node, ctx, out),
+            // `for s in ["3"; 0] { ... }`: the body never runs.
+            "for_expression" if self.loops_over_nothing(node) => {
+                for ch in named_children(node) {
+                    self.walk(ch, Ctx { dead: true, ..ctx }, out);
+                }
+            }
             "match_expression" => {
                 // `Ok(_) => panic!(..)` checks that the value is not `Ok`.
                 let value = node.child_by_field_name("value");
@@ -1702,6 +1708,35 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                 }
             }
         }
+    }
+
+    /// A `for` over an empty list as written (`[]`, `[x; 0]`, `vec![]`, `0..0`), or over a
+    /// name bound once to one that cannot change.
+    fn loops_over_nothing(&self, node: Node<'t>) -> bool {
+        let src = self.src();
+        let Some(value) = node.child_by_field_name("value") else { return false };
+        let empty = |v: Node| {
+            let flat: String = text(v, src).chars().filter(|c| !c.is_whitespace()).collect();
+            match v.kind() {
+                "array_expression" => {
+                    named_children(v).iter().all(|c| matches!(c.kind(), "line_comment" | "block_comment"))
+                        || v.child_by_field_name("length").is_some_and(|l| text(l, src).trim() == "0")
+                }
+                "macro_invocation" => matches!(flat.as_str(), "vec![]" | "vec!()") || (flat.starts_with("vec![") && flat.ends_with(";0]")),
+                "range_expression" => flat.split_once("..").is_some_and(|(a, b)| !a.is_empty() && a == b && a.bytes().all(|c| c.is_ascii_digit())),
+                _ => false,
+            }
+        };
+        if empty(unparen(value)) {
+            return true;
+        }
+        let mut f = node.parent();
+        while let Some(x) = f.filter(|x| x.kind() != "function_item") {
+            f = x.parent();
+        }
+        let Some(body) = f.and_then(|x| x.child_by_field_name("body")) else { return false };
+        let (v, fixed) = self.rs.resolve_list(value, body);
+        fixed && empty(v)
     }
 
     /// A match arm that fails the test: `panic!(..)`, `unreachable!()`, or a block that does.
