@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use crate::git::{Repo, loads};
+use crate::git::{Repo, affects_tests};
 use crate::model::{Item, Report, Rule};
 use crate::report::shown;
 use crate::{analyze, config};
@@ -82,7 +82,7 @@ fn test_commits(repo: &Repo, rev: &str, max: usize) -> Result<(Vec<Head>, bool)>
         while i < fields.len() && !is_header(&fields, i) {
             let path = String::from_utf8_lossy(fields[i]);
             let path = path.trim_start_matches('\n');
-            wanted |= loads(path) || path == config::FILE;
+            wanted |= affects_tests(path) || path == config::FILE;
             i += 1;
         }
         if wanted && !head.parent.is_empty() && heads.len() < max {
@@ -99,6 +99,9 @@ fn check(repo: &Repo, head: &Head) -> Result<Report> {
     let before = config::load(repo, &head.parent).unwrap_or_default();
     before.apply(&mut cs);
     let mut report = analyze::analyze_all(&[cs]);
+    if before.strict {
+        report.make_strict();
+    }
     // Later commits are checked with these ignores, so adding one is shown here.
     if let Ok(after) = config::load(repo, &head.id) {
         for pattern in after.ignore.iter().filter(|p| !before.ignore.contains(p)) {
@@ -118,8 +121,8 @@ fn check(repo: &Repo, head: &Head) -> Result<Report> {
     Ok(report)
 }
 
-/// Check the newest `max` test-changing commits up to `rev`.
-pub fn scan(repo: &Repo, rev: &str, max: usize) -> Result<Scan> {
+/// Check the newest `max` test-changing commits up to `rev`. `strict` fails on warnings too.
+pub fn scan(repo: &Repo, rev: &str, max: usize, strict: bool) -> Result<Scan> {
     let (heads, cut) = test_commits(repo, rev, max)?;
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<Option<Result<Report>>>> = Mutex::new(heads.iter().map(|_| None).collect());
@@ -132,7 +135,13 @@ pub fn scan(repo: &Repo, rev: &str, max: usize) -> Result<Scan> {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(head) = heads.get(i) else { break };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(repo, head)))
-                        .unwrap_or_else(|_| Err(anyhow!("the check crashed")));
+                        .unwrap_or_else(|_| Err(anyhow!("the check crashed")))
+                        .map(|mut report| {
+                            if strict {
+                                report.make_strict();
+                            }
+                            report
+                        });
                     done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(result);
                 }
             })?;

@@ -1245,6 +1245,7 @@ impl<'a, 't> Jx<'a, 't> {
             text: snippet(at, self.src),
             line: line(at),
             loose_subject: false,
+            guard: None,
         }
     }
 

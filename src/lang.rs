@@ -1,5 +1,8 @@
 //! File classification, parsing and token normalization.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
 use tree_sitter::{Node, Parser, Tree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +130,7 @@ pub fn decode(bytes: &[u8]) -> Option<String> {
     Some(s.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
+#[derive(Clone)]
 pub struct Parsed {
     pub lang: Lang,
     pub tree: Tree,
@@ -152,6 +156,50 @@ fn parse_with(lang: Lang, text: &str) -> Option<Parsed> {
 /// is forgiven: a real syntax error anywhere else still sets `error_line`, which
 /// then points at that error rather than at the blanked syntax.
 pub fn parse(lang: Lang, text: &str) -> Option<Parsed> {
+    let found = CACHE.with_borrow(|c| c.trees.get(text).and_then(|t| t.iter().find(|p| p.0 == lang)).map(|p| p.1.clone()));
+    if let Some(parsed) = found {
+        return Some(parsed);
+    }
+    let parsed = parse_fresh(lang, text)?;
+    PARSES.set(PARSES.get() + 1);
+    if text.len() <= CACHE_BYTES {
+        CACHE.with_borrow_mut(|c| {
+            if c.bytes + text.len() > CACHE_BYTES {
+                *c = Cache::default();
+            }
+            c.bytes += text.len();
+            c.trees.entry(text.to_string()).or_default().push((lang, parsed.clone()));
+        });
+    }
+    Some(parsed)
+}
+
+/// Source kept parsed per thread. A tree takes some 25 times the bytes of its text.
+const CACHE_BYTES: usize = 8 << 20;
+
+#[derive(Default)]
+struct Cache {
+    /// By text: the trees of each language it was parsed as.
+    trees: HashMap<String, Vec<(Lang, Parsed)>>,
+    bytes: usize,
+}
+
+thread_local! {
+    static CACHE: RefCell<Cache> = RefCell::default();
+    static PARSES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Drop the parsed trees of this thread, between two changes.
+pub fn forget_parses() {
+    CACHE.with_borrow_mut(|c| *c = Cache::default());
+}
+
+/// How many texts this thread has parsed. Tests use it to see that rules share trees.
+pub fn parses() -> usize {
+    PARSES.get()
+}
+
+fn parse_fresh(lang: Lang, text: &str) -> Option<Parsed> {
     // tree-sitter-python's scanner writes past its 1,024-byte state buffer on a very
     // deep indent stack, which aborts the process. Never hand it such a file.
     if lang.is_py() && too_many_indents(text) {

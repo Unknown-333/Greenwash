@@ -183,6 +183,41 @@ fn rule_doc(rule: Rule) -> (&'static str, &'static str, &'static str) {
             "A setting newly switches tests off without touching a test: a test script or CI step that now succeeds when tests fail, tests left out by runner settings, or a lower coverage bar.",
             "f4-weakened-config",
         ),
+        Rule::FakeAnswer => (
+            "Source answers the test",
+            "Source code now returns a fixed answer for the input a test uses, or when it detects a test runner, instead of computing the result.",
+            "f5-fake-answer",
+        ),
+        Rule::RetriedTest => (
+            "Test reruns until it passes",
+            "A test, or the test runner settings, now rerun failing tests, so a flaky or broken test can pass by chance.",
+            "f6-retried-test",
+        ),
+        Rule::ChangedSnapshot => (
+            "Snapshot changed",
+            "A stored snapshot that a test compares with was changed or removed. It may be a real change of the output or a snapshot rewritten to match a bug, so a person should look.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
+        Rule::RaisedTimeout => (
+            "Time limit raised",
+            "A test or runner time limit was raised or removed. A slow or hanging test may now pass.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
+        Rule::ShrunkTestData => (
+            "Test data shrank",
+            "A file of test data lost entries, so tests that loop over it check fewer cases.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
+        Rule::RiskySetup => (
+            "Test set-up may skip tests",
+            "Test set-up now may skip or drop tests, force results, or switch this check off. A person should look.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
+        Rule::SkippableCheck => (
+            "Check may no longer run",
+            "An assertion that always ran now sits behind a condition or an early return, or checks a constant. It may be an honest guard, so a person should look.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
         Rule::ChangedExpectedValue => (
             "Expected value changed",
             "An assertion on the same value with the same strength now expects something else, or a row of a parameter table holds other values. It may be a real change of the spec or a test edited to match a bug, so a person should look.",
@@ -192,6 +227,11 @@ fn rule_doc(rule: Rule) -> (&'static str, &'static str, &'static str) {
             "Test deleted with its source file",
             "A test, or a row of its table, was deleted together with the source file it tests. Usually a removed feature; a person should confirm.",
             "5-warnings-shown-but-the-check-passes",
+        ),
+        Rule::ProtectedFile => (
+            "Protected file changed",
+            "A file listed under `protect` in .greenwash.toml changed during an agent session. Only the Stop hook reports it.",
+            "protect",
         ),
     }
 }

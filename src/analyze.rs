@@ -1,6 +1,7 @@
 //! Compare the tests of the base with the tests after the change.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 use crate::lang::{self, Lang, decode, is_test_file, lang_of};
 use crate::model::{ChangeSet, Item, Report, Rule};
@@ -8,7 +9,7 @@ use crate::suite::{
     Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
     table_has_with_locals,
 };
-use crate::{extract_go, extract_js, extract_py, extract_rust, helpers, mocks, settings};
+use crate::{extract_go, extract_js, extract_py, extract_rust, fakes, flaky, helpers, mocks, settings, snapshots};
 
 /// The deepest syntax tree a test file may have; a deeper one is `unparsed-file`. The readers
 /// recurse once per level, so a deeper tree can overflow even the 512 MiB stack `main` gives
@@ -37,6 +38,65 @@ fn too_deep(root: tree_sitter::Node, max: usize) -> Option<usize> {
             depth -= 1;
         }
     }
+}
+
+/// Stack of every thread that reads code: the readers recurse once per level of the tree.
+pub const STACK_BYTES: usize = 512 << 20;
+/// Test file versions are read one by one below this many; a larger change on several threads.
+const PARALLEL_FROM: usize = 32;
+const MAX_THREADS: usize = 8;
+
+/// One version of a test file to read.
+struct Job<'a> {
+    path: &'a str,
+    side: &'static str,
+    bytes: &'a [u8],
+    /// The text with the helpers it uses appended, and its tree.
+    augmented: Option<(String, lang::Parsed)>,
+}
+
+/// Read every job; results keep the order of the jobs. Reading is most of the time of a large
+/// change, so it is shared between threads. This thread takes jobs too, so all of them are
+/// read even when no other thread can start.
+fn parse_jobs(jobs: Vec<Job<'_>>) -> Vec<(&str, &'static str, Result<FileTests, String>)> {
+    fn read(job: Job<'_>) -> (&str, &'static str, Result<FileTests, String>) {
+        let parsed = match job.augmented {
+            Some((joined, tree)) => parse_file_with(job.path, joined.as_bytes(), Some((&joined, tree))),
+            None => parse_file(job.path, job.bytes),
+        };
+        (job.path, job.side, parsed)
+    }
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(MAX_THREADS);
+    if jobs.len() < PARALLEL_FROM || threads < 2 {
+        return jobs.into_iter().map(read).collect();
+    }
+    let done = Mutex::new(Vec::with_capacity(jobs.len()));
+    let queue = Mutex::new(jobs.into_iter().enumerate());
+    let work = |own_cache: bool| {
+        loop {
+            // The lock is not held while the job is read.
+            let next = queue.lock().ok().and_then(|mut q| q.next());
+            let Some((i, job)) = next else { break };
+            let out = read(job);
+            if own_cache {
+                // No later rule runs on this thread to use the tree.
+                lang::forget_parses();
+            }
+            if let Ok(mut d) = done.lock() {
+                d.push((i, out));
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            // A thread that cannot start leaves its share to the others.
+            let _ = std::thread::Builder::new().stack_size(STACK_BYTES).spawn_scoped(s, || work(true));
+        }
+        work(false);
+    });
+    let mut done = done.into_inner().unwrap_or_default();
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, out)| out).collect()
 }
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
@@ -93,6 +153,9 @@ pub fn analyze(cs: &ChangeSet) -> Report {
     // The synthetic files get no helpers of their own, so this cannot recurse.
     shared.add_weakened(&mut report, |cs| analyze_files(cs, &helpers::Shared::new(&ChangeSet { files: Vec::new() })));
     settings::check(cs, &mut report);
+    fakes::check(cs, &mut report);
+    flaky::check(cs, &mut report);
+    snapshots::check(cs, &mut report);
     report.sort();
     report
 }
@@ -104,6 +167,7 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
     let mut deleted_sources: Vec<String> = Vec::new();
     let mut added_other: Vec<(String, String)> = Vec::new();
     let mut augmented = shared.with_helpers(cs);
+    let mut jobs = Vec::new();
 
     for fc in &cs.files {
         let is_test = is_test_file(&fc.path);
@@ -129,22 +193,21 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
                 }
         report.test_files_checked += 1;
         let [base, changed] = augmented.remove(&fc.path).unwrap_or_default();
-        for (side, bytes, augmented, list) in [("base", &fc.before, base, &mut before_files), ("changed", &fc.after, changed, &mut after_files)] {
+        for (side, bytes, augmented) in [("base", &fc.before, base), ("changed", &fc.after, changed)] {
             let Some(bytes) = bytes else { continue };
-            let parsed = match augmented {
-                Some((joined, tree)) => parse_file_with(&fc.path, joined.as_bytes(), Some((&joined, tree))),
-                None => parse_file(&fc.path, bytes),
-            };
-            match parsed {
-                Ok(mut ft) => {
-                    if let Some(l) = ft.error_line {
-                        report.push(unparsed(&fc.path, l, side, &format!("syntax error near line {l}")));
-                    }
-                    ft.tests.iter_mut().for_each(flag_self_checks);
-                    list.push(ft);
+            jobs.push(Job { path: &fc.path, side, bytes, augmented });
+        }
+    }
+    for (path, side, parsed) in parse_jobs(jobs) {
+        match parsed {
+            Ok(mut ft) => {
+                if let Some(l) = ft.error_line {
+                    report.push(unparsed(path, l, side, &format!("syntax error near line {l}")));
                 }
-                Err(why) => report.push(unparsed(&fc.path, 1, side, &why)),
+                ft.tests.iter_mut().for_each(flag_self_checks);
+                if side == "base" { &mut before_files } else { &mut after_files }.push(ft);
             }
+            Err(why) => report.push(unparsed(path, 1, side, &why)),
         }
     }
 
@@ -172,6 +235,8 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
 /// Analyze several views of the same change (working tree, index, HEAD) and
 /// merge the results: a cheat visible in any of them is reported once.
 pub fn analyze_all(sets: &[ChangeSet]) -> Report {
+    // The sets are views of one change and share most files, so they share trees.
+    lang::forget_parses();
     let mut out = Report::default();
     let mut seen: HashSet<String> = HashSet::new();
     for (i, cs) in sets.iter().enumerate() {
@@ -1349,6 +1414,44 @@ impl<'r, 'x> Engine<'r, 'x> {
         None
     }
 
+    /// Warn about checks that ran every time in the base and now may not check
+    /// the code: under a new `if`, after a new conditional `return` or `continue`,
+    /// or on a constant. `same` pairs each kept check of `bt` with its copy in `at`.
+    /// A plain test folded into a table test is left alone: its `if`s pick rows.
+    fn warn_newly_guarded(&mut self, bt: &TestCase, at: &TestCase, same: &[(usize, usize)]) {
+        if bt.param.is_none() && at.param.is_some() {
+            return;
+        }
+        // One warning per guard: a new `return` can put twenty checks behind it.
+        let mut guards: Vec<((crate::suite::Guard, usize), usize, usize, usize)> = Vec::new();
+        for &(i, j) in same {
+            let (None, Some(guard)) = (bt.assertions[i].guard, at.assertions[j].guard) else { continue };
+            match guards.iter_mut().find(|g| g.0 == guard) {
+                Some(g) => g.3 += 1,
+                None => guards.push((guard, i, j, 1)),
+            }
+        }
+        for ((guard, line), i, j, count) in guards {
+            let (x, y) = (&bt.assertions[i], &at.assertions[j]);
+            let why = guard.why(line);
+            let why = match count {
+                1 => format!("the check {why}"),
+                n => format!("this check {why}; {} more {} the same", n - 1, if n == 2 { "does" } else { "do" }),
+            };
+            self.report.push(Item {
+                rule: Rule::SkippableCheck,
+                file: at.file.clone(),
+                line: y.line,
+                test: at.full.clone(),
+                before_line: Some(x.line),
+                before: x.text.clone(),
+                after_line: Some(y.line),
+                after: y.text.clone(),
+                why,
+            });
+        }
+    }
+
     fn push_disabled(&mut self, bt: &TestCase, at: &TestCase, why: String) {
         self.report.push(Item {
             rule: Rule::DisabledTest,
@@ -1388,6 +1491,7 @@ impl<'r, 'x> Engine<'r, 'x> {
             // with local variables inlined (a renamed local is not a change).
             let mut used = vec![false; at.assertions.len()];
             let mut left = Vec::new();
+            let mut same: Vec<(usize, usize)> = Vec::new();
             for (i, x) in bt.assertions.iter().enumerate() {
                 if !real(x) {
                     continue;
@@ -1397,7 +1501,10 @@ impl<'r, 'x> Engine<'r, 'x> {
                     !used[j] && at.assertions[j].level >= x.level && at.assertions[j].canon() == c
                 });
                 match hit {
-                    Some(j) => used[j] = true,
+                    Some(j) => {
+                        used[j] = true;
+                        same.push((i, j));
+                    }
                     None => left.push(i),
                 }
             }
@@ -1410,11 +1517,13 @@ impl<'r, 'x> Engine<'r, 'x> {
                 match hit {
                     Some(j) => {
                         used[j] = true;
+                        same.push((i, j));
                         false
                     }
                     None => true,
                 }
             });
+            self.warn_newly_guarded(bt, at, &same);
             let exact = used.clone();
             states.push(PairState { bi, ai, left, exact, used });
         }

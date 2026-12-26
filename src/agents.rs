@@ -249,7 +249,7 @@ fn ensure_record(claude: &Value) -> Result<()> {
         created_unix: hooks::now_unix(),
         root: repo.root.to_string_lossy().into_owned(),
         note: LATE_NOTE.to_string(),
-        blocked: Vec::new(),
+        ..Default::default()
     };
     // If it cannot be written, `hooks::stop` reports the missing record itself.
     let _ = hooks::write_atomic(&path, (serde_json::to_string_pretty(&st)? + "\n").as_bytes());
@@ -310,9 +310,8 @@ fn is_ours(e: &Value, args: &[&str]) -> bool {
         return false;
     }
     if let Some(exec) = o.get("exec").and_then(Value::as_str) {
-        let stem = Path::new(exec).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         let same = o.get("args").and_then(Value::as_array).is_some_and(|a| a.len() == args.len() && a.iter().zip(args).all(|(x, y)| x.as_str() == Some(*y)));
-        if stem == "greenwash" && same {
+        if crate::hooks::program_name(exec) == "greenwash" && same {
             return true;
         }
     }
