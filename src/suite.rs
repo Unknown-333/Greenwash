@@ -1,5 +1,7 @@
 //! What the extractors find in one test file: tests, their assertions and markers.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::lang::Lang;
 
 /// One check inside a test, in a form that compares across styles:
@@ -38,6 +40,8 @@ pub enum Guard {
     /// It comes after an `if` that can move on to the next row of a literal
     /// table (`continue`, `break`) and checks nothing.
     Skip,
+    /// Its subject is a local set to a constant: it does not look at the code.
+    Constant,
 }
 
 impl Guard {
@@ -46,6 +50,7 @@ impl Guard {
             Guard::If => format!("now runs only when the `if` on line {line} holds, and its other branch checks nothing"),
             Guard::Return => format!("now comes after the conditional `return` on line {line}: the test can end before it runs"),
             Guard::Skip => format!("now comes after the conditional `continue` or `break` on line {line}: rows of the table can skip it"),
+            Guard::Constant => format!("now checks a constant set on line {line}, not what the code returns"),
         }
     }
 }
@@ -120,52 +125,49 @@ fn passes_on(family: &str, lit: &str, expected: &[String]) -> bool {
     }
 }
 
-/// Lower to level 0 the checks whose subject is a local that holds a constant
-/// when the check runs: the last plain assignment before the check gave it that
-/// constant, and the name is used nowhere but in its plain assignments and in
-/// checks (so no callback, loop, branch or reference can have changed it).
-/// `uses(name)` gives the lines where the name appears in the test body.
+/// Mark the checks whose subject is a local that holds a constant when the check
+/// runs: the last plain assignment before the check gave it that constant, and the
+/// name is used nowhere but in its plain assignments and in checks (so no
+/// callback, loop, branch or reference can have changed it). `uses(name)` gives
+/// the lines where the name appears in the test body.
 /// `const t = 36; total([10, 20]); expect(t).toEqual(36)` checks nothing.
 pub fn flag_constant_subjects(assertions: &mut [Assertion], binds: &[Bind], uses: &dyn Fn(&str) -> Vec<usize>) {
     if !binds.iter().any(|b| b.value.is_some()) {
         return;
     }
-    let value_at = |name: &str, line: usize| -> Option<(String, usize)> {
-        let mine: Vec<&Bind> = binds.iter().filter(|b| b.name == name).collect();
-        if mine.is_empty() || mine.iter().any(|b| b.line == line) {
+    let value_at = |name: &str, line: usize| -> Option<(&str, usize)> {
+        // Set twice on the check's line: which came first is not known.
+        if binds.iter().any(|b| b.name == name && b.line == line) {
             return None;
         }
-        let last = mine.iter().filter(|b| b.line < line).max_by_key(|b| b.line)?;
-        Some((last.value.clone()?, last.line))
+        let last = binds.iter().filter(|b| b.name == name && b.line < line).max_by_key(|b| b.line)?;
+        Some((last.value.as_deref()?, last.line))
     };
-    let check_lines: Vec<usize> = assertions.iter().map(|a| a.line).collect();
-    let mut checked: Vec<(String, bool)> = Vec::new();
+    let check_lines: HashSet<usize> = assertions.iter().map(|a| a.line).collect();
+    let mut checked: HashMap<String, bool> = HashMap::new();
     let mut only_checked = |name: &str| -> bool {
-        if let Some((_, ok)) = checked.iter().find(|(n, _)| n == name) {
+        if let Some(ok) = checked.get(name) {
             return *ok;
         }
         let ok = uses(name).iter().all(|l| check_lines.contains(l) || binds.iter().any(|b| b.name == name && b.line == *l));
-        checked.push((name.to_string(), ok));
+        checked.insert(name.to_string(), ok);
         ok
     };
     for a in assertions.iter_mut() {
         let [name] = a.subject.as_slice() else { continue };
-        if a.level == 0 || !is_name(name) {
+        if a.level == 0 || a.guard.is_some() || !is_name(name) {
             continue;
         }
-        let name = name.clone();
-        let Some((lit, at)) = value_at(&name, a.line) else { continue };
+        let Some((lit, at)) = value_at(name, a.line) else { continue };
         let expected = match a.expected.as_slice() {
             [e] if is_name(e) => match value_at(e, a.line) {
-                Some((v, _)) if only_checked(e) => vec![v],
+                Some((v, _)) if only_checked(e) => vec![v.to_string()],
                 _ => continue,
             },
             e => e.to_vec(),
         };
-        if passes_on(&a.family, &lit, &expected) && only_checked(&name) {
-            a.level = 0;
-            let shown = lit.strip_prefix("S:").map(|s| format!("'{s}'")).unwrap_or(lit);
-            a.note = Some(format!("checks a constant: `{name}` is set to {shown} on line {at}"));
+        if passes_on(&a.family, lit, &expected) && only_checked(name) {
+            a.guard = Some((Guard::Constant, at));
         }
     }
 }

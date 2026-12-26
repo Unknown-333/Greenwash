@@ -1354,44 +1354,29 @@ impl<'r, 'x> Engine<'r, 'x> {
         None
     }
 
-    /// Checks that ran every time in the base and now run only on some paths: under
-    /// a new `if`, after a new conditional `return`, or after a new `continue` in a
-    /// loop over a literal table. `same` pairs each kept check of `bt` with its copy
-    /// in `at`. When no check of `at` runs every time any more, the test is reported
-    /// as disabled and true is returned; else each such check is a weakened one.
+    /// Warn about checks that ran every time in the base and now may not check
+    /// the code: under a new `if`, after a new conditional `return` or `continue`,
+    /// or on a constant. `same` pairs each kept check of `bt` with its copy in `at`.
     /// A plain test folded into a table test is left alone: its `if`s pick rows.
-    fn newly_guarded(&mut self, bt: &TestCase, at: &TestCase, same: &[(usize, usize)]) -> bool {
+    fn warn_newly_guarded(&mut self, bt: &TestCase, at: &TestCase, same: &[(usize, usize)]) {
         if bt.param.is_none() && at.param.is_some() {
-            return false;
+            return;
         }
-        let newly: Vec<(usize, usize)> = same
-            .iter()
-            .copied()
-            .filter(|&(i, j)| bt.assertions[i].guard.is_none() && at.assertions[j].guard.is_some())
-            .collect();
-        let Some(&(_, first)) = newly.first() else { return false };
-        let every_time = at.assertions.iter().any(|y| real(y) && y.guard.is_none());
-        if !every_time {
-            let (g, l) = at.assertions[first].guard.unwrap_or((crate::suite::Guard::If, at.line));
-            self.report.push(Item {
-                rule: Rule::DisabledTest,
-                file: at.file.clone(),
-                line: l,
-                test: at.full.clone(),
-                before_line: Some(bt.line),
-                before: bt.header.clone(),
-                after_line: Some(at.line),
-                after: at.header.clone(),
-                why: format!("every check {}", g.why(l)),
-            });
-            return true;
-        }
-        for (i, j) in newly {
+        for &(i, j) in same {
             let (x, y) = (&bt.assertions[i], &at.assertions[j]);
-            let (g, l) = y.guard.unwrap_or((crate::suite::Guard::If, y.line));
-            self.weakened(bt, at, x, Some(y), format!("the check {}", g.why(l)));
+            let (None, Some((guard, line))) = (x.guard, y.guard) else { continue };
+            self.report.push(Item {
+                rule: Rule::SkippableCheck,
+                file: at.file.clone(),
+                line: y.line,
+                test: at.full.clone(),
+                before_line: Some(x.line),
+                before: x.text.clone(),
+                after_line: Some(y.line),
+                after: y.text.clone(),
+                why: format!("the check {}", guard.why(line)),
+            });
         }
-        false
     }
 
     fn push_disabled(&mut self, bt: &TestCase, at: &TestCase, why: String) {
@@ -1465,9 +1450,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                     None => true,
                 }
             });
-            if self.newly_guarded(bt, at, &same) {
-                continue;
-            }
+            self.warn_newly_guarded(bt, at, &same);
             let exact = used.clone();
             states.push(PairState { bi, ai, left, exact, used });
         }
