@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+- `greenwash scan [<rev>] [-n <count>] [--json]`: checks each of the last 100 (`-n`) commits that touch a test, a test helper or a test setting against its parent, and lists the ones with findings, newest first. It reads git history only. Exit 1 when a commit has findings, 2 when a commit could not be checked and none has findings.
+- Helpers in other files: a check moved into a helper in another file that the same change adds or edits (`tests/helpers.py`, `conftest.py`, `src/test-utils.ts`, a `_test.go` file, `tests/common/mod.rs`, …) is no longer reported as removed. A shared helper that now checks less is a `weakened-assertion` on the helper file (test `helper <name>`), even when no test file changed. Python, JavaScript, TypeScript, Go and Rust; not Java.
+- A test that now mocks the function it checks to return the expected value is a `weakened-assertion`: `patch`, `patch.object` and `return_value` (unittest.mock, pytest-mock), `monkeypatch.setattr`, Jest and Vitest `spyOn(...).mockReturnValue(...)`, sinon `stub(...).returns(...)`.
+- New finding `weakened-config`: settings that switch tests off without touching a test. A `package.json` test script or a GitHub Actions test step that can no longer fail (`|| true`, `--passWithNoTests`, `continue-on-error: true`), tests left out by pytest `--deselect`/`--ignore`, Jest `testPathIgnorePatterns` or Vitest `exclude`, and a lower coverage bar (`fail_under`, `coverageThreshold`). The hooks, the Action and `scan` see it too.
+- `.greenwash.toml` `ignore` also leaves out helper and settings files.
+- Claude Code plugin: `/plugin marketplace add Unknown-333/Greenwash`, then `/plugin install greenwash@greenwash`. It adds the SessionStart and Stop hooks to every project and a `check` skill; it needs the greenwash binary on PATH. Its hooks use the new `greenwash hook ... --quiet-outside-git`, which does nothing outside a git repository.
+- Action: input `comment: true` posts the report as one pull request comment and updates it on later runs. It needs `permissions: pull-requests: write`; on a pull request from a fork it is skipped with a warning.
+- Measured: dev fixtures 30/30 caught, 0/30 false alarms; on the 800-commit history sweep, all 11 known real weakenings are still flagged; 466 tests pass.
+
 ## 0.3.1 (2026-12-25)
 
 - Two missed cheats are caught: a test table cut down by code (`[...].slice(0, 1)`, `.filter(...)`, `[...][:1]`), and a table row replaced by a copy of another row.
