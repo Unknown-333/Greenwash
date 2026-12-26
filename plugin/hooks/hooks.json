@@ -7,6 +7,14 @@
         ]
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          { "type": "command", "command": "greenwash", "args": ["hook", "pre-edit", "--quiet-outside-git"], "timeout": 30 }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

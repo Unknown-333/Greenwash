@@ -8,7 +8,7 @@
     {
       "name": "greenwash",
       "source": "./plugin",
-      "description": "Sends Claude back when it deletes, skips or loosens a test. Needs greenwash 0.4.0 or later on PATH."
+      "description": "Stops an edit that deletes, skips or loosens a test, and sends Claude back when such a change is still there at the end. Needs greenwash 0.5.0 or later on PATH."
     }
   ]
 }

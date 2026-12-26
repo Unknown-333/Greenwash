@@ -23,3 +23,4 @@ pub mod scan;
 pub mod settings;
 pub mod snapshots;
 pub mod suite;
+pub mod verify;

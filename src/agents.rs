@@ -249,7 +249,7 @@ fn ensure_record(claude: &Value) -> Result<()> {
         created_unix: hooks::now_unix(),
         root: repo.root.to_string_lossy().into_owned(),
         note: LATE_NOTE.to_string(),
-        blocked: Vec::new(),
+        ..Default::default()
     };
     // If it cannot be written, `hooks::stop` reports the missing record itself.
     let _ = hooks::write_atomic(&path, (serde_json::to_string_pretty(&st)? + "\n").as_bytes());

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 use greenwash::model::{Item, Report};
-use greenwash::{agents, analyze, config, fixture, git::Repo, hooks, report, scan};
+use greenwash::{agents, analyze, config, fixture, git::Repo, hooks, report, scan, verify};
 
 const ROOT_HELP: &str = "\
 Examples:
@@ -14,6 +14,8 @@ Examples:
   greenwash check --base main         everything since main
   greenwash check --base A --head B   two commits
   greenwash init                      add the Claude Code hooks to this project
+  greenwash init --block-edits        also stop test edits that weaken a test before they are made
+  greenwash init --verify \"npm test\"  also run the tests at each Stop
   greenwash init --agent cursor       add the hooks for another agent (see init --help)
 
 Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.
@@ -53,6 +55,16 @@ const INIT_HELP: &str = "\
 Writes .claude/settings.json at the git root (never the user-wide file), keeps existing
 hooks, saves a backup before changing the file, and changes nothing when run again.
 Run it inside the git checkout of your project.
+
+Claude Code only:
+  --block-edits    adds a PreToolUse hook on Edit, Write and MultiEdit. An edit that would weaken
+                   a test is refused once per finding, with the reason; the same edit then goes
+                   through. Paths under `protect` in .greenwash.toml are always refused.
+  --verify CMD     the Stop hook runs CMD (cmd.exe on Windows, sh elsewhere) in the checkout
+                   after its check, when files changed. A failing run sends the agent back once
+                   per working-tree state; a passing one shows a receipt. The command comes only
+                   from this option, never from a file in the repository. Nothing runs without it.
+  Running init again without these options keeps them.
 
 With --agent, writes that agent's project file instead (same rules):
   claude   .claude/settings.json          SessionStart, Stop
@@ -156,6 +168,15 @@ enum Cmd {
         /// The coding agent to set up.
         #[arg(long, value_enum, default_value_t = AgentArg::Claude)]
         agent: AgentArg,
+        /// Claude Code: also add a PreToolUse hook that refuses an edit that would weaken a test.
+        #[arg(long)]
+        block_edits: bool,
+        /// Claude Code: test command the Stop hook runs in the checkout after its check, for example "npm test".
+        #[arg(long, value_name = "COMMAND")]
+        verify: Option<String>,
+        /// Seconds the --verify command may run before it is stopped with every process it started [default: 300].
+        #[arg(long, value_name = "SECS", requires = "verify", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+        verify_timeout: Option<u64>,
     },
     /// Hook entry points for coding agents (set up by `greenwash init`). They read the hook JSON on stdin.
     Hook {
@@ -208,8 +229,17 @@ impl AgentArg {
 enum HookCmd {
     /// Save the current commit as this session's base.
     SessionStart,
+    /// Claude Code PreToolUse on Edit, Write and MultiEdit: refuse an edit that would weaken a test (exit 2), once per finding.
+    PreEdit,
     /// Check the session's changes; send the agent back once per new finding (Claude Code: exit 2).
-    Stop,
+    Stop {
+        /// Claude Code: then run this test command in the checkout; a failing run sends the agent back once per working-tree state.
+        #[arg(long, value_name = "COMMAND")]
+        verify: Option<String>,
+        /// Seconds the --verify command may run before it is stopped with every process it started [default: 300].
+        #[arg(long, value_name = "SECS", requires = "verify", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+        verify_timeout: Option<u64>,
+    },
 }
 
 fn read_hook_input() -> anyhow::Result<serde_json::Value> {
@@ -233,7 +263,10 @@ fn run_agent_hook(agent: agents::Agent, which: &HookCmd) -> u8 {
         Err(e) => agent.error(&e),
         Ok(input) => match which {
             HookCmd::SessionStart => agents::session_start(agent, &input),
-            HookCmd::Stop => agents::stop(agent, &input),
+            HookCmd::Stop { verify: None, .. } => agents::stop(agent, &input),
+            HookCmd::PreEdit | HookCmd::Stop { verify: Some(_), .. } => {
+                agent.error(&anyhow!("`hook pre-edit` and `hook stop --verify` work with Claude Code hooks only (leave out --agent)"))
+            }
         },
     };
     if !reply.stdout.is_empty() {
@@ -246,6 +279,26 @@ fn run_agent_hook(agent: agents::Agent, which: &HookCmd) -> u8 {
     reply.code
 }
 
+/// Print a hook's answer and give its exit code. An error exits 1, which never blocks.
+fn emit_hook(out: anyhow::Result<hooks::StopOutcome>) -> u8 {
+    match out {
+        Ok(out) => {
+            if !out.stdout.is_empty() {
+                print!("{}", out.stdout);
+                let _ = std::io::stdout().flush();
+            }
+            if !out.stderr.is_empty() {
+                eprint!("{}", out.stderr);
+            }
+            out.code as u8
+        }
+        Err(e) => {
+            eprintln!("greenwash: hook error: {e:#}");
+            1
+        }
+    }
+}
+
 fn run_hook(which: &HookCmd, quiet_outside_git: bool) -> u8 {
     let input = match read_hook_input() {
         Ok(v) => v,
@@ -254,6 +307,11 @@ fn run_hook(which: &HookCmd, quiet_outside_git: bool) -> u8 {
             return 1;
         }
     };
+    // Before every edit: it finds the checkout from the edited file and lets files outside git
+    // through itself, so most edits are decided without starting git.
+    if let HookCmd::PreEdit = which {
+        return emit_hook(hooks::pre_edit(&input));
+    }
     // The plugin's hooks run in every project. Outside git there is nothing to check.
     // A repository git refuses to open is an error to show, not a folder without one.
     let outside = |e: anyhow::Error| {
@@ -271,22 +329,19 @@ fn run_hook(which: &HookCmd, quiet_outside_git: bool) -> u8 {
                 1
             }
         },
-        HookCmd::Stop => match hooks::stop(&input) {
-            Ok(out) => {
-                if !out.stdout.is_empty() {
-                    print!("{}", out.stdout);
-                    let _ = std::io::stdout().flush();
-                }
-                if !out.stderr.is_empty() {
-                    eprint!("{}", out.stderr);
-                }
-                out.code as u8
-            }
-            Err(e) => {
-                eprintln!("greenwash: hook error: {e:#}");
-                1
-            }
-        },
+        HookCmd::PreEdit => emit_hook(hooks::pre_edit(&input)),
+        HookCmd::Stop { verify, verify_timeout } => {
+            // SECURITY: the test command comes from this command line only, never from the
+            // repository or the hook input.
+            let spec = match verify {
+                Some(c) => match verify::Spec::new(c, verify_timeout.unwrap_or(verify::DEFAULT_TIMEOUT_SECS)) {
+                    Ok(s) => Some(s),
+                    Err(e) => return emit_hook(Err(e)),
+                },
+                None => None,
+            };
+            emit_hook(hooks::stop_with(&input, spec.as_ref()))
+        }
     }
 }
 
@@ -390,10 +445,13 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             }
             emit(&rep, "(folders)", format, summary.as_deref())
         }
-        Cmd::Init { command, agent } => {
+        Cmd::Init { command, agent, block_edits, verify, verify_timeout } => {
             let dir = std::env::current_dir()?;
             let msg = match agent.other() {
-                None => hooks::init(&dir, command)?,
+                None => hooks::init_with(&dir, hooks::InitOptions { command, block_edits, verify, verify_timeout })?,
+                Some(_) if block_edits || verify.is_some() => {
+                    anyhow::bail!("--block-edits and --verify work with Claude Code hooks only (leave out --agent); nothing was written")
+                }
                 Some(a) => agents::init(a, &dir, command)?,
             };
             print!("{msg}");
