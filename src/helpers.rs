@@ -118,18 +118,19 @@ fn renamed(source: &str, from: &[String], to: &[String]) -> String {
     out + rest
 }
 
-/// Does `code` use `name` as a whole word?
-fn uses(code: &str, name: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    code.match_indices(name).any(|(i, _)| {
-        !code[..i].chars().next_back().is_some_and(word) && !code[i + name.len()..].chars().next().is_some_and(word)
-    })
+/// The words of `code`, to look names up in.
+fn words(code: &str) -> HashSet<&str> {
+    code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).collect()
 }
+
+/// The top-level functions of one side of a helper file.
+type Side = Option<BTreeMap<String, Function>>;
 
 /// The helper files of one change.
 pub struct Shared {
-    /// `(path, before, after)` of every helper file with loaded content.
-    files: Vec<(String, Option<String>, Option<String>)>,
+    /// `(path, before, after)` of every changed helper file. Each is parsed here,
+    /// once: a large change asks about it for every test file.
+    files: Vec<(String, Side, Side)>,
 }
 
 impl Shared {
@@ -141,6 +142,11 @@ impl Shared {
             .filter(|f| is_helper_file(&f.path))
             .map(|f| (f.path.clone(), read(&f.before), read(&f.after)))
             .filter(|(_, b, a)| b != a)
+            .map(|(path, b, a)| {
+                let parse = |side: Option<String>| side.map(|code| functions(&path, &code));
+                let (b, a) = (parse(b), parse(a));
+                (path, b, a)
+            })
             .collect();
         Shared { files }
     }
@@ -150,8 +156,11 @@ impl Shared {
     /// of the test file do not move. `None` when there is nothing to add.
     pub fn with_helpers(&self, path: &str, code: &str, after: bool) -> Option<String> {
         let lang = lang_of(path)?;
-        let own = functions(path, code);
-        let mut add: BTreeMap<String, Option<String>> = BTreeMap::new();
+        if self.files.is_empty() {
+            return None;
+        }
+        let used = words(code);
+        let mut add: BTreeMap<&str, Option<&str>> = BTreeMap::new();
         for (helper, b, a) in &self.files {
             let same_language = lang_of(helper).is_some_and(|l| {
                 l == lang || (matches!(l, Lang::Js | Lang::Ts | Lang::Tsx) && matches!(lang, Lang::Js | Lang::Ts | Lang::Tsx))
@@ -160,13 +169,18 @@ impl Shared {
             if helper == path || !same_language {
                 continue;
             }
-            for (name, f) in functions(helper, side) {
-                if !own.contains_key(&name) && uses(code, &name) {
-                    add.entry(name).and_modify(|e| *e = None).or_insert(Some(f.source));
-                }
+            for (name, f) in side.iter().filter(|(name, _)| used.contains(name.as_str())) {
+                add.entry(name).and_modify(|e| *e = None).or_insert(Some(&f.source));
             }
         }
-        let added: Vec<String> = add.into_values().flatten().collect();
+        if add.is_empty() {
+            return None;
+        }
+        // The test file's own function wins over a shared one of the same name.
+        for name in functions(path, code).keys() {
+            add.remove(name.as_str());
+        }
+        let added: Vec<&str> = add.into_values().flatten().collect();
         if added.is_empty() {
             return None;
         }
@@ -182,15 +196,14 @@ impl Shared {
         let key = |i: &Item| (bare(&i.before).to_string(), bare(&i.after).to_string());
         let mut seen: HashSet<(String, String)> = report.findings.iter().map(key).collect();
         for (path, before, after) in &self.files {
-            let (Some(before), Some(after)) = (before, after) else { continue };
-            let new = functions(path, after);
-            for (name, old) in functions(path, before) {
-                let Some(f) = new.get(&name) else { continue };
+            let (Some(before), Some(new)) = (before, after) else { continue };
+            for (name, old) in before {
+                let Some(f) = new.get(name) else { continue };
                 let f = Function { source: renamed(&f.source, &f.params, &old.params), ..f.clone() };
                 if f.source == old.source {
                     continue;
                 }
-                let (Some((file, b)), Some((_, a))) = (as_test(path, &name, &old), as_test(path, &name, &f)) else { continue };
+                let (Some((file, b)), Some((_, a))) = (as_test(path, name, old), as_test(path, name, &f)) else { continue };
                 let cs = ChangeSet {
                     files: vec![FileChange { path: file.to_string(), before: Some(b.into_bytes()), after: Some(a.into_bytes()) }],
                 };
