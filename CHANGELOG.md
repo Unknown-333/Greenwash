@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.0 (2026-12-26)
 
 - `greenwash scan [<rev>] [-n <count>] [--json]`: checks each of the last 100 (`-n`) commits that touch a test, a test helper or a test setting against its parent, and lists the ones with findings, newest first. It reads git history only. Exit 1 when a commit has findings, 2 when a commit could not be checked and none has findings.
 - Helpers in other files: a check moved into a helper that the test imports, in a file the same change adds or edits (`tests/helpers.py`, `conftest.py`, `src/test-utils.ts`, a `_test.go` file, `tests/common/mod.rs`, …), is no longer reported as removed. A shared helper that now checks less is a `weakened-assertion` on the helper file (test `helper <name>`), even when no test file changed. Python, JavaScript, TypeScript, Go and Rust; not Java.
