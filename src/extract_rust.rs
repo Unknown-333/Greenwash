@@ -1730,6 +1730,10 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         if empty(unparen(value)) {
             return true;
         }
+        // Look the name up only when the file holds an empty list at all.
+        if !["[]", "!()", ";0]", "; 0]"].iter().any(|e| src.contains(e)) {
+            return false;
+        }
         let mut f = node.parent();
         while let Some(x) = f.filter(|x| x.kind() != "function_item") {
             f = x.parent();

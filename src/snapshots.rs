@@ -926,6 +926,7 @@ fn ambr(path: &str, before: &str, after: Option<&str>, ctx: &mut Ctx, report: &m
     }
     let uses: fn(&Words) -> bool = |w| w.mentions("snapshot");
     let Some(after) = after else {
+        let Some(first) = old.first() else { return };
         if ctx.test_in(&test_file, uses, &|_| true) != Test::Kept {
             return;
         }
@@ -933,8 +934,8 @@ fn ambr(path: &str, before: &str, after: Option<&str>, ctx: &mut Ctx, report: &m
             "The snapshot file was removed while its test file `{test_file}` stays, so the next run writes {} stored snapshot(s) again from whatever the code outputs now, and the tests pass without checking it.",
             old.len()
         );
-        let before = format!("{} stored snapshot(s), first `{}`", old.len(), old[0].name);
-        report.push(item(path, 1, "", (Some(old[0].line), &before), (None, "file removed"), why));
+        let before = format!("{} stored snapshot(s), first `{}`", old.len(), first.name);
+        report.push(item(path, 1, "", (Some(first.line), &before), (None, "file removed"), why));
         return;
     };
     let new = ambr_entries(after);

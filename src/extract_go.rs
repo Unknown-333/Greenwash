@@ -1668,6 +1668,10 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         if right.kind() == "composite_literal" {
             return empty(right);
         }
+        // shortcut: an empty literal written `{ }` is not looked up by name; gofmt writes `{}`.
+        if right.kind() != "identifier" || !self.src().contains("{}") {
+            return false;
+        }
         let mut f = node.parent();
         while let Some(x) = f.filter(|x| !matches!(x.kind(), "function_declaration" | "method_declaration" | "func_literal")) {
             f = x.parent();

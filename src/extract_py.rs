@@ -1235,7 +1235,11 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         if empty_iterable(right, src) {
             return true;
         }
-        let name = text(unparen(right), src);
+        let right = unparen(right);
+        if right.kind() != "identifier" || !empty_iterable(self.py.resolve(right, Some(self.test_body)), src) {
+            return false;
+        }
+        let name = text(right, src);
         // A parameter of the test (a fixture) of that name is not the module's list.
         let param = self.test_body.parent().and_then(|f| f.child_by_field_name("parameters")).is_some_and(|p| {
             let mut stack = vec![p];
@@ -1247,10 +1251,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             }
             false
         });
-        unparen(right).kind() == "identifier"
-            && !param
-            && self.py.fixed_list(right, self.test_body)
-            && empty_iterable(self.py.resolve(unparen(right), Some(self.test_body)), src)
+        !param && self.py.fixed_list(right, self.test_body)
     }
 
     fn walk(&self, node: Node<'t>, ctx: Ctx, out: &mut Vec<Assertion>) {
