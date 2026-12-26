@@ -310,9 +310,8 @@ fn is_ours(e: &Value, args: &[&str]) -> bool {
         return false;
     }
     if let Some(exec) = o.get("exec").and_then(Value::as_str) {
-        let stem = Path::new(exec).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         let same = o.get("args").and_then(Value::as_array).is_some_and(|a| a.len() == args.len() && a.iter().zip(args).all(|(x, y)| x.as_str() == Some(*y)));
-        if stem == "greenwash" && same {
+        if crate::hooks::program_name(exec) == "greenwash" && same {
             return true;
         }
     }

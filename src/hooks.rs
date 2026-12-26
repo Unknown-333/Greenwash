@@ -920,6 +920,13 @@ pub fn pre_edit(input: &Value) -> Result<StopOutcome> {
     Ok(refuse(&format!("{EDIT_BLOCK}{text}{note}{EDIT_INSTEAD}")))
 }
 
+/// The program of a command path in lower case, without folders or extension. Both kinds
+/// of slash separate folders: a settings file written on Windows is read on Linux too.
+pub(crate) fn program_name(command: &str) -> String {
+    let file = command.rsplit(['/', '\\']).next().unwrap_or_default();
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem).to_ascii_lowercase()
+}
+
 /// The command and the arguments up to the first option: what names the hook. Options after
 /// them (`--verify ...`, `--quiet-outside-git`) do not change which hook it is.
 fn is_ours(h: &Value, args: &[&str]) -> bool {
@@ -927,8 +934,7 @@ fn is_ours(h: &Value, args: &[&str]) -> bool {
         return false;
     }
     let cmd = h.get("command").and_then(Value::as_str).unwrap_or("");
-    let stem = Path::new(cmd).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    let exec_form = stem == "greenwash" && starts_with_args(h, args);
+    let exec_form = program_name(cmd) == "greenwash" && starts_with_args(h, args);
     let line = args.join(" ");
     let shell_form = cmd.contains("greenwash") && (cmd.trim_end().ends_with(&line) || cmd.contains(&format!("{line} --")));
     exec_form || shell_form
