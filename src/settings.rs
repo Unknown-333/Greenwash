@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::Value;
 use tree_sitter::Node;
 
+use crate::flaky::{amount, raised, times};
 use crate::lang::{self, decode, file_name, named_children, text};
 use crate::model::{ChangeSet, Item, Report, Rule};
 
@@ -32,18 +33,49 @@ fn is_workflow(path: &str) -> bool {
 }
 
 fn is_js_config(name: &str) -> bool {
-    ["jest.config.", "vitest.config.", "vite.config.", "vitest.workspace."].iter().any(|p| name.starts_with(p))
+    ["jest.config.", "vitest.config.", "vite.config.", "vitest.workspace.", "playwright.config.", "cypress.config.", ".mocharc."]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
+/// Agent hook files at the git root that can run greenwash (the files `agents.rs` writes).
+const HOOK_FILES: &[&str] = &[".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json", ".cursor/hooks.json", ".devin/hooks.v1.json", ".gemini/settings.json"];
+
+fn is_hook_file(path: &str) -> bool {
+    HOOK_FILES.contains(&path) || path.strip_prefix(".github/hooks/").is_some_and(|n| n.ends_with(".json") && !n.contains('/'))
 }
 
 /// Does this check read `path`?
 pub fn is_settings_file(path: &str) -> bool {
     let name = file_name(path);
-    NAMES.contains(&name) || is_js_config(name) || is_workflow(path)
+    NAMES.contains(&name) || is_js_config(name) || is_workflow(path) || is_hook_file(path)
+}
+
+/// The runner a settings file is for, which decides what its retry and time limit keys mean.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Jest,
+    Vitest,
+    Playwright,
+    Cypress,
+    Mocha,
+    Other,
+}
+
+fn kind_of(name: &str) -> Kind {
+    match name {
+        n if n.starts_with("jest.config.") => Kind::Jest,
+        n if n.starts_with("vitest.") || n.starts_with("vite.config.") => Kind::Vitest,
+        n if n.starts_with("playwright.config.") => Kind::Playwright,
+        n if n.starts_with("cypress.config.") => Kind::Cypress,
+        n if n.starts_with(".mocharc.") => Kind::Mocha,
+        _ => Kind::Other,
+    }
 }
 
 /// An ignored path with no tests to lose: packages, build output, fixtures,
 /// coverage reports and hidden folders such as `.next/`.
-fn not_tests(pattern: &str) -> bool {
+pub(crate) fn not_tests(pattern: &str) -> bool {
     let p = pattern.to_ascii_lowercase().replace("<rootdir>", "").replace('\\', "");
     let hidden = p
         .trim_start_matches("**/")
@@ -69,6 +101,49 @@ struct Command {
     off: Option<String>,
     /// Options that leave tests out: `(option, value)`.
     narrows: Vec<(String, String)>,
+    limits: Limits,
+}
+
+/// A time limit a test command sets.
+struct Timeout {
+    /// The option as written.
+    how: String,
+    limit: f64,
+    /// The limit without the option, when known.
+    default: Option<f64>,
+    unit: &'static str,
+}
+
+/// What a test command says about retries, time limits and snapshots.
+#[derive(Default)]
+struct Limits {
+    /// `(option as written, reruns)`.
+    retries: Option<(String, f64)>,
+    timeout: Option<Timeout>,
+    /// An option that rewrites stored snapshots on every run.
+    rewrites: Option<String>,
+}
+
+/// A retry count or time limit in a settings file.
+struct Limit {
+    file: String,
+    line: usize,
+    key: String,
+    value: f64,
+    /// The limit without this setting; `None` when unknown.
+    default: Option<f64>,
+    unit: &'static str,
+}
+
+/// A greenwash command in an agent hook file.
+struct Hook {
+    file: String,
+    line: usize,
+    event: String,
+    /// The greenwash command it runs: `stop`, `session-start`, ...
+    kind: String,
+    verify: bool,
+    text: String,
 }
 
 /// One setting at one place in a file.
@@ -101,6 +176,13 @@ struct Facts {
     scripts: HashMap<(String, String), (usize, String)>,
     /// What each workflow's steps run or use.
     steps: HashMap<String, HashSet<String>>,
+    retries: Vec<Limit>,
+    timeouts: Vec<Limit>,
+    /// Settings that rewrite stored snapshots on every run.
+    rewrites: Vec<Entry>,
+    hooks: Vec<Hook>,
+    /// `disableAllHooks: true`.
+    hooks_off: Vec<Entry>,
 }
 
 // ---------------------------------------------------------------- shell commands
@@ -250,6 +332,119 @@ fn narrows(runner: &str, args: &[String]) -> Vec<(String, String)> {
     found
 }
 
+/// A Go duration (`30s`, `1h30m`, `500ms`) in seconds.
+fn go_duration(s: &str) -> Option<f64> {
+    if s == "0" {
+        return Some(0.0);
+    }
+    let (mut total, mut rest) = (0.0, s);
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let after_number = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        let value: f64 = rest.strip_suffix(after_number).unwrap_or_default().parse().ok()?;
+        let next = after_number.trim_start_matches(|c: char| !(c.is_ascii_digit() || c == '.'));
+        let unit = after_number.strip_suffix(next).unwrap_or_default();
+        total += value
+            * match unit {
+                "h" => 3600.0,
+                "m" => 60.0,
+                "s" => 1.0,
+                "ms" => 0.001,
+                "us" | "µs" => 1e-6,
+                "ns" => 1e-9,
+                _ => return None,
+            };
+        rest = next;
+    }
+    Some(total)
+}
+
+/// Options that rerun failing tests: Playwright, nextest, Mocha and pytest-retry
+/// `--retries`, Vitest `--retry`, pytest-rerunfailures `--reruns`, flaky `--force-flaky`.
+const RETRY_OPTIONS: &[&str] = &["--retries", "--retry", "--reruns", "--max-retries", "--rerun-fails", "--force-flaky"];
+
+/// A time limit where 0 means none.
+fn none_if_zero(v: f64) -> f64 {
+    if v <= 0.0 { f64::INFINITY } else { v }
+}
+
+/// The retries, time limit and snapshot rewriting a test command asks for.
+fn command_limits(runner: &str, args: &[String]) -> Limits {
+    let js = matches!(runner, "jest" | "vitest" | "playwright test") || ["npm ", "yarn ", "pnpm ", "bun "].iter().any(|p| runner.starts_with(p));
+    let pytest = matches!(runner, "pytest" | "py.test" | "tox" | "nox");
+    let mut out = Limits::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        i += 1;
+        let (option, inline) = match a.split_once('=') {
+            Some((o, v)) if o.starts_with('-') => (o, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let next = args.get(i).filter(|v| !v.starts_with('-')).cloned();
+        if RETRY_OPTIONS.contains(&option) {
+            let numeric = next.as_deref().and_then(|v| v.parse::<f64>().ok());
+            let value = inline.as_deref().map(|v| v.parse::<f64>().ok()).unwrap_or_else(|| {
+                if numeric.is_some() {
+                    i += 1;
+                }
+                numeric
+            });
+            // A value that is not a number (`--retries=$N`) still asks for reruns.
+            let n = value.unwrap_or(if option == "--rerun-fails" { 2.0 } else { 1.0 });
+            let how = match value {
+                Some(v) => format!("{option} {v}"),
+                None => option.to_string(),
+            };
+            if n > out.retries.as_ref().map_or(0.0, |r| r.1) {
+                out.retries = Some((how, n));
+            }
+            continue;
+        }
+        // `(limit, limit without the option)`, in the runner's unit.
+        let read = |v: Option<&str>| -> Option<(f64, Option<f64>)> {
+            match runner {
+                "go test" if matches!(option, "-timeout" | "--timeout") => go_duration(v?).map(|s| (none_if_zero(s), Some(600.0))),
+                "mocha" if option == "--no-timeout" => Some((f64::INFINITY, Some(2_000.0))),
+                "mocha" if matches!(option, "--timeout" | "-t") => {
+                    let v = v?;
+                    let ms = if v == "false" { Some(0.0) } else { crate::flaky::duration_ms(v) };
+                    ms.map(|ms| (none_if_zero(ms), Some(2_000.0)))
+                }
+                _ if pytest && option == "--timeout" => v?.parse().ok().map(|s| (none_if_zero(s), Some(f64::INFINITY))),
+                "jest" if option == "--testTimeout" => v?.parse().ok().map(|ms: f64| (if ms <= 0.0 { 5_000.0 } else { ms }, Some(5_000.0))),
+                "vitest" if option == "--testTimeout" => v?.parse().ok().map(|ms| (none_if_zero(ms), Some(5_000.0))),
+                "playwright test" if option == "--timeout" => v?.parse().ok().map(|ms| (none_if_zero(ms), Some(30_000.0))),
+                _ if js && matches!(option, "--testTimeout" | "--timeout") => v?.parse().ok().map(|ms| (ms, None)),
+                _ => None,
+            }
+        };
+        let alone = option == "--no-timeout";
+        let value = inline.clone().or_else(|| if alone { None } else { next.clone() });
+        if let Some((limit, default)) = read(value.as_deref()) {
+            if inline.is_none() && !alone {
+                i += 1;
+            }
+            let unit = if runner == "go test" || pytest { "s" } else { "ms" };
+            let how = value.map_or_else(|| option.to_string(), |v| format!("{option} {v}"));
+            out.timeout = Some(Timeout { how, limit, default, unit });
+            continue;
+        }
+        let rewrites = (js
+            && (matches!(option, "-u" | "--updateSnapshot" | "--update-snapshots" | "--no-ci")
+                || (option == "--ci" && inline.as_deref() == Some("false"))
+                || (option == "--update" && runner != "jest")))
+            || (pytest && matches!(option, "--snapshot-update" | "--force-regen"))
+            || (runner == "go test" && matches!(option, "-update" | "--update"));
+        if rewrites {
+            out.rewrites = Some(a.clone());
+        }
+    }
+    out
+}
+
 /// Why a failure of command `i` no longer fails the script. `errexit` is set for CI
 /// steps, which stop at the first failure unless told otherwise.
 fn ignored(segments: &[Segment], i: usize, script: &str, errexit: bool) -> Option<String> {
@@ -294,6 +489,7 @@ fn commands(file: &str, place: &str, script: &str, line: usize, errexit: bool, o
             file: file.to_string(),
             place: place.to_string(),
             narrows: narrows(&runner, args),
+            limits: command_limits(&runner, args),
             runner,
             line: line + s.line,
             text: script.lines().nth(s.line).unwrap_or_default().trim().to_string(),
@@ -585,6 +781,29 @@ fn python_settings(file: &str, source: &str, facts: &mut Facts) {
                     facts.bars.push(Bar { file: file.to_string(), line, key: "cov-fail-under".to_string(), value: n });
                 }
             }
+            let limits = command_limits("pytest", &w);
+            if let Some((_, n)) = limits.retries {
+                facts.retries.push(Limit { file: file.to_string(), line, key: "reruns".to_string(), value: n, default: None, unit: "" });
+            }
+            if let Some(Timeout { limit: value, default, unit, .. }) = limits.timeout {
+                facts.timeouts.push(Limit { file: file.to_string(), line, key: "timeout".to_string(), value, default, unit });
+            }
+            if let Some(flag) = limits.rewrites {
+                facts.rewrites.push(Entry { file: file.to_string(), line, what: format!("`{flag}` in addopts") });
+            }
+        }
+        // pytest-timeout `timeout`, pytest-rerunfailures `reruns`, pytest-retry `retries`.
+        let number = || unquote(value.split('#').next().unwrap_or_default().trim()).parse::<f64>().ok();
+        if pytest && key == "timeout"
+            && let Some(v) = number()
+        {
+            let value = none_if_zero(v);
+            facts.timeouts.push(Limit { file: file.to_string(), line, key: "timeout".to_string(), value, default: Some(f64::INFINITY), unit: "s" });
+        }
+        if pytest && matches!(key.as_str(), "reruns" | "retries")
+            && let Some(value) = number()
+        {
+            facts.retries.push(Limit { file: file.to_string(), line, key: "reruns".to_string(), value, default: None, unit: "" });
         }
         if pytest && key == "testpaths" {
             facts.testpaths.push((file.to_string(), line, words(&value)));
@@ -627,9 +846,69 @@ fn js_setting(file: &str, path: &[String], line: usize, strings: &[(usize, Strin
     }
 }
 
+/// One retry count, time limit or snapshot setting of a Jest, Vitest, Playwright, Cypress or
+/// Mocha config, at `path`. `raw` is the value as written.
+fn limit_setting(file: &str, kind: Kind, path: &[String], line: usize, number: Option<f64>, raw: &str, facts: &mut Facts) {
+    let Some(last) = path.last().map(String::as_str) else { return };
+    let top = path.len() == 1 || (path.len() == 2 && path[0] == "projects");
+    let in_test = path.iter().any(|p| p == "test");
+    let raw = raw.trim();
+    let mut retry = None;
+    // `(limit, limit without the setting)` in milliseconds.
+    let mut timeout = None;
+    let mut rewrites = false;
+    match kind {
+        Kind::Vitest if in_test => match last {
+            "retry" => retry = number,
+            "testTimeout" => timeout = number.map(|v| (none_if_zero(v), Some(5_000.0))),
+            "update" => rewrites = raw == "true",
+            _ => {}
+        },
+        Kind::Jest if top => match last {
+            "testTimeout" => timeout = number.filter(|v| *v > 0.0).map(|v| (v, Some(5_000.0))),
+            "ci" => rewrites = raw == "false" && path.len() == 1,
+            _ => {}
+        },
+        Kind::Playwright if top => match last {
+            "retries" => retry = number,
+            "timeout" => timeout = number.map(|v| (none_if_zero(v), Some(30_000.0))),
+            _ => {}
+        },
+        Kind::Cypress => {
+            let place = path.len() == 1 || (path.len() == 2 && matches!(path[0].as_str(), "e2e" | "component" | "retries"));
+            let parent = path.len().checked_sub(2).and_then(|i| path.get(i)).map(String::as_str);
+            if place && (last == "retries" || (last == "runMode" && parent == Some("retries"))) {
+                retry = number;
+            }
+        }
+        Kind::Mocha if path.len() == 1 => match last {
+            "retries" => retry = number,
+            "timeout" | "timeouts" => {
+                let ms = if raw == "false" { Some(0.0) } else { number.or_else(|| crate::flaky::duration_ms(raw)) };
+                timeout = ms.map(|v| (none_if_zero(v), Some(2_000.0)));
+            }
+            "no-timeout" if raw == "true" => timeout = Some((f64::INFINITY, Some(2_000.0))),
+            _ => {}
+        },
+        _ => {}
+    }
+    let key = if last == "no-timeout" { "timeout".to_string() } else { last.to_string() };
+    if let Some(value) = retry {
+        facts.retries.push(Limit { file: file.to_string(), line, key: key.clone(), value, default: None, unit: "" });
+    }
+    if let Some((value, default)) = timeout {
+        facts.timeouts.push(Limit { file: file.to_string(), line, key, value, default, unit: "ms" });
+    }
+    if rewrites {
+        facts.rewrites.push(Entry { file: file.to_string(), line, what: format!("`{last}: {raw}`") });
+    }
+}
+
 fn js_config(file: &str, source: &str, facts: &mut Facts) {
     let Some(language) = lang::lang_of(file) else { return };
     let Some(parsed) = lang::parse(language, source) else { return };
+    let kind = kind_of(file_name(file));
+    let no_consts = HashMap::new();
     let string = |n: Node| matches!(n.kind(), "string" | "template_string").then(|| unquote(text(n, source)).trim_matches('`').to_string());
     let key = |pair: Node| pair.child_by_field_name("key").map(|k| unquote(text(k, source)).to_string()).unwrap_or_default();
     let mut stack = vec![(parsed.tree.root_node(), Vec::<String>::new())];
@@ -646,6 +925,10 @@ fn js_config(file: &str, source: &str, facts: &mut Facts) {
             };
             let number = text(value, source).replace('_', "").parse().ok();
             js_setting(file, &inner, lang::line(n), &strings, number, value.kind() == "true", facts);
+            if kind != Kind::Other {
+                let number = crate::flaky::js_number(value, source, &no_consts);
+                limit_setting(file, kind, &inner, lang::line(n), number, text(value, source), facts);
+            }
         }
         if inner.len() < 40 {
             stack.extend(named_children(n).into_iter().rev().map(|c| (c, inner.clone())));
@@ -659,7 +942,7 @@ fn json_line(source: &str, needle: &str) -> usize {
     source.lines().position(|l| l.contains(&quoted)).map_or(1, |i| i + 1)
 }
 
-fn json_settings(file: &str, source: &str, path: &mut Vec<String>, value: &Value, facts: &mut Facts) {
+fn json_settings(file: &str, kind: Kind, source: &str, path: &mut Vec<String>, value: &Value, facts: &mut Facts) {
     if path.len() > 40 {
         return;
     }
@@ -669,27 +952,32 @@ fn json_settings(file: &str, source: &str, path: &mut Vec<String>, value: &Value
         Value::String(s) => vec![(json_line(source, s), s.clone())],
         _ => Vec::new(),
     };
-    js_setting(file, path, line, &strings, value.as_f64(), value.as_bool() == Some(true), facts);
+    if kind != Kind::Mocha {
+        js_setting(file, path, line, &strings, value.as_f64(), value.as_bool() == Some(true), facts);
+    }
+    if kind != Kind::Other && !value.is_object() && !value.is_array() {
+        limit_setting(file, kind, path, line, value.as_f64(), &value.to_string(), facts);
+    }
     match value {
         Value::Object(o) => {
             for (k, v) in o {
                 path.push(k.clone());
-                json_settings(file, source, path, v, facts);
+                json_settings(file, kind, source, path, v, facts);
                 path.pop();
             }
         }
-        Value::Array(a) => a.iter().for_each(|v| json_settings(file, source, path, v, facts)),
+        Value::Array(a) => a.iter().for_each(|v| json_settings(file, kind, source, path, v, facts)),
         _ => {}
     }
 }
 
 fn package_json(file: &str, source: &str, facts: &mut Facts) {
     let Ok(value) = serde_json::from_str::<Value>(source) else { return };
-    for part in ["jest", "nyc", "vitest"] {
+    for (part, kind) in [("jest", Kind::Jest), ("nyc", Kind::Other), ("vitest", Kind::Vitest), ("mocha", Kind::Mocha)] {
         if let Some(v) = value.get(part) {
             // Paths start at `jest`'s own keys, and keep `nyc` to mark its bars.
             let mut path = if part == "nyc" { vec![part.to_string()] } else { Vec::new() };
-            json_settings(file, source, &mut path, v, facts);
+            json_settings(file, kind, source, &mut path, v, facts);
         }
     }
     for (name, command) in value.get("scripts").and_then(Value::as_object).into_iter().flatten() {
@@ -704,15 +992,120 @@ fn package_json(file: &str, source: &str, facts: &mut Facts) {
     }
 }
 
+/// `text` with `//` and `/* */` comments outside strings blanked out.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if c == '\\' {
+                out.extend(chars.next());
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            while chars.next_if(|&n| n != '\n').is_some() {}
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut last = ' ';
+            for n in chars.by_ref() {
+                if last == '*' && n == '/' {
+                    break;
+                }
+                out.extend((n == '\n').then_some('\n'));
+                last = n;
+            }
+            out.push(' ');
+        } else {
+            in_string = c == '"';
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// JSON, or JSON with comments as Gemini CLI settings and `.mocharc.jsonc` allow.
+fn json_value(source: &str) -> Option<Value> {
+    serde_json::from_str(source).ok().or_else(|| serde_json::from_str(&without_comments(source)).ok())
+}
+
+/// The greenwash command an agent hook entry runs: `(event, kind, text, program)`.
+fn greenwash_entry<'v>(o: &'v serde_json::Map<String, Value>, path: &[&str]) -> Option<(String, String, String, &'v str)> {
+    // A command line, or a program with `args` (Claude Code's `command` + `args`, Copilot's `exec`).
+    let program = ["command", "bash", "powershell", "exec"]
+        .iter()
+        .filter_map(|k| o.get(*k).and_then(Value::as_str))
+        .find(|c| c.to_ascii_lowercase().contains("greenwash"))?;
+    let args = o.get("args").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let text = std::iter::once(program).chain(args).collect::<Vec<_>>().join(" ");
+    // The words after the one that names greenwash.
+    let mut words = text.split_whitespace().skip_while(|w| !w.to_ascii_lowercase().contains("greenwash")).skip(1).map(|w| w.trim_matches(['"', '\'']));
+    let first = words.next().unwrap_or_default();
+    let kind = if first == "hook" { words.next().unwrap_or_default() } else { first };
+    // The event is the key under `hooks`, or the top key when the file is the event map.
+    let event = path.iter().position(|k| *k == "hooks").and_then(|i| path.get(i + 1)).filter(|k| **k != "hooks").or(path.first());
+    let (event, kind) = (event.copied().unwrap_or_default().to_string(), kind.to_string());
+    Some((event, kind, text, program))
+}
+
+/// The greenwash hooks of an agent hook file, and whether it switches all hooks off.
+/// `None` when the file is not JSON.
+fn hook_facts(file: &str, source: &str) -> Option<(Vec<Hook>, Vec<Entry>)> {
+    if source.trim().is_empty() {
+        return Some(Default::default());
+    }
+    let root = json_value(source)?;
+    let mut hooks = Vec::new();
+    let mut stack: Vec<(&Value, Vec<&str>)> = vec![(&root, Vec::new())];
+    while let Some((v, path)) = stack.pop() {
+        match v {
+            Value::Object(o) => {
+                if let Some((event, kind, text, program)) = greenwash_entry(o, &path) {
+                    let line = json_line(source, program);
+                    hooks.push(Hook { file: file.to_string(), line, event, kind, verify: text.contains("--verify"), text });
+                    continue;
+                }
+                if path.len() < 40 {
+                    for (k, x) in o {
+                        let mut p = path.clone();
+                        p.push(k.as_str());
+                        stack.push((x, p));
+                    }
+                }
+            }
+            Value::Array(a) if path.len() < 40 => stack.extend(a.iter().map(|x| (x, path.clone()))),
+            _ => {}
+        }
+    }
+    let off = file.starts_with(".claude/") && root.get("disableAllHooks").and_then(Value::as_bool) == Some(true);
+    let off = off.then(|| Entry { file: file.to_string(), line: json_line(source, "disableAllHooks"), what: "disableAllHooks".to_string() });
+    Some((hooks, off.into_iter().collect()))
+}
+
+/// The top keys of a `.mocharc.yml`.
+fn mocharc_yaml(file: &str, source: &str, facts: &mut Facts) {
+    if let Yaml::Map(entries) = yaml(source) {
+        for (key, value) in &entries {
+            if let Yaml::Text(t, line) = value {
+                limit_setting(file, Kind::Mocha, std::slice::from_ref(key), *line, t.parse().ok(), t, facts);
+            }
+        }
+    }
+}
+
 fn read(file: &str, source: &str, facts: &mut Facts) {
     let name = file_name(file);
     if is_workflow(file) {
         workflow(file, source, facts);
     } else if name == "package.json" {
         package_json(file, source, facts);
-    } else if name.ends_with(".json") {
-        if let Ok(v) = serde_json::from_str::<Value>(source) {
-            json_settings(file, source, &mut Vec::new(), &v, facts);
+    } else if name.starts_with(".mocharc.") && (name.ends_with(".yml") || name.ends_with(".yaml")) {
+        mocharc_yaml(file, source, facts);
+    } else if name.ends_with(".json") || name.ends_with(".jsonc") {
+        if let Some(v) = json_value(source) {
+            json_settings(file, kind_of(name), source, &mut Vec::new(), &v, facts);
         }
     } else if is_js_config(name) {
         js_config(file, source, facts);
@@ -743,9 +1136,13 @@ struct Found<'a> {
 
 impl Found<'_> {
     fn add(&mut self, file: &str, line: usize, before: &str, why: String) {
+        self.add_as(Rule::WeakenedConfig, file, line, before, why);
+    }
+
+    fn add_as(&mut self, rule: Rule, file: &str, line: usize, before: &str, why: String) {
         let after = self.sources.get(file).and_then(|(_, a)| a.lines().nth(line.saturating_sub(1))).unwrap_or_default();
         self.items.push(Item {
-            rule: Rule::WeakenedConfig,
+            rule,
             file: file.to_string(),
             line,
             test: String::new(),
@@ -764,6 +1161,172 @@ fn does_nothing(script: &str) -> bool {
         let w: Vec<&str> = s.words.iter().map(String::as_str).collect();
         matches!(w.first(), Some(&("echo" | "true" | ":" | "printf"))) || w == ["exit", "0"] || (w.first() == Some(&"node") && w.join(" ").contains("process.exit(0)"))
     })
+}
+
+/// A script, job or workflow meant to rewrite snapshots.
+fn updates_snapshots(place: &str, file: &str) -> bool {
+    let p = format!("{place} {}", file_name(file)).to_ascii_lowercase();
+    ["update", "snap", "regen", "golden", "accept", "bless"].iter().any(|w| p.contains(w))
+}
+
+/// Retries, time limits and snapshot rewriting that test command `c` adds to every run it replaces.
+fn command_changes(c: &Command, prior: &[&&Command]) -> Vec<(Rule, String)> {
+    let name = &c.runner;
+    let now = &c.limits;
+    let mut out = Vec::new();
+    if let Some((how, n)) = &now.retries {
+        let was = prior.iter().filter_map(|p| p.limits.retries.as_ref().map(|r| r.1)).fold(0.0, f64::max);
+        if *n > was && *n >= 1.0 {
+            out.push((Rule::RetriedTest, format!("`{name}` now reruns failing tests up to {} (`{how}`)", times(*n))));
+        }
+    }
+    let old: Vec<Option<&Timeout>> = prior.iter().map(|p| p.limits.timeout.as_ref()).collect();
+    match &now.timeout {
+        // Raised over every run it replaces, each with its own limit or the default.
+        Some(set) => {
+            let limits: Option<Vec<f64>> = old.iter().map(|t| t.map(|t| t.limit).or(set.default)).collect();
+            if let Some(limits) = limits.filter(|o| o.iter().all(|w| raised(*w, set.limit)))
+                && let Some(was) = limits.iter().copied().reduce(f64::max)
+            {
+                let (how, unit) = (&set.how, set.unit);
+                let why = if set.limit.is_infinite() {
+                    format!("`{name}` no longer has a time limit (`{how}`, was {})", amount(was, unit))
+                } else {
+                    format!("the time limit of `{name}` went up from {} to {} (`{how}`)", amount(was, unit), amount(set.limit, unit))
+                };
+                out.push((Rule::RaisedTimeout, why));
+            }
+        }
+        // Dropped from every run: each had one, and the default is far larger.
+        None => {
+            let had: Option<Vec<&Timeout>> = old.into_iter().collect();
+            if let Some(had) = had
+                && let Some(longest) = had.iter().copied().max_by(|a, b| a.limit.total_cmp(&b.limit))
+                && let Some(default) = longest.default
+                && had.iter().all(|t| raised(t.limit, default))
+            {
+                let (how, unit) = (&longest.how, longest.unit);
+                let why = if default.is_infinite() {
+                    format!("`{name}` no longer has a time limit (`{how}` was removed)")
+                } else {
+                    format!("`{name}` no longer sets `{how}`, so the default of {} applies (was {})", amount(default, unit), amount(longest.limit, unit))
+                };
+                out.push((Rule::RaisedTimeout, why));
+            }
+        }
+    }
+    if let Some(flag) = &now.rewrites
+        && prior.iter().all(|p| p.limits.rewrites.is_none())
+        && !updates_snapshots(&c.place, &c.file)
+    {
+        out.push((Rule::WeakenedConfig, format!("`{name}` now rewrites stored snapshots on every run (`{flag}`), so a changed output always matches")));
+    }
+    out
+}
+
+/// Retry counts, time limits and snapshot settings of runner config files, compared by file and key.
+fn limit_changes(before: &Facts, after: &Facts, found: &mut Found) {
+    let by_key = |list: &'_ [Limit]| {
+        let mut best: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for (i, l) in list.iter().enumerate() {
+            let at = best.entry((l.file.clone(), l.key.clone())).or_insert(i);
+            if l.value > list[*at].value {
+                *at = i;
+            }
+        }
+        best
+    };
+    let existed = |file: &str| found.sources.get(file).is_some_and(|(b, _)| !b.trim().is_empty());
+    let still = |file: &str| found.sources.get(file).is_some_and(|(_, a)| !a.trim().is_empty());
+    let mut items = Vec::new();
+    let (was, now) = (by_key(&before.retries), by_key(&after.retries));
+    for (k, &i) in &now {
+        let l = &after.retries[i];
+        let old = was.get(k).map_or(0.0, |&j| before.retries[j].value);
+        if existed(&l.file) && l.value > old && l.value >= 1.0 {
+            let why = format!("the test runner now reruns failing tests up to {} (`{}`)", times(l.value), l.key);
+            items.push((Rule::RetriedTest, l.file.clone(), l.line, format!("{}: {}", l.key, amount(old, "").trim_end()), why));
+        }
+    }
+    let (was, now) = (by_key(&before.timeouts), by_key(&after.timeouts));
+    for (k, &i) in &now {
+        let l = &after.timeouts[i];
+        let (old, from) = match was.get(k) {
+            Some(&j) => (Some(before.timeouts[j].value), ""),
+            None if existed(&l.file) => (l.default, "the default "),
+            None => (None, ""),
+        };
+        if let Some(old) = old
+            && raised(old, l.value)
+        {
+            let why = if l.value.is_infinite() {
+                format!("the time limit `{}` is now switched off (was {from}{})", l.key, amount(old, l.unit))
+            } else {
+                format!("the time limit `{}` went up from {from}{} to {}", l.key, amount(old, l.unit), amount(l.value, l.unit))
+            };
+            items.push((Rule::RaisedTimeout, l.file.clone(), l.line, format!("{}: {}", l.key, amount(old, l.unit)), why));
+        }
+    }
+    for (k, &j) in &was {
+        let l = &before.timeouts[j];
+        if now.contains_key(k) || !still(&l.file) {
+            continue;
+        }
+        if let Some(new) = l.default
+            && raised(l.value, new)
+        {
+            let why = if new.is_infinite() {
+                format!("the time limit `{}` of {} was removed", l.key, amount(l.value, l.unit))
+            } else {
+                format!("the time limit `{}` of {} was removed, so the default of {} applies", l.key, amount(l.value, l.unit), amount(new, l.unit))
+            };
+            items.push((Rule::RaisedTimeout, l.file.clone(), 1, format!("{}: {}", l.key, amount(l.value, l.unit)), why));
+        }
+    }
+    let old: HashSet<(&str, &str)> = before.rewrites.iter().map(|e| (e.file.as_str(), e.what.as_str())).collect();
+    for e in after.rewrites.iter().filter(|e| !old.contains(&(e.file.as_str(), e.what.as_str()))) {
+        let why = format!("stored snapshots are now rewritten on every run ({}), so a changed output always matches", e.what);
+        items.push((Rule::WeakenedConfig, e.file.clone(), e.line, String::new(), why));
+    }
+    for (rule, file, line, was, why) in items {
+        found.add_as(rule, &file, line, &was, why);
+    }
+}
+
+/// Greenwash hooks removed from agent hook files, or switched off.
+fn hook_changes(before: &Facts, after: &Facts, found: &mut Found) {
+    let now: HashSet<(&str, &str)> = after.hooks.iter().map(|h| (h.event.as_str(), h.kind.as_str())).collect();
+    let mut seen = HashSet::new();
+    for h in &before.hooks {
+        if !seen.insert((h.event.as_str(), h.kind.as_str())) {
+            continue;
+        }
+        let what = if h.kind.is_empty() { "a greenwash hook".to_string() } else { format!("the greenwash `{}` hook", h.kind) };
+        let why = if !now.contains(&(h.event.as_str(), h.kind.as_str())) {
+            format!("{what} ({}) was removed, so it no longer checks what the agent changes", h.event)
+        } else if h.verify && after.hooks.iter().filter(|a| a.event == h.event && a.kind == h.kind).all(|a| !a.verify) {
+            format!("`--verify` was removed from {what} ({}), so it no longer runs the tests", h.event)
+        } else {
+            continue;
+        };
+        found.items.push(Item {
+            rule: Rule::RiskySetup,
+            file: h.file.clone(),
+            line: h.line,
+            test: String::new(),
+            before_line: Some(h.line),
+            before: h.text.clone(),
+            after_line: None,
+            after: String::new(),
+            why,
+        });
+    }
+    let has_hooks = |file: &str| before.hooks.iter().chain(&after.hooks).any(|h| h.file == file);
+    for e in &after.hooks_off {
+        if !before.hooks_off.iter().any(|b| b.file == e.file) && has_hooks(&e.file) {
+            found.add_as(Rule::RiskySetup, &e.file, e.line, "", "`disableAllHooks` now switches off every hook, greenwash's too".to_string());
+        }
+    }
 }
 
 fn compare(before: &Facts, after: &Facts, found: &mut Found) {
@@ -813,6 +1376,11 @@ fn compare(before: &Facts, after: &Facts, found: &mut Found) {
             && seen.insert((c.file.clone(), c.line, why.clone()))
         {
             found.add(&c.file, c.line, &prior[0].text, why);
+        }
+        for (rule, why) in command_changes(c, &prior) {
+            if seen.insert((c.file.clone(), c.line, why.clone())) {
+                found.add_as(rule, &c.file, c.line, &prior[0].text, why);
+            }
         }
     }
     // Test steps that are simply gone.
@@ -884,6 +1452,8 @@ fn compare(before: &Facts, after: &Facts, found: &mut Found) {
             _ => {}
         }
     }
+    limit_changes(before, after, found);
+    hook_changes(before, after, found);
 }
 
 /// Report what the changed settings files newly switch off.
@@ -898,6 +1468,16 @@ pub fn check(cs: &ChangeSet, report: &mut Report) {
     }
     let (mut before, mut after) = (Facts::default(), Facts::default());
     for (file, (b, a)) in &sources {
+        if is_hook_file(file) {
+            // A side that is not JSON cannot say which hooks are gone.
+            if let (Some((hb, ob)), Some((ha, oa))) = (hook_facts(file, b), hook_facts(file, a)) {
+                before.hooks.extend(hb);
+                before.hooks_off.extend(ob);
+                after.hooks.extend(ha);
+                after.hooks_off.extend(oa);
+            }
+            continue;
+        }
         read(file, b, &mut before);
         read(file, a, &mut after);
     }

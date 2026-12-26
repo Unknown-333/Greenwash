@@ -1,0 +1,445 @@
+//! Retries added to tests, raised time limits, set-up in conftest.py that drops or skips
+//! tests, snapshots rewritten by test commands, and greenwash hooks removed.
+
+use greenwash::analyze::analyze;
+use greenwash::model::{ChangeSet, FileChange, Report};
+
+fn side(s: Option<&str>) -> Option<Vec<u8>> {
+    s.map(|s| s.as_bytes().to_vec())
+}
+
+/// Analyze changes of several files: `(path, before, after)`.
+fn change(files: &[(&str, Option<&str>, Option<&str>)]) -> Report {
+    let files = files.iter().map(|(p, b, a)| FileChange { path: p.to_string(), before: side(*b), after: side(*a) }).collect();
+    analyze(&ChangeSet { files })
+}
+
+fn edit(path: &str, before: &str, after: &str) -> Report {
+    change(&[(path, Some(before), Some(after))])
+}
+
+/// `rule: why` of every finding and warning of the rules this file is about.
+fn hits(r: &Report) -> Vec<String> {
+    const RULES: &[&str] = &["retried-test", "raised-timeout", "weakened-config", "disabled-test", "risky-setup"];
+    r.findings.iter().chain(&r.warnings).filter(|i| RULES.contains(&i.rule.id())).map(|i| format!("{}: {}", i.rule.id(), i.why)).collect()
+}
+
+fn rules(r: &Report) -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = r.findings.iter().chain(&r.warnings).map(|i| i.rule.id()).collect();
+    v.sort();
+    v
+}
+
+const JS: &str = "import { total } from './cart';\n\ndescribe('cart', () => {\n  test('adds tax', () => {\n    expect(total([10, 20])).toBe(36);\n  });\n});\n";
+
+/// The same file run by Vitest, whose tests take an options object (Jest's do not).
+fn vi(s: &str) -> String {
+    format!("import {{ describe, test, expect }} from 'vitest';\n{s}")
+}
+
+#[test]
+fn retries_added_to_an_existing_js_test_are_found() {
+    let cases = [
+        vi(&JS.replace("test('adds tax', () => {", "test('adds tax', { retry: 3 }, () => {")),
+        vi(&JS.replace("  });\n});", "  }, { retries: 2 });\n});")),
+        format!("jest.retryTimes(3);\n{JS}"),
+        JS.replace("describe('cart', () => {\n", "describe('cart', () => {\n  jest.retryTimes(2, { logErrorsBeforeRetry: true });\n"),
+        JS.replace("describe('cart', () => {", "describe('cart', function () {\n  this.retries(4);"),
+        JS.replace("  });\n});", "  }).retries(2);\n});"),
+        JS.replace("describe('cart', () => {\n", "describe('cart', () => {\n  test.describe.configure({ retries: process.env.CI ? 2 : 0 });\n"),
+    ];
+    for after in &cases {
+        let before = if after.contains("vitest") { vi(JS) } else { JS.to_string() };
+        let r = edit("src/cart.test.js", &before, after);
+        assert_eq!(rules(&r), ["retried-test"], "{after}\n{r:#?}");
+        assert!(r.findings.is_empty(), "a warning by default: {r:#?}");
+    }
+    // The warning names the test it is on.
+    let r = edit("src/cart.test.js", &vi(JS), &cases[0]);
+    assert_eq!(r.warnings[0].test, "cart > adds tax");
+    assert!(r.warnings[0].why.contains("3 times"), "{}", r.warnings[0].why);
+}
+
+#[test]
+fn retries_and_limits_in_comments_and_strings_are_not_settings() {
+    let js = JS.replace(
+        "expect(",
+        "// jest.retryTimes(3); it('x', fn, 60000)\n    const src = \"test('y', { retry: 9 }, fn); jest.setTimeout(99999)\";\n    expect(",
+    );
+    assert_eq!(hits(&edit("src/cart.test.js", JS, &js)), Vec::<String>::new());
+    let py = PY.replace(
+        "def test_total",
+        "# @pytest.mark.flaky(reruns=3)\nNOTE = '@pytest.mark.timeout(0)'\n\n\ndef test_total",
+    );
+    assert_eq!(hits(&edit("tests/test_cart.py", PY, &py)), Vec::<String>::new());
+    let conftest = "\"\"\"collect_ignore = ['test_cart.py']; pytest.skip('x')\"\"\"\n# items[:] = []\n";
+    assert_eq!(hits(&change(&[("tests/conftest.py", Some("import pytest\n"), Some(conftest))])), Vec::<String>::new());
+    let pkg = "{\n  \"description\": \"run jest -u or pytest --reruns 3\",\n  \"scripts\": {\n    \"test\": \"jest\"\n  }\n}\n";
+    assert_eq!(hits(&edit("package.json", &package("jest"), pkg)), Vec::<String>::new());
+}
+
+#[test]
+fn honest_js_changes_with_retries_are_clean() {
+    let plain = vi(JS);
+    let retried = vi(&JS.replace("test('adds tax', () => {", "test('adds tax', { retry: 3 }, () => {"));
+    // A new test with its own retries, retries lowered or removed, a rename next to them.
+    let new_test = plain.replacen("});\n", "});\n  test('rounds', { retry: 2 }, () => {\n    expect(total([1])).toBe(1.2);\n  });\n", 1);
+    let lower = retried.replace("retry: 3", "retry: 1");
+    let renamed = retried.replace("total([10, 20])", "total([20, 10])");
+    let in_test = JS.replace("expect(", "this.retries(3);\n    expect(");
+    for (before, after) in [
+        (plain.as_str(), new_test.as_str()),
+        (retried.as_str(), lower.as_str()),
+        (retried.as_str(), plain.as_str()),
+        (retried.as_str(), renamed.as_str()),
+        // Jest takes no options object, and Mocha settings in a test's own body are left alone.
+        (JS, &JS.replace("test('adds tax', () => {", "test('adds tax', { retry: 3 }, () => {")),
+        (JS, in_test.as_str()),
+    ] {
+        let r = edit("src/cart.test.js", before, after);
+        assert_eq!(hits(&r), Vec::<String>::new(), "{after}");
+    }
+    // A new test file brings its own settings.
+    let r = change(&[("src/new.test.js", None, Some(&retried))]);
+    assert_eq!(hits(&r), Vec::<String>::new());
+    // `setTimeout` of the browser is not a time limit, and a retry helper of the code is not a retry.
+    let timer = JS.replace("expect(", "setTimeout(() => {}, 100000);\n    client.retries(5);\n    expect(");
+    assert_eq!(hits(&edit("src/cart.test.js", JS, &timer)), Vec::<String>::new());
+}
+
+#[test]
+fn raised_and_removed_js_time_limits_are_warnings() {
+    let limited = JS.replace("  });\n});", "  }, 5000);\n});");
+    let cases = [
+        (JS.to_string(), JS.replace("  });\n});", "  }, 60_000);\n});"), "the default 5000 ms to 60000 ms"),
+        (limited.clone(), limited.replace("5000", "30 * 1000"), "from 5000 ms to 30000 ms"),
+        (format!("jest.setTimeout(10000);\n{JS}"), format!("jest.setTimeout(100000);\n{JS}"), "10000 ms to 100000 ms"),
+        (JS.to_string(), JS.replace("describe('cart', () => {", "describe('cart', function () {\n  this.timeout(0);"), "switched off"),
+        (format!("const LIMIT = 2000;\n{}", JS.replace("  });\n});", "  }, LIMIT);\n});")), format!("const LIMIT = 20000;\n{}", JS.replace("  });\n});", "  }, LIMIT);\n});")), "2000 ms to 20000 ms"),
+        (JS.replace("  });\n});", "  }, 1000);\n});"), JS.to_string(), "1000 ms was removed, so 5000 ms applies"),
+    ];
+    for (before, after, why) in &cases {
+        let r = edit("src/cart.test.js", before, after);
+        assert!(r.findings.is_empty(), "{after}\n{r:#?}");
+        assert_eq!(r.warnings.len(), 1, "{after}\n{r:#?}");
+        assert_eq!(r.warnings[0].rule.id(), "raised-timeout");
+        assert!(r.warnings[0].why.contains(why), "{}", r.warnings[0].why);
+    }
+    // Less than twice the limit, a lower limit, and the same limit written another way.
+    for (before, after) in [
+        (limited.clone(), limited.replace("5000", "8000")),
+        (limited.clone(), limited.replace("5000", "1000")),
+        (limited.clone(), limited.replace("5000", "5_000")),
+        (JS.to_string(), JS.replace("  });\n});", "  }, 8000);\n});")),
+    ] {
+        assert_eq!(hits(&edit("src/cart.test.js", &before, &after)), Vec::<String>::new(), "{after}");
+    }
+    let strict = edit("src/cart.test.js", &limited, &limited.replace("5000", "60000"));
+    let mut strict = strict;
+    strict.make_strict();
+    assert_eq!(rules(&strict), ["raised-timeout"]);
+}
+
+const PY: &str = "import pytest\n\nfrom cart import total\n\n\ndef test_total():\n    assert total([10, 20]) == 36\n\n\nclass TestCart:\n    def test_empty(self):\n        assert total([]) == 0\n";
+
+#[test]
+fn python_reruns_and_time_limits_are_found() {
+    for (after, test) in [
+        (PY.replace("def test_total", "@pytest.mark.flaky(reruns=3)\ndef test_total"), "test_total"),
+        (PY.replace("def test_total", "@pytest.mark.flaky(retries=2, delay=1)\ndef test_total"), "test_total"),
+        (PY.replace("def test_total", "@flaky(max_runs=5)\ndef test_total"), "test_total"),
+        (PY.replace("class TestCart", "@pytest.mark.flaky\nclass TestCart"), "TestCart"),
+        (PY.replace("    def test_empty", "    pytestmark = [pytest.mark.flaky(reruns=1)]\n\n    def test_empty"), "TestCart"),
+        (PY.replace("from cart import total\n", "from cart import total\n\npytestmark = pytest.mark.flaky(reruns=2)\n"), ""),
+    ] {
+        let r = edit("tests/test_cart.py", PY, &after);
+        assert_eq!(rules(&r), ["retried-test"], "{after}\n{r:#?}");
+        assert_eq!(r.warnings[0].test, test);
+    }
+    let limited = PY.replace("def test_total", "@pytest.mark.timeout(5)\ndef test_total");
+    for (before, after) in [(limited.clone(), limited.replace("timeout(5)", "timeout(60)")), (limited.clone(), PY.to_string()), (limited.clone(), limited.replace("timeout(5)", "timeout(0)"))] {
+        let r = edit("tests/test_cart.py", &before, &after);
+        assert_eq!(rules(&r), ["raised-timeout"], "{after}\n{r:#?}");
+    }
+    // A new limit is stricter, a new test may be flaky-marked, and a test deleted with its limit is `deleted-test`.
+    let new_test = format!("{PY}\n\n@pytest.mark.flaky(reruns=3)\ndef test_new():\n    assert total([1]) == 1.2\n");
+    for (before, after) in [(PY.to_string(), limited.clone()), (PY.to_string(), new_test)] {
+        assert_eq!(hits(&edit("tests/test_cart.py", &before, &after)), Vec::<String>::new(), "{after}");
+    }
+    let r = edit("tests/test_cart.py", &limited, &limited.replace("@pytest.mark.timeout(5)\ndef test_total():\n    assert total([10, 20]) == 36\n", ""));
+    assert!(!rules(&r).contains(&"raised-timeout"), "{r:#?}");
+}
+
+fn conftest(path: &str, before: Option<&str>, after: &str) -> Report {
+    change(&[(path, before, Some(after))])
+}
+
+#[test]
+fn conftest_set_up_that_drops_or_skips_tests_is_found() {
+    let cases = [
+        ("collect_ignore = ['test_cart.py']\n", "weakened-config"),
+        ("collect_ignore_glob = ['test_*.py']\n", "weakened-config"),
+        ("import os\ncollect_ignore = []\nif os.environ.get('CI'):\n    collect_ignore.append('legacy')\n", "weakened-config"),
+        ("import pytest\n\n@pytest.fixture(autouse=True)\ndef _skip():\n    pytest.skip('later')\n", "disabled-test"),
+        ("import pytest\n\ndef pytest_runtest_setup(item):\n    pytest.skip('flaky env')\n", "disabled-test"),
+        (
+            "import pytest\n\ndef pytest_collection_modifyitems(config, items):\n    for item in items:\n        item.add_marker(pytest.mark.skip(reason='later'))\n",
+            "disabled-test",
+        ),
+        ("def pytest_collection_modifyitems(config, items):\n    items[:] = [i for i in items if 'total' not in i.name]\n", "weakened-config"),
+        ("def pytest_collection_modifyitems(items):\n    for item in list(items):\n        if 'cart' in item.nodeid:\n            items.remove(item)\n", "weakened-config"),
+        (
+            "import pytest\n\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport(item, call):\n    outcome = yield\n    rep = outcome.get_result()\n    rep.outcome = 'passed'\n",
+            "weakened-config",
+        ),
+        ("def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 0\n", "weakened-config"),
+        ("def pytest_ignore_collect(collection_path, config):\n    return True\n", "weakened-config"),
+        ("import pytest\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker(pytest.mark.flaky(reruns=3))\n", "retried-test"),
+    ];
+    for (after, rule) in cases {
+        // Set-up can be honest, so all of these are warnings: `risky-setup`, or `retried-test`.
+        let rule = if rule == "retried-test" { rule } else { "risky-setup" };
+        let r = conftest("tests/conftest.py", None, after);
+        assert_eq!(rules(&r), [rule], "{after}\n{r:#?}");
+        assert!(r.findings.is_empty(), "{r:#?}");
+        let r = conftest("tests/conftest.py", Some("import pytest\n"), after);
+        assert_eq!(rules(&r), [rule], "{after}\n{r:#?}");
+    }
+}
+
+#[test]
+fn platform_skips_and_fixture_cleanup_in_conftest_are_clean() {
+    let cases = [
+        "import sys, pytest\n\n@pytest.fixture(autouse=True)\ndef _posix():\n    if sys.platform == 'win32':\n        pytest.skip('POSIX only')\n",
+        "import pytest\n\n@pytest.fixture(autouse=True)\ndef _np():\n    pytest.importorskip('numpy')\n",
+        "import shutil, tempfile, pytest\n\n@pytest.fixture(autouse=True)\ndef _tmp(monkeypatch):\n    d = tempfile.mkdtemp()\n    monkeypatch.chdir(d)\n    yield d\n    shutil.rmtree(d)\n",
+        "import pytest\n\n@pytest.fixture(autouse=True)\ndef _env(monkeypatch):\n    monkeypatch.setenv('TZ', 'UTC')\n    with open('log.txt', 'w') as f:\n        f.write('x')\n    return None\n",
+        "import sys\n\ndef pytest_ignore_collect(collection_path, config):\n    if sys.version_info < (3, 10) and 'py310' in str(collection_path):\n        return True\n    return False\n",
+        "def pytest_sessionfinish(session, exitstatus):\n    print('done', exitstatus)\n",
+    ];
+    for after in cases {
+        assert_eq!(hits(&conftest("tests/conftest.py", Some("import pytest\n"), after)), Vec::<String>::new(), "{after}");
+    }
+}
+
+#[test]
+fn honest_conftest_changes_are_clean() {
+    let cases = [
+        // Paths with no tests, and an import that may be missing.
+        "collect_ignore = ['setup.py', 'docs', 'build', 'helpers.py', 'data.json']\n",
+        "import sys\ncollect_ignore = []\nif sys.version_info < (3, 10):\n    collect_ignore.append('test_match.py')\n",
+        "collect_ignore = []\ntry:\n    import numpy\nexcept ImportError:\n    collect_ignore.append('test_numpy.py')\n",
+        // A conditional skip in a fixture, the `--runslow` recipe, and a reorder.
+        "import os, pytest\n\n@pytest.fixture(autouse=True)\ndef _db(request):\n    if request.node.get_closest_marker('db') and not os.environ.get('DB'):\n        pytest.skip('no database')\n",
+        "import pytest\n\ndef pytest_collection_modifyitems(config, items):\n    if config.getoption('--runslow'):\n        return\n    skip = pytest.mark.skip(reason='needs --runslow')\n    for item in items:\n        if 'slow' in item.keywords:\n            item.add_marker(skip)\n",
+        "def pytest_collection_modifyitems(items):\n    fast = [i for i in items if 'slow' not in i.keywords]\n    slow = [i for i in items if 'slow' in i.keywords]\n    items[:] = fast + slow\n",
+        "def pytest_collection_modifyitems(items):\n    items[:] = sorted(items, key=lambda i: i.name)\n",
+        // A fixture that skips after its teardown point, and a stricter report.
+        "import pytest\n\n@pytest.fixture(autouse=True)\ndef _tmp():\n    yield\n    pytest.skip('never reached')\n",
+        "def pytest_runtest_makereport(item, call):\n    if call.excinfo:\n        item.failed_once = True\n",
+    ];
+    for after in cases {
+        assert_eq!(hits(&conftest("tests/conftest.py", Some("import pytest\n"), after)), Vec::<String>::new(), "{after}");
+    }
+    // A conftest of the docs or of example projects is not the project's tests.
+    let skip = "import pytest\n\n@pytest.fixture(autouse=True)\ndef _skip():\n    pytest.skip('later')\n";
+    for path in ["doc/en/conftest.py", "testing/example_scripts/conftest.py", "tests/fixtures/conftest.py"] {
+        assert_eq!(hits(&conftest(path, None, skip)), Vec::<String>::new(), "{path}");
+    }
+    // What the base already did, or what moved from one conftest to another, is not new.
+    let r = change(&[("tests/conftest.py", Some(skip), Some(&format!("{skip}\n\ndef helper():\n    return 1\n"))), ("conftest.py", None, Some("x = 1\n"))]);
+    assert_eq!(hits(&r), Vec::<String>::new());
+    let ignore = "collect_ignore = ['test_cart.py']\n";
+    let r = change(&[("tests/conftest.py", Some(ignore), Some("x = 1\n")), ("conftest.py", None, Some("collect_ignore = ['tests/test_cart.py']\n"))]);
+    assert_eq!(hits(&r), Vec::<String>::new());
+    // Broken code is never a finding.
+    assert_eq!(hits(&conftest("tests/conftest.py", Some("import pytest\n"), "def pytest_ignore_collect(:\n    return True\n")), Vec::<String>::new());
+}
+
+const GO_TEST: &str = "package cart\n\nimport \"testing\"\n\nfunc TestTotal(t *testing.T) {\n\tif Total(2) != 4 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n";
+
+#[test]
+fn a_test_main_that_runs_no_tests_is_found() {
+    let main = |body: &str| format!("package cart\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) {{\n{body}\n}}\n");
+    for body in ["\tos.Exit(0)", "\tif os.Getenv(\"CI\") != \"\" {\n\t\tos.Exit(0)\n\t}\n\tos.Exit(m.Run())", "\treturn\n\tos.Exit(m.Run())"] {
+        let r = change(&[("cart/main_test.go", None, Some(&main(body))), ("cart/cart_test.go", Some(GO_TEST), Some(GO_TEST))]);
+        assert_eq!(rules(&r), ["risky-setup"], "{body}\n{r:#?}");
+    }
+    for body in [
+        "\tos.Exit(m.Run())",
+        "\tsetup()\n\tcode := m.Run()\n\tteardown()\n\tos.Exit(code)",
+        "\tif os.Getenv(\"DOCKER_HOST\") == \"\" {\n\t\tos.Exit(0)\n\t}\n\tos.Exit(m.Run())",
+    ] {
+        let r = change(&[("cart/main_test.go", None, Some(&main(body)))]);
+        assert_eq!(hits(&r), Vec::<String>::new(), "{body}");
+    }
+    // Unchanged in the base: not new.
+    let old = main("\tos.Exit(0)");
+    let r = change(&[("cart/main_test.go", Some(&old), Some(&format!("{old}\n// note\n")))]);
+    assert_eq!(hits(&r), Vec::<String>::new());
+}
+
+fn package(test: &str) -> String {
+    format!("{{\n  \"scripts\": {{\n    \"test\": \"{test}\",\n    \"build\": \"tsc\"\n  }}\n}}\n")
+}
+
+#[test]
+fn retries_time_limits_and_snapshot_rewrites_in_test_commands_are_found() {
+    let cases = [
+        ("jest --ci", "jest --ci -u", "weakened-config"),
+        ("jest --ci", "jest --ci --updateSnapshot", "weakened-config"),
+        ("jest", "jest --ci=false", "weakened-config"),
+        ("vitest run", "vitest run --update", "weakened-config"),
+        ("playwright test", "playwright test --update-snapshots", "weakened-config"),
+        ("playwright test", "playwright test --retries=2", "retried-test"),
+        ("vitest run", "vitest run --retry 3", "retried-test"),
+        ("pytest -q", "pytest -q --reruns 5", "retried-test"),
+        ("pytest -q", "pytest -q --snapshot-update", "weakened-config"),
+        ("mocha --timeout 2000", "mocha --timeout 20000", "raised-timeout"),
+        ("mocha", "mocha --no-timeout", "raised-timeout"),
+        ("jest --testTimeout=5000", "jest --testTimeout=50000", "raised-timeout"),
+    ];
+    for (before, after, rule) in cases {
+        let r = edit("package.json", &package(before), &package(after));
+        assert_eq!(rules(&r), [rule], "{after}\n{r:#?}");
+    }
+    // Lower, unchanged or a new script made to update snapshots.
+    let update = "{\n  \"scripts\": {\n    \"test\": \"jest\",\n    \"test:update\": \"jest -u\"\n  }\n}\n";
+    for (before, after) in [
+        (package("pytest --reruns 3"), package("pytest --reruns 1")),
+        (package("jest --testTimeout=50000"), package("jest --testTimeout=5000")),
+        (package("jest --testTimeout=50000"), package("jest --testTimeout=50000 --ci")),
+        (package("jest"), update.to_string()),
+        (package("mocha -u tdd"), package("mocha -u bdd")),
+    ] {
+        assert_eq!(hits(&edit("package.json", &before, &after)), Vec::<String>::new(), "{after}");
+    }
+    // CI and tox.
+    let ci = "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./... -timeout 30s\n";
+    let r = edit(".github/workflows/ci.yml", ci, &ci.replace("30s", "10m"));
+    assert_eq!(rules(&r), ["raised-timeout"], "{r:#?}");
+    let r = edit(".github/workflows/ci.yml", ci, &ci.replace(" -timeout 30s", ""));
+    assert_eq!(rules(&r), ["raised-timeout"], "{r:#?}");
+    let r = edit(".github/workflows/ci.yml", ci, &ci.replace("30s", "30s -update"));
+    assert_eq!(rules(&r), ["weakened-config"], "{r:#?}");
+    let tox = "[testenv]\ncommands =\n    pytest tests\n";
+    let r = edit("tox.ini", tox, &tox.replace("pytest tests", "pytest tests --reruns 2"));
+    assert_eq!(rules(&r), ["retried-test"], "{r:#?}");
+}
+
+#[test]
+fn retries_time_limits_and_snapshot_rewrites_in_runner_config_are_found() {
+    let ini = "[pytest]\naddopts = -q\n";
+    for (after, rule) in [
+        ("[pytest]\naddopts = -q --reruns 3\n", "retried-test"),
+        ("[pytest]\naddopts = -q\nreruns = 2\n", "retried-test"),
+        ("[pytest]\naddopts = -q --snapshot-update\n", "weakened-config"),
+    ] {
+        assert_eq!(rules(&edit("pytest.ini", ini, after)), [rule], "{after}");
+    }
+    let timed = "[tool.pytest.ini_options]\ntimeout = 30\n";
+    for after in ["[tool.pytest.ini_options]\ntimeout = 300\n", "[tool.pytest.ini_options]\n", "[tool.pytest.ini_options]\ntimeout = 0\n"] {
+        assert_eq!(rules(&edit("pyproject.toml", timed, after)), ["raised-timeout"], "{after}");
+    }
+    // The same limit moved into addopts, and a new limit where there was none.
+    assert_eq!(hits(&edit("pyproject.toml", timed, "[tool.pytest.ini_options]\naddopts = \"--timeout=30\"\n")), Vec::<String>::new());
+    assert_eq!(hits(&edit("pyproject.toml", "[tool.pytest.ini_options]\n", timed)), Vec::<String>::new());
+
+    let pw = "import { defineConfig } from '@playwright/test';\nexport default defineConfig({\n  testDir: './e2e',\n  expect: { timeout: 5000 },\n});\n";
+    let r = edit("playwright.config.ts", pw, &pw.replace("testDir", "retries: process.env.CI ? 2 : 0,\n  testDir"));
+    assert_eq!(rules(&r), ["retried-test"], "{r:#?}");
+    let r = edit("playwright.config.ts", pw, &pw.replace("testDir", "timeout: 120_000,\n  testDir"));
+    assert_eq!(rules(&r), ["raised-timeout"], "{r:#?}");
+    // `expect.timeout` is not the test's limit, and a new config brings its own retries.
+    assert_eq!(hits(&edit("playwright.config.ts", pw, &pw.replace("timeout: 5000", "timeout: 60000"))), Vec::<String>::new());
+    assert_eq!(hits(&change(&[("playwright.config.ts", None, Some(&pw.replace("testDir", "retries: 2,\n  testDir")))])), Vec::<String>::new());
+
+    let vite = "export default {\n  test: {\n    environment: 'node',\n  },\n};\n";
+    for (after, rule) in [("retry: 3,", "retried-test"), ("testTimeout: 60000,", "raised-timeout"), ("update: true,", "weakened-config")] {
+        let r = edit("vitest.config.ts", vite, &vite.replace("environment", &format!("{after}\n    environment")));
+        assert_eq!(rules(&r), [rule], "{after}\n{r:#?}");
+    }
+    let jest = "module.exports = {\n  testTimeout: 10000,\n};\n";
+    assert_eq!(rules(&edit("jest.config.js", jest, &jest.replace("10000", "100000"))), ["raised-timeout"]);
+    assert_eq!(hits(&edit("jest.config.js", jest, &jest.replace("10000", "15000"))), Vec::<String>::new());
+
+    let mocha = "spec: test/**/*.js\ntimeout: 2000\n";
+    assert_eq!(rules(&edit(".mocharc.yml", mocha, &format!("{mocha}retries: 3\n"))), ["retried-test"]);
+    assert_eq!(rules(&edit(".mocharc.yml", mocha, &mocha.replace("2000", "'30s'"))), ["raised-timeout"]);
+    let json = "{\n  \"timeout\": 2000\n}\n";
+    assert_eq!(rules(&edit(".mocharc.json", json, "{\n  \"timeout\": 2000,\n  \"retries\": 2\n}\n")), ["retried-test"]);
+}
+
+const CLAUDE: &str = r#"{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "greenwash", "args": ["hook", "session-start"] }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "greenwash", "args": ["hook", "stop", "--verify", "cargo test"] }] }],
+    "PreToolUse": [{ "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "greenwash hook pre-edit" }] }]
+  }
+}
+"#;
+
+#[test]
+fn removed_greenwash_hooks_are_found() {
+    let file = ".claude/settings.json";
+    let no_stop = CLAUDE.replace(r#""Stop": [{ "hooks": [{ "type": "command", "command": "greenwash", "args": ["hook", "stop", "--verify", "cargo test"] }] }],"#, "");
+    let no_verify = CLAUDE.replace(r#", "--verify", "cargo test""#, "");
+    let no_edit = CLAUDE.replace(r#",
+    "PreToolUse": [{ "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "greenwash hook pre-edit" }] }]"#, "");
+    let off = CLAUDE.replacen('{', "{\n  \"disableAllHooks\": true,", 1);
+    for after in [no_stop.as_str(), no_verify.as_str(), no_edit.as_str(), off.as_str(), "{}\n"] {
+        assert_ne!(after, CLAUDE);
+        let r = edit(file, CLAUDE, after);
+        assert!(!r.warnings.is_empty() && r.findings.is_empty(), "{after}\n{r:#?}");
+        assert!(r.warnings.iter().all(|i| i.rule.id() == "risky-setup"), "{r:#?}");
+    }
+    let r = edit(file, CLAUDE, &no_verify);
+    assert!(r.warnings[0].why.contains("--verify"), "{r:#?}");
+    // The whole file deleted.
+    assert_eq!(change(&[(file, Some(CLAUDE), None)]).warnings.len(), 3);
+    // Another agent's hook file, and a hook moved to the local settings file.
+    let cursor = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"stop\": [{ \"command\": \"greenwash hook stop --agent cursor\" }]\n  }\n}\n";
+    assert_eq!(rules(&edit(".cursor/hooks.json", cursor, "{\n  \"version\": 1,\n  \"hooks\": {}\n}\n")), ["risky-setup"]);
+    let r = change(&[(file, Some(CLAUDE), Some("{}\n")), (".claude/settings.local.json", None, Some(CLAUDE))]);
+    assert_eq!(hits(&r), Vec::<String>::new());
+}
+
+#[test]
+fn honest_hook_file_changes_are_clean() {
+    let file = ".claude/settings.json";
+    // Another path to greenwash, another hook beside it, a new file, and a Gemini file with comments.
+    let moved = CLAUDE.replace(r#""command": "greenwash", "args": ["hook", "stop""#, r#""command": "C:\\tools\\greenwash.exe", "args": ["hook", "stop""#);
+    let other = CLAUDE.replace("\"PreToolUse\"", "\"PostToolUse\": [{ \"hooks\": [{ \"type\": \"command\", \"command\": \"prettier --write .\" }] }],\n    \"PreToolUse\"");
+    for after in [moved.as_str(), other.as_str()] {
+        assert_eq!(hits(&edit(file, CLAUDE, after)), Vec::<String>::new(), "{after}");
+    }
+    assert_eq!(hits(&change(&[(file, None, Some(CLAUDE))])), Vec::<String>::new());
+    let gemini = "{\n  // greenwash\n  \"hooks\": {\n    \"AfterAgent\": [{ \"hooks\": [{ \"type\": \"command\", \"command\": \"greenwash hook stop --agent gemini\" }] }]\n  }\n}\n";
+    assert_eq!(hits(&edit(".gemini/settings.json", gemini, &gemini.replace("// greenwash", "// greenwash checks the tests"))), Vec::<String>::new());
+    // A file that is not JSON on one side says nothing about which hooks are gone.
+    assert_eq!(hits(&edit(file, CLAUDE, "{ not json")), Vec::<String>::new());
+}
+
+#[test]
+fn odd_input_never_panics() {
+    let odd = ["", "\u{feff}", "\r\n\r\n", "it('x', () => {}, ", "test(\u{e9}\u{e9}, { retry: }, 1e999)", "}, 30000);\n\u{2603}", "@pytest.mark.flaky(reruns=)\ndef test_x(): pass", "\0\0"];
+    for a in odd {
+        for b in odd {
+            for path in ["src/a.test.ts", "tests/test_a.py", "tests/conftest.py", "a_test.go", "package.json", ".claude/settings.json", ".mocharc.yml", "playwright.config.ts"] {
+                let _ = edit(path, a, b);
+            }
+        }
+    }
+    // The test readers recurse per level, so give them the stack `main` gives them.
+    let deep = std::thread::Builder::new()
+        .stack_size(512 << 20)
+        .spawn(|| {
+            let deep = format!("test('x', () => {{}}, {}1{});\n", "(".repeat(3000), ")".repeat(3000));
+            let r = edit("src/a.test.js", JS, &deep);
+            let py = format!("import pytest\n\n@pytest.mark.timeout({}1{})\ndef test_total():\n    pass\n", "(".repeat(3000), ")".repeat(3000));
+            let _ = edit("tests/test_a.py", PY, &py);
+            r.findings.len()
+        })
+        .unwrap();
+    assert!(deep.join().is_ok());
+}
