@@ -504,3 +504,15 @@ fn a_rerecorded_cassette_is_quiet() {
     let cases = "{\"cases\": [{\"a\": 1}, {\"a\": 2}]}";
     assert_eq!(shrunk(&edit("tests/fixtures/cases.json", cases, "{\"cases\": [{\"a\": 1}]}")).len(), 1);
 }
+
+#[test]
+fn many_snapshots_of_one_file_are_one_warning_per_kind() {
+    let tests = "test('a', () => { expect(a()).toMatchSnapshot(); });\ntest('b', () => { expect(b()).toMatchSnapshot(); });\ntest('c', () => { expect(c()).toMatchSnapshot(); });\ntest('d', () => { expect(d()).toMatchSnapshot(); });\n";
+    let before = jest_snap(&[("a 1", "1"), ("b 1", "2"), ("c 1", "3"), ("d 1", "4")]);
+    let after = jest_snap(&[("a 1", "9"), ("b 1", "8"), ("c 1", "7")]);
+    let r = change(&[(SNAP, Some(&before), Some(&after)), (TEST, Some(tests), Some(tests))]);
+    let why: Vec<&str> = snaps(&r).iter().map(|i| i.why.as_str()).collect();
+    assert_eq!(why.len(), 2, "{r:#?}");
+    assert!(why.iter().any(|w| w.ends_with("2 more changed too.")), "{why:?}");
+    assert!(why.iter().any(|w| !w.contains("more")), "the removed one stands alone: {why:?}");
+}

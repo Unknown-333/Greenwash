@@ -85,6 +85,7 @@ pub fn check(cs: &ChangeSet, report: &mut Report) {
         return;
     }
     let mut ctx = Ctx::new(cs);
+    let first_new = report.warnings.len();
     for fc in &cs.files {
         // A new file holds no stored snapshot and lost no cases.
         let (Some(before), after) = (&fc.before, &fc.after) else { continue };
@@ -99,6 +100,29 @@ pub fn check(cs: &ChangeSet, report: &mut Report) {
             test_data(&fc.path, before, after, report);
         }
     }
+    group(report, first_new);
+}
+
+/// One warning for the rewritten snapshots of a file and one for the removed ones: a
+/// regenerated file would otherwise bury everything else.
+fn group(report: &mut Report, first_new: usize) {
+    let mut kept: Vec<(Item, usize)> = Vec::new();
+    for item in report.warnings.split_off(first_new) {
+        let same = |k: &&mut (Item, usize)| {
+            k.0.rule == Rule::ChangedSnapshot && k.0.file == item.file && k.0.after_line.is_some() == item.after_line.is_some()
+        };
+        match kept.iter_mut().find(same) {
+            Some(k) if item.rule == Rule::ChangedSnapshot => k.1 += 1,
+            _ => kept.push((item, 0)),
+        }
+    }
+    report.warnings.extend(kept.into_iter().map(|(mut item, more)| {
+        if more > 0 {
+            let too = if item.after_line.is_some() { "changed" } else { "went" };
+            item.why.push_str(&format!(" In this file, {more} more {too} too."));
+        }
+        item
+    }));
 }
 
 // ---------------------------------------------------------------- the tests of a snapshot
