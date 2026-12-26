@@ -48,7 +48,32 @@ fn is_hook_file(path: &str) -> bool {
 /// Does this check read `path`?
 pub fn is_settings_file(path: &str) -> bool {
     let name = file_name(path);
-    NAMES.contains(&name) || is_js_config(name) || is_workflow(path) || is_hook_file(path)
+    NAMES.contains(&name) || is_js_config(name) || is_workflow(path) || is_hook_file(path) || is_nextest(path)
+}
+
+/// cargo-nextest's settings, `.config/nextest.toml` of a workspace.
+fn is_nextest(path: &str) -> bool {
+    path == ".config/nextest.toml" || path.ends_with("/.config/nextest.toml")
+}
+
+/// `retries` of each nextest profile and override: a number, or `{ count = 3, .. }`.
+fn nextest_settings(file: &str, source: &str, facts: &mut Facts) {
+    for (section, key, line, value) in entries(source) {
+        if !(section == "profile" || section.starts_with("profile.")) || key != "retries" {
+            continue;
+        }
+        let v = value.split('#').next().unwrap_or_default().trim();
+        let count = v.parse::<f64>().ok().or_else(|| {
+            let inner = v.strip_prefix('{')?.strip_suffix('}')?;
+            inner.split(',').find_map(|part| {
+                let (k, n) = part.split_once('=')?;
+                (k.trim() == "count").then(|| n.trim().parse::<f64>().ok()).flatten()
+            })
+        });
+        if let Some(value) = count {
+            facts.retries.push(Limit { file: file.to_string(), line, key: format!("{section}.retries"), value, default: None, unit: "" });
+        }
+    }
 }
 
 /// The runner a settings file is for, which decides what its retry and time limit keys mean.
@@ -290,6 +315,10 @@ fn runner(words: &[String]) -> Option<(String, &[String])> {
             }
         }
         "go" | "dotnet" | "nx" | "ng" | "react-scripts" | "playwright" => two(second == "test"),
+        // gotestsum runs `go test`; its own options come before `--`.
+        "gotestsum" => Some(("go test".to_string(), w.get(1..).unwrap_or_default())),
+        // `cargo insta test` runs `cargo test` and checks its snapshots.
+        "cargo" if second == "insta" => (w.get(2).map(String::as_str) == Some("test")).then(|| ("cargo test".to_string(), w.get(3..).unwrap_or_default())),
         "cargo" => two(matches!(second, "test" | "nextest")),
         "mvn" | "mvnw" => two(matches!(second, "test" | "verify")),
         "gradle" | "gradlew" => two(matches!(second, "test" | "check")),
@@ -433,17 +462,69 @@ fn command_limits(runner: &str, args: &[String]) -> Limits {
             out.timeout = Some(Timeout { how, limit, default, unit });
             continue;
         }
+        // inline-snapshot `--inline-snapshot=fix` rewrites the snapshots that fail.
+        let inline_fix = pytest && option == "--inline-snapshot" && {
+            let value = inline.clone().or_else(|| next.clone()).unwrap_or_default();
+            value.split(',').any(|v| v.trim() == "fix")
+        };
         let rewrites = (js
             && (matches!(option, "-u" | "--updateSnapshot" | "--update-snapshots" | "--no-ci")
                 || (option == "--ci" && inline.as_deref() == Some("false"))
                 || (option == "--update" && runner != "jest")))
             || (pytest && matches!(option, "--snapshot-update" | "--force-regen"))
-            || (runner == "go test" && matches!(option, "-update" | "--update"));
+            || inline_fix
+            || (runner == "go test" && matches!(option, "-update" | "--update"))
+            // `cargo insta test --accept`: cargo itself has no such option.
+            || (runner == "cargo test" && option == "--accept");
         if rewrites {
-            out.rewrites = Some(a.clone());
+            out.rewrites = Some(if inline_fix && inline.is_none() { format!("{a} {}", next.unwrap_or_default()) } else { a.clone() });
         }
     }
     out
+}
+
+/// `NAME=value` words a command line sets before its program: `INSTA_UPDATE=always cargo test`.
+fn env_prefix(words: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for w in words {
+        if matches!(w.as_str(), "env" | "cross-env" | "sudo" | "time" | "exec") {
+            continue;
+        }
+        match w.split_once('=') {
+            Some((k, v)) if k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                out.push((k.to_string(), v.to_string()));
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Snapshot rewriting and retries that environment variables ask a test command for:
+/// insta `INSTA_UPDATE=always` and `INSTA_FORCE_PASS`, expect-test `UPDATE_EXPECT=1`,
+/// golden-file flags such as `UPDATE_GOLDEN=1`, and nextest `NEXTEST_RETRIES`.
+fn env_limits(limits: &mut Limits, runner: &str, env: &[(String, String)]) {
+    for (k, v) in env {
+        let v = v.trim().trim_matches(['"', '\'']);
+        // A value worked out by CI (`${{ inputs.update }}`) is not known here.
+        let known = !v.contains("${{");
+        let on = known && !matches!(v.to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off" | "never");
+        let rewrites = match k.as_str() {
+            "INSTA_UPDATE" => matches!(v, "always" | "1"),
+            "INSTA_FORCE_PASS" | "UPDATE_EXPECT" | "UPDATE_GOLDEN" | "UPDATE_GOLDENS" | "GOLDEN_UPDATE" | "UPDATE_SNAPSHOTS" | "UPDATE_SNAPSHOT" | "SNAPSHOT_UPDATE" => on,
+            _ => false,
+        };
+        if rewrites && limits.rewrites.is_none() {
+            limits.rewrites = Some(format!("{k}={v}"));
+        }
+        if k == "NEXTEST_RETRIES"
+            && runner == "cargo nextest"
+            && let Ok(n) = v.parse::<f64>()
+            && n > limits.retries.as_ref().map_or(0.0, |r| r.1)
+        {
+            limits.retries = Some((format!("{k}={v}"), n));
+        }
+    }
 }
 
 /// Why a failure of command `i` no longer fails the script. `errexit` is set for CI
@@ -468,15 +549,49 @@ fn ignored(segments: &[Segment], i: usize, script: &str, errexit: bool) -> Optio
     (errexit && relaxed && !script.contains("$?")).then(|| "set +e".to_string())
 }
 
+/// Where a script runs: whether a failure stops it, and what CI sets around it.
+struct Run<'a> {
+    /// CI steps stop at the first failure unless told otherwise.
+    errexit: bool,
+    off: Option<&'a str>,
+    forced: Option<&'a str>,
+    /// Environment variables CI sets for the script.
+    env: &'a [(String, String)],
+    /// Reruns a CI action gives the script: `(setting as written, reruns)`.
+    retries: Option<(String, f64)>,
+}
+
+impl Run<'_> {
+    fn plain(errexit: bool) -> Run<'static> {
+        Run { errexit, off: None, forced: None, env: &[], retries: None }
+    }
+}
+
 /// Read the test commands of a script. `line` is the file line of its first line.
-#[allow(clippy::too_many_arguments)]
-fn commands(file: &str, place: &str, script: &str, line: usize, errexit: bool, off: Option<&str>, forced: Option<&str>, facts: &mut Facts) {
+fn commands(file: &str, place: &str, script: &str, line: usize, run: &Run, facts: &mut Facts) {
     let segments = shell(script);
     for (i, s) in segments.iter().enumerate() {
         // tox: a leading `-` ignores the exit code.
         let dash = s.words.first().is_some_and(|w| w == "-");
         let words = if dash { &s.words[1..] } else { &s.words[..] };
         let Some((runner, args)) = runner(words) else { continue };
+        let mut limits = command_limits(&runner, args);
+        let env: Vec<(String, String)> = run.env.iter().cloned().chain(env_prefix(words)).collect();
+        env_limits(&mut limits, &runner, &env);
+        if let Some((how, n)) = &run.retries
+            && *n > limits.retries.as_ref().map_or(0.0, |r| r.1)
+        {
+            limits.retries = Some((how.clone(), *n));
+        }
+        // `npm test || npm test`: the same command again after a failure is a rerun.
+        let again = |j: usize| j > 0 && segments.get(j - 1).is_some_and(|p| p.op == "||" && p.words == s.words);
+        if !again(i) {
+            let reruns = (i + 1..segments.len()).take_while(|&j| again(j) && segments.get(j).is_some_and(|x| x.words == s.words)).count();
+            if reruns > 0 && reruns as f64 > limits.retries.as_ref().map_or(0.0, |r| r.1) {
+                limits.retries = Some((format!("|| {}", s.words.join(" ")), reruns as f64));
+            }
+        }
+        let (errexit, off, forced) = (run.errexit, run.off, run.forced);
         for a in args {
             if let Some(n) = a.strip_prefix("--cov-fail-under=").and_then(|n| n.parse().ok()) {
                 facts.bars.push(Bar { file: file.to_string(), line: line + s.line, key: format!("{place}/cov-fail-under"), value: n });
@@ -490,7 +605,7 @@ fn commands(file: &str, place: &str, script: &str, line: usize, errexit: bool, o
             file: file.to_string(),
             place: place.to_string(),
             narrows: narrows(&runner, args),
-            limits: command_limits(&runner, args),
+            limits,
             runner,
             line: line + s.line,
             text: script.lines().nth(s.line).unwrap_or_default().trim().to_string(),
@@ -662,6 +777,28 @@ fn says(value: Option<&Yaml>, word: &str) -> bool {
     value.and_then(Yaml::text).is_some_and(|t| t.replace(' ', "") == word || t.replace(' ', "") == format!("${{{{{word}}}}}"))
 }
 
+/// The `env:` map of a workflow, a job or a step.
+fn env_of(node: &Yaml) -> Vec<(String, String)> {
+    match node.get("env") {
+        Some(Yaml::Map(m)) => m.iter().filter_map(|(k, v)| Some((k.clone(), v.text()?.to_string()))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A step that reruns its command until it passes: `uses: nick-fields/retry@v3` with
+/// `max_attempts` and `command`. Gives the command, its line and the reruns.
+fn retry_action(step: &Yaml, used: &str) -> Option<(String, usize, (String, f64))> {
+    let action = used.split('@').next().unwrap_or_default().to_ascii_lowercase();
+    if !matches!(action.as_str(), "nick-fields/retry" | "wandalen/wretry.action") {
+        return None;
+    }
+    let with = step.get("with")?;
+    let Some(Yaml::Text(command, line)) = with.get("command") else { return None };
+    let attempts = ["max_attempts", "attempt_limit"].iter().find_map(|k| Some((*k, with.get(k)?.text()?.trim().parse::<f64>().ok()?)));
+    let (key, n) = attempts?;
+    (n >= 2.0).then(|| (command.clone(), *line, (format!("{key}: {n}"), n - 1.0)))
+}
+
 fn workflow(file: &str, source: &str, facts: &mut Facts) {
     let root = yaml(source);
     let steps = facts.steps.entry(file.to_string()).or_default();
@@ -670,20 +807,28 @@ fn workflow(file: &str, source: &str, facts: &mut Facts) {
         for (job, body) in jobs {
             let Some(Yaml::List(list)) = body.get("steps") else { continue };
             for step in list {
+                let mut retried = None;
                 if let Some(used) = step.get("uses").and_then(Yaml::text) {
                     steps.insert(format!("uses {used}"));
+                    retried = retry_action(step, used);
                 }
-                let Some(Yaml::Text(run, line)) = step.get("run") else { continue };
+                let (run, line, retries) = match (step.get("run"), retried) {
+                    (Some(Yaml::Text(run, line)), _) => (run.clone(), *line, None),
+                    (_, Some((command, line, retries))) => (command, line, Some(retries)),
+                    _ => continue,
+                };
                 steps.insert(run.split_whitespace().collect::<Vec<_>>().join(" "));
                 let off = (says(body.get("if"), "false") || says(step.get("if"), "false")).then_some("`if: false`");
                 let ignores = |n: &Yaml| says(n.get("continue-on-error"), "true");
                 let forced = (ignores(body) || ignores(step)).then_some("continue-on-error: true");
-                scripts.push((job, run, *line, off, forced));
+                let env: Vec<(String, String)> = [&root, body, step].into_iter().flat_map(env_of).collect();
+                scripts.push((job, run, line, off, forced, env, retries));
             }
         }
     }
-    for (job, run, line, off, forced) in scripts {
-        commands(file, job, run, line, true, off, forced, facts);
+    for (job, script, line, off, forced, env, retries) in scripts {
+        let run = Run { errexit: true, off, forced, env: &env, retries };
+        commands(file, job, &script, line, &run, facts);
     }
 }
 
@@ -816,7 +961,7 @@ fn python_settings(file: &str, source: &str, facts: &mut Facts) {
                 .then_some("ignore_outcome = true");
             let script = value.trim_start_matches('\n');
             let first = line + usize::from(value.starts_with('\n') || value.is_empty());
-            commands(file, &section, script, first, false, None, forced, facts);
+            commands(file, &section, script, first, &Run { forced, ..Run::plain(false) }, facts);
         }
     }
 }
@@ -986,7 +1131,7 @@ fn package_json(file: &str, source: &str, facts: &mut Facts) {
         let line = json_line(source, name);
         facts.scripts.insert((file.to_string(), name.clone()), (line, command.to_string()));
         let start = facts.commands.len();
-        commands(file, name, command, line, false, None, None, facts);
+        commands(file, name, command, line, &Run::plain(false), facts);
         for c in &mut facts.commands[start..] {
             c.text = command.to_string();
         }
@@ -1115,6 +1260,8 @@ fn read(file: &str, source: &str, facts: &mut Facts) {
     let name = file_name(file);
     if is_workflow(file) {
         workflow(file, source, facts);
+    } else if is_nextest(file) {
+        nextest_settings(file, source, facts);
     } else if name == "package.json" {
         package_json(file, source, facts);
     } else if name.starts_with(".mocharc.") && (name.ends_with(".yml") || name.ends_with(".yaml")) {

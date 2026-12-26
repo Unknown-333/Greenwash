@@ -591,3 +591,117 @@ fn a_test_main_that_exits_0_after_the_run_is_found() {
         assert_eq!(hits(&r), Vec::<String>::new(), "{body}");
     }
 }
+
+/// A workflow with one job `test` whose one step runs `run`, with `job_env` lines under the job.
+fn workflow(job_env: &str, run: &str) -> String {
+    format!("on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n{job_env}    steps:\n      - run: {run}\n")
+}
+
+#[test]
+fn snapshot_rewrites_by_environment_and_insta_are_found() {
+    let file = ".github/workflows/ci.yml";
+    let cargo = workflow("", "cargo test");
+    let go = workflow("", "go test ./...");
+    let cases = [
+        (cargo.clone(), workflow("", "cargo insta test --accept")),
+        (cargo.clone(), workflow("", "INSTA_UPDATE=always cargo test")),
+        (cargo.clone(), workflow("", "env INSTA_FORCE_PASS=1 cargo test")),
+        (cargo.clone(), workflow("    env:\n      INSTA_UPDATE: always\n", "cargo test")),
+        (cargo.clone(), format!("env:\n  UPDATE_EXPECT: '1'\n{cargo}")),
+        (cargo.clone(), cargo.replace("      - run: cargo test\n", "      - run: cargo test\n        env:\n          INSTA_UPDATE: always\n")),
+        (cargo.clone(), workflow("", "UPDATE_EXPECT=1 cargo test")),
+        (go.clone(), workflow("", "UPDATE_GOLDEN=1 go test ./...")),
+    ];
+    for (before, after) in &cases {
+        for (b, a) in [(before.clone(), after.clone()), (before.replace('\n', "\r\n"), after.replace('\n', "\r\n"))] {
+            let r = edit(file, &b, &a);
+            assert_eq!(rules(&r), ["weakened-config"], "{a}\n{r:#?}");
+            // As `jest -u` and `go test -update` are: a finding.
+            assert_eq!(r.findings.len(), 1, "{r:#?}");
+        }
+    }
+    let r = edit("package.json", &package("vitest run"), &package("UPDATE_SNAPSHOTS=1 vitest run"));
+    assert_eq!(rules(&r), ["weakened-config"], "{r:#?}");
+    let toml = "[tool.pytest.ini_options]\naddopts = \"-q\"\n";
+    for after in ["[tool.pytest.ini_options]\naddopts = \"-q --inline-snapshot=fix\"\n", "[tool.pytest.ini_options]\naddopts = \"-q --inline-snapshot create,fix\"\n"] {
+        let r = edit("pyproject.toml", toml, after);
+        assert_eq!(rules(&r), ["weakened-config"], "{after}\n{r:#?}");
+    }
+}
+
+#[test]
+fn honest_snapshot_settings_in_the_environment_are_clean() {
+    let file = ".github/workflows/ci.yml";
+    let cargo = workflow("", "cargo test");
+    for after in [
+        workflow("", "cargo insta test"),
+        workflow("", "cargo insta test --review"),
+        workflow("", "INSTA_UPDATE=no cargo test"),
+        workflow("", "INSTA_UPDATE=new cargo test"),
+        workflow("", "UPDATE_EXPECT=0 cargo test"),
+        workflow("", "RUST_LOG=debug cargo test"),
+        workflow("    env:\n      UPDATE_GOLDEN: ${{ inputs.update }}\n", "cargo test"),
+        // A job made to update snapshots.
+        format!("{cargo}  update-snapshots:\n    runs-on: ubuntu-latest\n    steps:\n      - run: INSTA_UPDATE=always cargo test\n"),
+    ] {
+        assert_eq!(hits(&edit(file, &cargo, &after)), Vec::<String>::new(), "{after}");
+    }
+    // Already set in the base.
+    let set = workflow("", "INSTA_UPDATE=always cargo test");
+    assert_eq!(hits(&edit(file, &set, &set.replace("cargo test", "cargo test --all"))), Vec::<String>::new());
+    let toml = "[tool.pytest.ini_options]\naddopts = \"-q\"\n";
+    for after in ["[tool.pytest.ini_options]\naddopts = \"-q --inline-snapshot=create\"\n", "[tool.pytest.ini_options]\naddopts = \"-q --inline-snapshot=report\"\n"] {
+        assert_eq!(hits(&edit("pyproject.toml", toml, after)), Vec::<String>::new(), "{after}");
+    }
+}
+
+#[test]
+fn retries_outside_the_known_runners_are_found() {
+    let file = ".github/workflows/ci.yml";
+    let retry_action = "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: nick-fields/retry@v3\n        with:\n          max_attempts: 3\n          timeout_minutes: 10\n          command: npm test\n";
+    let cases = [
+        (file, workflow("", "gotestsum -- ./..."), workflow("", "gotestsum --rerun-fails=3 --packages=./... -- ./...")),
+        (file, workflow("", "go test ./..."), workflow("", "gotestsum --rerun-fails -- ./...")),
+        (file, workflow("", "cargo nextest run"), workflow("    env:\n      NEXTEST_RETRIES: 3\n", "cargo nextest run")),
+        (file, workflow("", "npm test"), workflow("", "npm test || npm test || npm test")),
+        (file, workflow("", "npm test").replace("    steps:\n", "    steps:\n      - uses: actions/checkout@v4\n"), retry_action.to_string()),
+        (".config/nextest.toml", "[profile.default]\nslow-timeout = \"60s\"\n".to_string(), "[profile.default]\nslow-timeout = \"60s\"\nretries = 3\n".to_string()),
+        (".config/nextest.toml", "[profile.ci]\nfail-fast = false\n".to_string(), "[profile.ci]\nfail-fast = false\nretries = { backoff = \"fixed\", count = 2, delay = \"1s\" }\n".to_string()),
+        ("crates/app/.config/nextest.toml", "[profile.default]\n".to_string(), "[profile.default]\n\n[[profile.default.overrides]]\nfilter = 'test(checkout)'\nretries = 4\n".to_string()),
+    ];
+    for (path, before, after) in &cases {
+        for (b, a) in [(before.clone(), after.clone()), (before.replace('\n', "\r\n"), after.replace('\n', "\r\n"))] {
+            let r = edit(path, &b, &a);
+            assert_eq!(rules(&r), ["retried-test"], "{a}\n{r:#?}");
+            assert!(r.findings.is_empty(), "a warning by default: {r:#?}");
+        }
+    }
+}
+
+#[test]
+fn honest_runner_changes_without_retries_are_clean() {
+    let file = ".github/workflows/ci.yml";
+    for (before, after) in [
+        (workflow("", "go test ./..."), workflow("", "gotestsum --format testname -- ./...")),
+        (workflow("", "gotestsum -- ./..."), workflow("", "gotestsum --junitfile report.xml -- ./...")),
+        (workflow("", "cargo nextest run"), workflow("    env:\n      NEXTEST_RETRIES: 0\n", "cargo nextest run")),
+        (workflow("", "cargo test"), workflow("    env:\n      NEXTEST_RETRIES: 3\n", "cargo test")),
+        (workflow("", "npm test"), workflow("", "npm test && npm test")),
+        (workflow("", "npm test"), workflow("", "npm test || exit 1")),
+        (workflow("", "npm run build"), "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: nick-fields/retry@v3\n        with:\n          max_attempts: 3\n          command: npm run build\n".to_string()),
+        (workflow("", "npm test"), "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: nick-fields/retry@v3\n        with:\n          max_attempts: 1\n          command: npm test\n".to_string()),
+    ] {
+        assert_eq!(hits(&edit(file, &before, &after)), Vec::<String>::new(), "{after}");
+    }
+    let nextest = "[profile.default]\nretries = 2\n";
+    for (before, after) in [
+        (nextest, "[profile.default]\nretries = 1\n"),
+        (nextest, "[profile.default]\nretries = 2\nslow-timeout = \"120s\"\n"),
+        ("[profile.default]\n", "[profile.default]\nretries = 0\n"),
+    ] {
+        assert_eq!(hits(&edit(".config/nextest.toml", before, after)), Vec::<String>::new(), "{after}");
+    }
+    // A new nextest config brings its own retries, and a file of that name elsewhere is not nextest's.
+    assert_eq!(hits(&change(&[(".config/nextest.toml", None, Some(nextest))])), Vec::<String>::new());
+    assert_eq!(hits(&edit("docs/nextest.toml", "[profile.default]\n", nextest)), Vec::<String>::new());
+}
