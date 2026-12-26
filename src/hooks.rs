@@ -1,7 +1,7 @@
 //! Claude Code hooks: `init`, `hook session-start`, `hook pre-edit` and `hook stop`.
 //! See https://code.claude.com/docs/en/hooks. Only exit code 2 blocks the agent.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::analyze::{analyze, analyze_all};
 use crate::config::{self, Config};
-use crate::git::{Repo, affects_tests};
+use crate::git::{Repo, affects_tests, loads, same_text};
 use crate::model::{ChangeSet, FileChange, Item, Report, Rule};
 use crate::report;
 use crate::verify;
@@ -261,6 +261,10 @@ const VERIFY_BLOCK: &str = concat!(
     "Do not change the tests or the test command to make the run pass.\n\n",
 );
 
+const PROTECTED_BLOCK: &str = "greenwash: this session changed protected files. Put them back, or ask the user to allow the change.\n\n";
+
+const NOT_RUN: &str = "greenwash: the tests were not run, so do not say that they pass.\n";
+
 const EDIT_BLOCK: &str = "greenwash: this edit was not made, because it would weaken the tests.\n\n";
 
 const EDIT_INSTEAD: &str = concat!(
@@ -396,8 +400,10 @@ fn check(input: &Value) -> Result<Checked> {
     // Ignores come from the session base, so the session cannot loosen its own check. A broken
     // config must not turn the check off: check every file and say why.
     let mut strict = false;
+    let mut protected = Vec::new();
     match crate::config::load(&repo, &base) {
         Ok(cfg) => {
+            protected = changed_protected(&repo, &base, &cfg, &sets)?;
             cfg.apply_all(&mut sets);
             strict = cfg.strict;
         }
@@ -406,6 +412,22 @@ fn check(input: &Value) -> Result<Checked> {
     let mut rep = analyze_all(&sets);
     if strict {
         rep.make_strict();
+    }
+    if !protected.is_empty() {
+        for file in protected {
+            rep.push(Item {
+                rule: Rule::ProtectedFile,
+                file,
+                line: 1,
+                test: String::new(),
+                before_line: None,
+                before: String::new(),
+                after_line: None,
+                after: String::new(),
+                why: "this session changed it, and .greenwash.toml lists it under `protect`".to_string(),
+            });
+        }
+        rep.sort();
     }
     let note: String = notes.iter().map(|n| format!("({n}.)\n")).collect();
     let mut out = Checked { blocked: None, msg: None, repo, path, state, rebuilt, base, changed };
@@ -467,13 +489,31 @@ fn check(input: &Value) -> Result<Checked> {
             st.warned.push(k);
         }
     }
-    let mut stderr = format!("{BLOCK_MSG}{body}");
+    let header = if rep.findings.iter().all(|f| f.rule == Rule::ProtectedFile) { PROTECTED_BLOCK } else { BLOCK_MSG };
+    let mut stderr = format!("{header}{body}");
     if let Err(e) = save_state(&out.path, st) {
         // Still block: a record that cannot be written must not turn a block into a pass.
         stderr.push_str(&format!("\ngreenwash: could not save the session record, so these findings will block again: {e:#}\n"));
     }
     out.blocked = Some(block(stderr));
     Ok(out)
+}
+
+/// Files under `protect` that differ from the session base on disk, in the index or in HEAD.
+/// The pre-edit hook only sees the edit tools; a shell command can change them too.
+fn changed_protected(repo: &Repo, base: &str, cfg: &Config, sets: &[ChangeSet]) -> Result<Vec<String>> {
+    if cfg.protect.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut paths: BTreeSet<String> = sets
+        .iter()
+        .flat_map(|s| &s.files)
+        // A file that is not read is listed only when it differs.
+        .filter(|f| !loads(&f.path) || !same_text(&f.before, &f.after))
+        .map(|f| f.path.clone())
+        .collect();
+    paths.extend(repo.index_and_head_paths(base)?);
+    Ok(paths.into_iter().filter(|p| cfg.is_protected(p)).collect())
 }
 
 /// "3 min ago" and the like.
@@ -501,6 +541,39 @@ fn run_tests(input: &Value, spec: &verify::Spec, c: Checked) -> Result<StopOutco
     });
     let mut lead = c.msg.map(|m| format!("{}\n", m.trim_end())).unwrap_or_default();
     let before = spec.key(&verify::tree_state(&c.repo)?);
+    let active = input.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+    match preflight(&c.repo, &c.base, &spec.command)? {
+        Preflight::Run { changed } => {
+            if !changed.is_empty() {
+                lead.push_str(&format!("greenwash: note: this session changed {}, which the test command runs.\n", listed(&changed)));
+            }
+        }
+        // The command is the user's to fix, so the agent is not sent back.
+        Preflight::Missing(program) => {
+            lead.push_str(&format!(
+                "greenwash: could not run the tests: `{program}` was not found. Check the --verify command of the Stop hook: `{}`.\n",
+                spec.command
+            ));
+            return Ok(report_only(Some(lead)));
+        }
+        Preflight::Refuse(why) => {
+            let key = format!("{before}|{why}");
+            let again = st.verify_blocked.contains(&key);
+            if !again {
+                st.verify_blocked.push(key);
+            }
+            let saved = save_state(&c.path, &st);
+            if again || (saved.is_err() && active) {
+                lead.push_str(&format!("greenwash: the tests were not run: {why}. The agent was already sent back for it, so not again.\n"));
+                return Ok(report_only(Some(lead)));
+            }
+            let mut stderr = format!("{NOT_RUN}{why}.\nUndo that, or tell the user why it is there.\n");
+            if !lead.is_empty() {
+                stderr.push_str(&format!("\n{lead}"));
+            }
+            return Ok(block(stderr));
+        }
+    }
     if let Some(last) = st.verify.as_ref().filter(|l| l.states.contains(&before)) {
         let when = ago(last.at_unix);
         if last.passed {
@@ -536,7 +609,6 @@ fn run_tests(input: &Value, spec: &verify::Spec, c: Checked) -> Result<StopOutco
         }
     }
     let saved = save_state(&c.path, &st);
-    let active = input.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
     let fail = format!("`{}` {summary} in {root}.\nLast lines of its output:\n{tail}", spec.command);
     if again || (saved.is_err() && active) {
         lead.push_str(&format!("greenwash: the tests fail, and the agent was already sent back for it, so not again.\n{fail}"));
@@ -550,6 +622,55 @@ fn run_tests(input: &Value, spec: &verify::Spec, c: Checked) -> Result<StopOutco
         stderr.push_str(&format!("\ngreenwash: could not save the session record, so this failure will block again: {e:#}\n"));
     }
     Ok(block(stderr))
+}
+
+/// Whether the `--verify` command may run.
+enum Preflight {
+    /// Run it. `changed`: files of the checkout it runs that the session changed.
+    Run { changed: Vec<String> },
+    /// Its first program cannot be found.
+    Missing(String),
+    /// Running it would not test anything, and why.
+    Refuse(String),
+}
+
+fn preflight(repo: &Repo, base: &str, command: &str) -> Result<Preflight> {
+    let stand_ins = verify::stand_ins(command, &repo.root);
+    let scripts = verify::scripts(command, &repo.root);
+    let names: BTreeSet<&str> = stand_ins.iter().chain(&scripts).map(String::as_str).collect();
+    let mut changed = Vec::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    if !names.is_empty() {
+        let specs: Vec<String> = names.iter().map(|n| format!("{base}:{n}")).collect();
+        for (name, object) in names.iter().zip(cat_batch(repo, &specs)?) {
+            let now = std::fs::read(repo.root.join(name)).ok();
+            let was = object.filter(|(kind, _)| kind == "blob").map(|(_, bytes)| bytes);
+            let differs = !same_text(&was, &now);
+            match (was, now) {
+                (None, Some(_)) if stand_ins.iter().any(|s| s == name) => added.push(name.to_string()),
+                (None, Some(_)) => changed.push(name.to_string()),
+                (Some(_), None) => removed.push(name.to_string()),
+                (Some(_), Some(_)) if differs => changed.push(name.to_string()),
+                _ => {}
+            }
+        }
+    }
+    if !added.is_empty() {
+        return Ok(Preflight::Refuse(format!("this session added {}, which would run instead of the real program", listed(&added))));
+    }
+    if !removed.is_empty() {
+        return Ok(Preflight::Refuse(format!("this session removed {}, which the test command runs", listed(&removed))));
+    }
+    Ok(match verify::missing_program(command, &repo.root) {
+        Some(program) => Preflight::Missing(program),
+        None => Preflight::Run { changed },
+    })
+}
+
+/// "`a`, `b`".
+fn listed(names: &[String]) -> String {
+    names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
 }
 
 /// A checkout found on disk: the folder with `.git` in it, and its git common dir.
@@ -614,6 +735,87 @@ fn absolute(p: &Path, input: &Value) -> PathBuf {
         }
     }
     out
+}
+
+/// `p` without `.` and `..`, links, junctions and 8.3 names, and on Windows in the case on
+/// disk. Parts that do not exist yet are kept as given.
+fn real_path(p: &Path) -> PathBuf {
+    let p = unstreamed(p);
+    for dir in p.ancestors() {
+        let Ok(found) = std::fs::canonicalize(dir) else { continue };
+        let mut out = simplified(&found);
+        out.extend(p.strip_prefix(dir).unwrap_or(Path::new("")).components());
+        return out;
+    }
+    simplified(&p)
+}
+
+/// Windows: `file.py::$DATA` names the content of `file.py`.
+fn unstreamed(p: &Path) -> PathBuf {
+    if cfg!(windows)
+        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        && name.to_ascii_lowercase().ends_with("::$data")
+        && let Some(stem) = name.get(..name.len() - "::$data".len())
+    {
+        return p.with_file_name(stem);
+    }
+    p.to_path_buf()
+}
+
+/// Windows: `\\?\C:\x` as `C:\x`, and this computer's `\\localhost\C$\x` as `C:\x` too.
+fn simplified(p: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return p.to_path_buf();
+    }
+    let s = p.to_string_lossy().replace('/', "\\");
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    };
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        let mut parts = rest.splitn(3, '\\');
+        let (host, share, tail) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next());
+        let here = ["localhost", "127.0.0.1"].iter().any(|h| host.eq_ignore_ascii_case(h))
+            || std::env::var("COMPUTERNAME").is_ok_and(|c| host.eq_ignore_ascii_case(&c));
+        if here
+            && let Some(drive) = share.strip_suffix('$')
+            && drive.len() == 1
+            && drive.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            return PathBuf::from(format!(r"{drive}:\{}", tail.unwrap_or_default()));
+        }
+    }
+    PathBuf::from(s)
+}
+
+/// macOS keeps the given case through `canonicalize`, though its file system usually ignores
+/// case: each part of `rel` that exists is taken as its folder lists it.
+fn on_disk_case(root: &Path, rel: String) -> String {
+    let mut dir = root.to_path_buf();
+    let mut parts = Vec::new();
+    for part in rel.split('/') {
+        let mut name = part.to_string();
+        if dir.join(part).symlink_metadata().is_ok() {
+            let names: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+            if !names.iter().any(|n| n == part)
+                && let Some(n) = names.into_iter().find(|n| n.eq_ignore_ascii_case(part))
+            {
+                name = n;
+            }
+        }
+        dir.push(&name);
+        parts.push(name);
+    }
+    parts.join("/")
+}
+
+/// Inside a `greenwash` folder of a git folder: the records of this checkout, another one, a
+/// submodule or a separate git dir.
+fn in_records(file: &Path) -> bool {
+    file.ancestors().any(|d| {
+        d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("greenwash"))
+            && d.parent().is_some_and(|git| git.join("HEAD").is_file() && (git.join("objects").is_dir() || git.join("commondir").is_file()))
+    })
 }
 
 /// The same folder, however it is spelled: separators, case on Windows, `\\?\`, links.
@@ -817,12 +1019,25 @@ pub fn pre_edit(input: &Value) -> Result<StopOutcome> {
     }
     let ti = input.get("tool_input").filter(|v| v.is_object()).context("hook input has no tool_input object")?;
     let raw = ti.get("file_path").and_then(Value::as_str).filter(|s| !s.is_empty()).context("tool_input has no file_path")?;
-    let file = absolute(Path::new(raw), input);
+    let named = absolute(Path::new(raw), input);
+    // The file the edit changes, however its path is spelled.
+    let file = real_path(&named);
+    if in_records(&file) {
+        return Ok(refuse(RECORDS_MSG));
+    }
+    // A link that leads out of every checkout is still a file of the one that holds it.
     // Outside git there is nothing to compare with, and the Stop check does not look there.
-    let Some(co) = file.parent().and_then(Checkout::find_from) else { return Ok(allow()) };
+    let (file, co) = match file.parent().and_then(Checkout::find_from) {
+        Some(co) => (file, co),
+        None => match named.parent().and_then(Checkout::find_from) {
+            Some(co) => (named, co),
+            None => return Ok(allow()),
+        },
+    };
     let Some(rel) = co.rel(&file) else { return Ok(allow()) };
-    if let Some(inside) = rel.strip_prefix(".git/") {
-        return Ok(if inside.starts_with("greenwash/") { refuse(RECORDS_MSG) } else { allow() });
+    let rel = if cfg!(target_os = "macos") { on_disk_case(&co.root, rel) } else { rel };
+    if rel.starts_with(".git/") {
+        return Ok(allow());
     }
     // Most edits are to source and docs: decided from the path and the saved config, no git.
     let test_like = affects_tests(&rel);
@@ -853,11 +1068,11 @@ pub fn pre_edit(input: &Value) -> Result<StopOutcome> {
     let Some(after) = proposed(tool, ti, current.as_deref())? else { return Ok(allow()) };
     let base = ctx.state.base.clone();
     let got = cat_batch(&ctx.repo, &[base.clone(), format!("{base}:{rel}")])?;
-    let [Some(_), file] = <[Object; 2]>::try_from(got).unwrap_or([None, None]) else {
+    let [Some(_), object] = <[Object; 2]>::try_from(got).unwrap_or([None, None]) else {
         // The base is gone; the Stop check says so.
         return Ok(allow());
     };
-    let before = file.filter(|(kind, _)| kind == "blob").map(|(_, b)| b);
+    let before = object.filter(|(kind, _)| kind == "blob").map(|(_, b)| b);
 
     // First this file alone: one parse of each side, and most edits stop here.
     let alone = ChangeSet { files: vec![FileChange { path: rel.clone(), before: before.clone(), after: Some(after.clone()) }] };
@@ -880,6 +1095,12 @@ pub fn pre_edit(input: &Value) -> Result<StopOutcome> {
         return Ok(allow());
     }
     let mut next = now.clone();
+    // A link inside the checkout lists the same file a second time, as a new one.
+    for f in next.files.iter_mut().filter(|f| f.path != rel && f.before.is_none() && f.after.is_some()) {
+        if real_path(&co.root.join(&f.path)) == file {
+            f.after = Some(after.clone());
+        }
+    }
     match listed {
         Some(i) => next.files[i].after = Some(after),
         None => next.files.push(FileChange { path: rel.clone(), before, after: Some(after) }),
@@ -965,9 +1186,40 @@ struct Want {
     add: bool,
 }
 
+/// The program of a shell-form hook: `C:\x\greenwash.exe` in `C:\x\greenwash.exe hook stop`.
+/// `None` when the line does not start by running greenwash.
+fn shell_program(line: &str) -> Option<String> {
+    let line = line.trim();
+    let (program, rest) = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?,
+        None => line.split_at_checked(line.find(" hook ")?)?,
+    };
+    (program_name(program) == "greenwash" && rest.trim_start().starts_with("hook ")).then(|| program.trim().to_string())
+}
+
+/// The options of an existing hook after `hook <name>`, without the test command unless
+/// `keep_verify`.
+fn kept_options(o: &Map<String, Value>, prefix: &[&str], keep_verify: bool) -> Vec<String> {
+    let words: Vec<String> = match o.get("args").and_then(Value::as_array) {
+        Some(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        None => verify::words(o.get("command").and_then(Value::as_str).unwrap_or_default()),
+    };
+    let Some(start) = words.windows(prefix.len()).position(|w| w.iter().zip(prefix).all(|(a, b)| a == b)) else { return Vec::new() };
+    let mut rest = words.into_iter().skip(start + prefix.len());
+    let mut kept = Vec::new();
+    while let Some(w) = rest.next() {
+        if !keep_verify && (w == "--verify" || w == "--verify-timeout") {
+            rest.next();
+        } else if keep_verify || !(w.starts_with("--verify=") || w.starts_with("--verify-timeout=")) {
+            kept.push(w);
+        }
+    }
+    kept
+}
+
 /// Add our hook to `event`, or update the existing ones: with `replace_command` point them at
 /// the command, with `set_args` give them the arguments. Anything else in an entry is kept.
-fn ensure_hook(v: &mut Value, event: &str, prefix: &[&str], want: &Want) -> Result<Change> {
+fn ensure_hook(v: &mut Value, event: &str, prefix: &[&str], want: &Want, left: &mut Vec<String>) -> Result<Change> {
     let root = v.as_object_mut().context("settings.json is not a JSON object")?;
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
     let hooks = hooks.as_object_mut().context("\"hooks\" in settings.json is not an object")?;
@@ -984,12 +1236,23 @@ fn ensure_hook(v: &mut Value, event: &str, prefix: &[&str], want: &Want) -> Resu
             let Some(o) = h.as_object_mut() else { continue };
             let exec_form = o.get("args").is_some_and(Value::is_array);
             let mut set = Map::new();
-            // A shell-form entry becomes exec form when it needs new arguments.
-            if want.replace_command || (want.set_args && !exec_form) {
+            // A shell-form entry becomes exec form when it needs new arguments, and keeps the
+            // program it named.
+            if want.replace_command {
                 set.insert("command".into(), json!(want.command));
+            } else if want.set_args && !exec_form {
+                let line = o.get("command").and_then(Value::as_str).unwrap_or_default();
+                let Some(program) = shell_program(line) else {
+                    // It does more than run greenwash; rewriting it would drop that.
+                    left.push(line.to_string());
+                    continue;
+                };
+                set.insert("command".into(), json!(program));
             }
             if want.set_args || (want.replace_command && !exec_form) {
-                set.insert("args".into(), json!(want.args));
+                let mut args = want.args.clone();
+                args.extend(kept_options(o, prefix, !want.set_args));
+                set.insert("args".into(), json!(args));
             }
             if want.set_args
                 && let Some(t) = want.timeout
@@ -1136,14 +1399,18 @@ pub fn init_with(cwd: &Path, opts: InitOptions) -> Result<String> {
     ];
     let mut added = Vec::new();
     let mut updated = Vec::new();
+    let mut left = Vec::new();
     for (event, prefix, w) in &plan {
-        match ensure_hook(&mut v, event, *prefix, w)? {
+        match ensure_hook(&mut v, event, *prefix, w, &mut left)? {
             Change::Added => added.push(*event),
             Change::Updated => updated.push(*event),
             Change::Same => {}
         }
     }
     let mut msg = String::new();
+    for line in &left {
+        msg.push_str(&format!("greenwash: left the hook `{line}` as it is; add --verify to it yourself.\n"));
+    }
     if added.is_empty() && updated.is_empty() {
         msg.push_str(&format!("greenwash: hooks already in {}; nothing changed.\n", shown(&file)));
     } else {

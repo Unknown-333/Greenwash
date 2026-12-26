@@ -5,9 +5,11 @@
 //! user writes into the agent's settings with `init --verify`. A [`Spec`] is built in `main` from
 //! the parsed arguments and nowhere else: no file in the repository (`.greenwash.toml`,
 //! `package.json`, ...) and no field of the hook input can name a command or change it.
+//! A file in the checkout can still change what a name in it runs: [`stand_ins`] and
+//! [`scripts`] list those, and the hook does not run ones the session added or removed.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -94,6 +96,197 @@ impl Run {
     pub fn tail(&self) -> String {
         tail(&self.output)
     }
+}
+
+/// Test tools a file in the checkout could stand in for, besides the programs a command names.
+const TOOLS: &[&str] = &[
+    "npm", "npx", "yarn", "pnpm", "node", "bun", "deno", "jest", "vitest", "mocha", "tsc", "playwright", "pytest", "python", "python3",
+    "py", "tox", "nox", "uv", "poetry", "pipenv", "cargo", "rustc", "go", "mvn", "gradle", "dotnet", "make", "bash", "sh", "cmd",
+    "powershell", "pwsh",
+];
+/// Modules test commands run with `python -m`, which a file in the checkout would replace.
+const MODULES: &[&str] = &["pytest", "unittest"];
+/// What Windows runs for a bare name.
+const PROGRAM_EXTS: [&str; 4] = ["com", "exe", "bat", "cmd"];
+
+/// The words of a command line without their quotes, of every simple command in it.
+pub(crate) fn words(command: &str) -> Vec<String> {
+    simple_commands(command, true).concat()
+}
+
+/// The simple commands of `command`, split at `&&`, `||`, `|`, `&` and `;` outside quotes,
+/// each as its words without their quotes. `single`: `'` quotes too (cmd takes it as text).
+fn simple_commands(command: &str, single: bool) -> Vec<Vec<String>> {
+    let mut all = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut last = ' ';
+    for c in command.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || (c == '\'' && single) => quote = Some(c),
+            // `2>&1` does not start a new command.
+            None if c == '&' && (last == '>' || last == '<') => word.push(c),
+            None if c.is_whitespace() || matches!(c, '&' | '|' | ';' | '<' | '>') => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                if matches!(c, '&' | '|' | ';') && !words.is_empty() {
+                    all.push(std::mem::take(&mut words));
+                }
+            }
+            None => word.push(c),
+        }
+        last = c;
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    if !words.is_empty() {
+        all.push(words);
+    }
+    all
+}
+
+/// The program of a simple command and the words after it: what follows `X=y` settings,
+/// `call`, `(` and `@`.
+fn program_and_args(words: &[String]) -> Option<(&str, &[String])> {
+    let mut rest = words;
+    while let Some((first, tail)) = rest.split_first() {
+        let w = first.trim_start_matches(['(', '@']);
+        let setting = w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        if !(w.is_empty() || setting || w.eq_ignore_ascii_case("call")) {
+            return Some((w, tail));
+        }
+        rest = tail;
+    }
+    None
+}
+
+/// The file name of `program` without folders or extension, in lower case.
+fn stem(program: &str) -> String {
+    let file = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    file.rsplit_once('.').map_or(file, |(s, _)| s).to_ascii_lowercase()
+}
+
+fn is_path(word: &str) -> bool {
+    word.contains(['/', '\\'])
+}
+
+/// Files in the run folder that would run instead of a program the command needs, relative to
+/// it: `pytest.bat` on Windows, where cmd looks in the current folder before PATH, and
+/// `pytest.py` or `pytest/` for `python -m pytest` anywhere. The caller drops those the base
+/// already had.
+pub fn stand_ins(command: &str, dir: &Path) -> Vec<String> {
+    let parts = simple_commands(command, !cfg!(windows));
+    let programs: Vec<(&str, &[String])> = parts.iter().filter_map(|p| program_and_args(p)).collect();
+    let mut found = Vec::new();
+    if cfg!(windows) {
+        let named: Vec<String> = programs.iter().filter(|(p, _)| !is_path(p)).map(|(p, _)| stem(p)).collect();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let Some((s, ext)) = name.rsplit_once('.') else { continue };
+            let s = s.to_ascii_lowercase();
+            if PROGRAM_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+                && (TOOLS.contains(&s.as_str()) || named.contains(&s))
+                && entry.path().is_file()
+            {
+                found.push(name);
+            }
+        }
+    }
+    let mut modules: Vec<&str> = MODULES.to_vec();
+    for (program, args) in &programs {
+        let s = stem(program);
+        if s == "py" || s.starts_with("python") || s.starts_with("pypy") {
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                let m = if a == "-m" { it.next().map(String::as_str) } else { a.strip_prefix("-m") };
+                if let Some(m) = m {
+                    modules.extend(m.split('.').next().filter(|m| !m.is_empty()));
+                    break;
+                }
+            }
+        }
+    }
+    modules.sort_unstable();
+    modules.dedup();
+    for m in modules {
+        for file in [format!("{m}.py"), format!("{m}/__init__.py"), format!("{m}/__main__.py")] {
+            if dir.join(&file).is_file() {
+                found.push(file);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Files of the checkout the command runs by path, relative to the run folder with `/`:
+/// `./run-tests.sh`, `bash scripts/test.sh`, `scripts\test` (as `scripts/test.cmd`). A path
+/// that does not exist is listed as written, so the caller can tell it was removed.
+pub fn scripts(command: &str, dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for part in simple_commands(command, !cfg!(windows)) {
+        let Some((program, args)) = program_and_args(&part) else { continue };
+        let interpreted = matches!(stem(program).as_str(), "sh" | "bash" | "node" | "python" | "python3" | "py" | "pwsh" | "powershell")
+            && !args.iter().any(|a| a == "-c" || a == "-m" || a == "-e");
+        let script = if is_path(program) {
+            Some(program)
+        } else {
+            args.iter().find(|a| interpreted && !a.starts_with('-')).map(String::as_str).filter(|a| dir.join(a).is_file())
+        };
+        let Some(script) = script else { continue };
+        let rel = script.replace('\\', "/");
+        let rel = rel.strip_prefix("./").unwrap_or(&rel);
+        if Path::new(rel).is_absolute() || rel.split('/').any(|p| p == "..") || rel.contains(['\n', ':']) {
+            continue;
+        }
+        let with_ext = PROGRAM_EXTS.iter().map(|e| format!("{rel}.{e}")).find(|f| cfg!(windows) && !dir.join(rel).is_file() && dir.join(f).is_file());
+        found.push(with_ext.unwrap_or_else(|| rel.to_string()));
+    }
+    found
+}
+
+/// Words the shell runs itself.
+const BUILTINS: &[&str] = &[
+    "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo", "endlocal", "erase", "exit", "for",
+    "ftype", "goto", "if", "md", "mkdir", "mklink", "move", "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename",
+    "rmdir", "set", "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+    // sh
+    ".", ":", "[", "[[", "!", "alias", "case", "command", "eval", "exec", "export", "false", "printf", "pwd", "read", "source", "test",
+    "trap", "true", "ulimit", "umask", "unset", "until", "wait", "while",
+];
+
+/// The command's first program, when the shell would not find it: not one of its own words,
+/// not a file in `dir` and not on PATH. A word the shell would expand is not judged.
+pub fn missing_program(command: &str, dir: &Path) -> Option<String> {
+    let parts = simple_commands(command, !cfg!(windows));
+    let (program, _) = program_and_args(parts.first()?)?;
+    let expanded = program.contains(['$', '%', '*', '?', '{', '}', '^', '=', '!', '(', ')', '`', '~']);
+    if expanded || BUILTINS.iter().any(|b| program.eq_ignore_ascii_case(b)) {
+        return None;
+    }
+    let exts: Vec<String> = if cfg!(windows) {
+        let listed = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        std::iter::once(String::new()).chain(listed.split(';').filter(|e| !e.is_empty()).map(str::to_string)).collect()
+    } else {
+        vec![String::new()]
+    };
+    // Not `is_file`: it fails on the app aliases Windows puts on PATH.
+    let there = |p: &Path| p.symlink_metadata().is_ok_and(|m| !m.is_dir());
+    let at = |base: &Path| exts.iter().any(|e| there(&PathBuf::from(format!("{}{e}", base.display()))));
+    let found = if is_path(program) {
+        at(&dir.join(program))
+    } else {
+        // cmd looks in the current folder first.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let folders = std::env::split_paths(&path).map(|d| if d.as_os_str().is_empty() { dir.to_path_buf() } else { d });
+        cfg!(windows).then(|| dir.to_path_buf()).into_iter().chain(folders).any(|d| at(&d.join(program)))
+    };
+    (!found).then(|| program.to_string())
 }
 
 /// The shell that runs the command: `cmd.exe /D /S /C` on Windows, `/bin/sh -c` elsewhere.

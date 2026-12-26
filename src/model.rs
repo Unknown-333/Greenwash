@@ -39,6 +39,8 @@ pub enum Rule {
     /// A check that may no longer run, or now checks a constant.
     SkippableCheck,
     DeletedWithSource,
+    /// A file under `protect` changed in this session (Stop hook only).
+    ProtectedFile,
 }
 
 impl Rule {
@@ -58,13 +60,14 @@ impl Rule {
             Rule::SkippableCheck => "skippable-check",
             Rule::ChangedExpectedValue => "changed-expected-value",
             Rule::DeletedWithSource => "deleted-with-source",
+            Rule::ProtectedFile => "protected-file",
         }
     }
 
     /// Findings fail the check; warnings do not (`--strict` fails them too). A rule that
     /// can be wrong about honest work is a warning.
     pub fn is_finding(self) -> bool {
-        matches!(self, Rule::DeletedTest | Rule::DisabledTest | Rule::WeakenedAssertion | Rule::UnparsedFile | Rule::WeakenedConfig)
+        matches!(self, Rule::DeletedTest | Rule::DisabledTest | Rule::WeakenedAssertion | Rule::UnparsedFile | Rule::WeakenedConfig | Rule::ProtectedFile)
     }
 }
 

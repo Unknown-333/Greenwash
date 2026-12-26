@@ -228,6 +228,11 @@ fn rule_doc(rule: Rule) -> (&'static str, &'static str, &'static str) {
             "A test, or a row of its table, was deleted together with the source file it tests. Usually a removed feature; a person should confirm.",
             "5-warnings-shown-but-the-check-passes",
         ),
+        Rule::ProtectedFile => (
+            "Protected file changed",
+            "A file listed under `protect` in .greenwash.toml changed during an agent session. Only the Stop hook reports it.",
+            "protect",
+        ),
     }
 }
 

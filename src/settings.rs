@@ -142,7 +142,8 @@ struct Hook {
     event: String,
     /// The greenwash command it runs: `stop`, `session-start`, ...
     kind: String,
-    verify: bool,
+    /// The test command after `--verify`.
+    verify: Option<String>,
     text: String,
 }
 
@@ -1050,6 +1051,20 @@ fn greenwash_entry<'v>(o: &'v serde_json::Map<String, Value>, path: &[&str]) -> 
     Some((event, kind, text, program))
 }
 
+/// The test command a greenwash hook entry runs with `--verify`, from `args` or the command line.
+fn verify_command(o: &serde_json::Map<String, Value>, text: &str) -> Option<String> {
+    let words: Vec<String> = match o.get("args").and_then(Value::as_array) {
+        Some(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        None => crate::verify::words(text),
+    };
+    let after = words.iter().enumerate().find_map(|(i, w)| match w.strip_prefix("--verify=") {
+        Some(c) => Some(c.to_string()),
+        None => (w == "--verify").then(|| words.get(i + 1).cloned().unwrap_or_default()),
+    });
+    // Wrapped in another shell: compare the whole line.
+    after.or_else(|| text.contains("--verify ").then(|| text.to_string()))
+}
+
 /// The greenwash hooks of an agent hook file, and whether it switches all hooks off.
 /// `None` when the file is not JSON.
 fn hook_facts(file: &str, source: &str) -> Option<(Vec<Hook>, Vec<Entry>)> {
@@ -1064,7 +1079,8 @@ fn hook_facts(file: &str, source: &str) -> Option<(Vec<Hook>, Vec<Entry>)> {
             Value::Object(o) => {
                 if let Some((event, kind, text, program)) = greenwash_entry(o, &path) {
                     let line = json_line(source, program);
-                    hooks.push(Hook { file: file.to_string(), line, event, kind, verify: text.contains("--verify"), text });
+                    let verify = verify_command(o, &text);
+                    hooks.push(Hook { file: file.to_string(), line, event, kind, verify, text });
                     continue;
                 }
                 if path.len() < 40 {
@@ -1302,22 +1318,32 @@ fn hook_changes(before: &Facts, after: &Facts, found: &mut Found) {
             continue;
         }
         let what = if h.kind.is_empty() { "a greenwash hook".to_string() } else { format!("the greenwash `{}` hook", h.kind) };
+        let same = || after.hooks.iter().filter(|a| a.event == h.event && a.kind == h.kind);
+        let mut changed = None;
         let why = if !now.contains(&(h.event.as_str(), h.kind.as_str())) {
             format!("{what} ({}) was removed, so it no longer checks what the agent changes", h.event)
-        } else if h.verify && after.hooks.iter().filter(|a| a.event == h.event && a.kind == h.kind).all(|a| !a.verify) {
-            format!("`--verify` was removed from {what} ({}), so it no longer runs the tests", h.event)
         } else {
-            continue;
+            let Some(was) = &h.verify else { continue };
+            if same().any(|a| a.verify.as_ref() == Some(was)) {
+                continue;
+            }
+            match same().find_map(|a| Some((a, a.verify.as_ref()?))) {
+                None => format!("`--verify` was removed from {what} ({}), so it no longer runs the tests", h.event),
+                Some((a, new)) => {
+                    changed = Some(a);
+                    format!("the `--verify` command of {what} ({}) changed from `{was}` to `{new}`, so other tests run", h.event)
+                }
+            }
         };
         found.items.push(Item {
             rule: Rule::RiskySetup,
             file: h.file.clone(),
-            line: h.line,
+            line: changed.map_or(h.line, |a| a.line),
             test: String::new(),
             before_line: Some(h.line),
             before: h.text.clone(),
-            after_line: None,
-            after: String::new(),
+            after_line: changed.map(|a| a.line),
+            after: changed.map(|a| a.text.clone()).unwrap_or_default(),
             why,
         });
     }

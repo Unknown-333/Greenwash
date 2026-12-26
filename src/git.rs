@@ -93,7 +93,7 @@ fn side(blobs: &HashMap<String, Vec<u8>>, id: Option<&str>, test: bool) -> Resul
 }
 
 /// Same file content, ignoring line endings and a BOM the way the analyzer does.
-fn same_text(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
+pub(crate) fn same_text(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => a == b || matches!((decode(a), decode(b)), (Some(x), Some(y)) if x == y),
@@ -241,6 +241,16 @@ impl Repo {
         let mut cs = self.ids_changeset(entries)?;
         self.add_unchanged_tests(&mut cs, Side::Index)?;
         Ok(cs)
+    }
+
+    /// Paths that differ from `base` in the index or in HEAD, for rules that read no content.
+    pub fn index_and_head_paths(&self, base: &str) -> Result<Vec<String>> {
+        let mut paths: Vec<String> = self.diff_raw(&["--cached", base])?.into_iter().map(|e| e.path).collect();
+        let head = self.resolve("HEAD")?;
+        if head != self.resolve(base)? {
+            paths.extend(self.diff_raw(&[base, &head])?.into_iter().map(|e| e.path));
+        }
+        Ok(paths)
     }
 
     /// The other parents of a merge in progress (the commits listed in MERGE_HEAD), or none.
@@ -391,22 +401,20 @@ impl Repo {
     /// skips a test file whose two sides are the same. Nothing is read without a suspect.
     fn add_unchanged_tests(&self, cs: &mut ChangeSet, side: Side) -> Result<()> {
         let Some(want) = fakes::wanted(cs) else { return Ok(()) };
-        let mut args: Vec<&str> = vec!["grep", "-l", "-z", "-I", "-F", "-w", "--no-color"];
+        // The names go in on stdin: many of them would not fit on a Windows command line.
+        let mut args: Vec<&str> = vec!["grep", "-l", "-z", "-I", "-F", "-w", "--no-color", "-f", "-"];
         match side {
             Side::Index => args.push("--cached"),
             Side::Worktree => args.push("--untracked"),
             Side::Rev(_) => {}
-        }
-        for name in want.names() {
-            args.push("-e");
-            args.push(name);
         }
         if let Side::Rev(rev) = side {
             args.push(rev);
         }
         args.push("--");
         args.extend(want.pathspecs());
-        let out = git_cmd(&self.root).args(&args).output().context("could not run git grep")?;
+        let names: String = want.names().iter().map(|n| format!("{n}\n")).collect();
+        let out = self.piped(&args, names).context("could not run git grep")?;
         // Exit 1 without a message: no file matches.
         if !out.status.success() {
             if out.status.code() == Some(1) && out.stderr.is_empty() {
@@ -444,24 +452,30 @@ impl Repo {
         Ok(())
     }
 
-    /// Run one `git cat-file --batch` with `input` (one object name per line) and return its output.
-    fn cat_batch(&self, input: String) -> Result<Vec<u8>> {
+    /// Run git with `input` on stdin. Writing from another thread lets git answer while it reads.
+    fn piped(&self, args: &[&str], input: String) -> Result<std::process::Output> {
         let mut child = git_cmd(&self.root)
-            .args(["cat-file", "--batch"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("could not run git cat-file")?;
-        let mut stdin = child.stdin.take().context("no stdin for git cat-file")?;
+            .context("could not run git; is it installed and on PATH?")?;
+        let mut stdin = child.stdin.take().context("no stdin for git")?;
         let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-        let out = child.wait_with_output().context("git cat-file failed")?;
-        let wrote = writer.join();
+        let out = child.wait_with_output().context("git failed")?;
+        // git that failed may not have read it all; its own message says why.
+        if out.status.success() && !matches!(writer.join(), Ok(Ok(()))) {
+            bail!("could not send input to git {}", args.first().unwrap_or(&""));
+        }
+        Ok(out)
+    }
+
+    /// Run one `git cat-file --batch` with `input` (one object name per line) and return its output.
+    fn cat_batch(&self, input: String) -> Result<Vec<u8>> {
+        let out = self.piped(&["cat-file", "--batch"], input).context("could not run git cat-file")?;
         if !out.status.success() {
             bail!("git cat-file failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        if !matches!(wrote, Ok(Ok(()))) {
-            bail!("could not send object names to git cat-file");
         }
         Ok(out.stdout)
     }
