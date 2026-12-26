@@ -40,7 +40,7 @@ On the last 100 test-touching commits of eight popular repos (vue core, requests
 | `deleted-test` | a test removed, commented out, or renamed so the runner no longer collects it; a row removed from a `test.each` or `parametrize` table |
 | `disabled-test` | `it.skip`, `xit`, `describe.skip`, `it.todo` replacing a test, `.only`, Mocha `this.skip()`, `node:test` `{ skip: true }` and `t.skip()`, `@pytest.mark.skip`, `skipif`, `xfail`, `@unittest.skip`, `self.skipTest()`, Go `t.Skip()` and `//go:build ignore`, Rust `#[ignore]` and `#[should_panic]` added, Java `@Disabled` / `@Ignore` |
 | `weakened-assertion` | `toEqual(90)` → `toBeDefined()`, Chai `.to.equal(90)` → `.to.exist`, `== 90` → `is not None`, `assert.Equal(t, 90, x)` → `assert.NotNil(t, x)`, `assert_eq!(x, 90)` → `assert!(x > 0)`, `assertEquals(90, x)` → `assertNotNull(x)`, an assertion removed, `assert True`, an assertion inside `try/except: pass`, a shared helper in another file that now checks less, a test that now mocks the function it checks to return the expected value |
-| `weakened-config` | a test script that now ends in `\|\| true` or gets `--passWithNoTests`, a CI test step given `continue-on-error: true`, tests left out with pytest `--deselect` or Jest `testPathIgnorePatterns`, a lower coverage bar (`fail_under`, `coverageThreshold`) |
+| `weakened-config` | a test script or CI step that now ends in `\|\| true`, gets `continue-on-error: true` or `if: false`, or is removed; tests left out with `-k`, `--deselect` or `testPathIgnorePatterns`; a coverage bar lowered or removed |
 | `unparsed-file` | a changed test file that cannot be parsed; never reported as clean |
 
 | Warning (check passes) | Example |
