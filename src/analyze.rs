@@ -41,6 +41,11 @@ fn too_deep(root: tree_sitter::Node, max: usize) -> Option<usize> {
 
 /// Parse one test file. `Err` holds the reason it could not be read at all.
 pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
+    parse_file_with(path, bytes, None)
+}
+
+/// `parse_file`, taking the tree of `ready` when it was parsed from the same text.
+fn parse_file_with(path: &str, bytes: &[u8], ready: Option<(&str, lang::Parsed)>) -> Result<FileTests, String> {
     let lang = lang_of(path).ok_or_else(|| "unknown language".to_string())?;
     let text = decode(bytes).ok_or_else(|| "not UTF-8 text".to_string())?;
     if lang.is_py() && lang::too_many_indents(&text) {
@@ -49,7 +54,10 @@ pub fn parse_file(path: &str, bytes: &[u8]) -> Result<FileTests, String> {
             lang::MAX_INDENT_WIDTHS
         ));
     }
-    let parsed = lang::parse(lang, &text).ok_or_else(|| "the parser gave up".to_string())?;
+    let parsed = match ready {
+        Some((from, parsed)) if from == text => parsed,
+        _ => lang::parse(lang, &text).ok_or_else(|| "the parser gave up".to_string())?,
+    };
     let root = parsed.tree.root_node();
     if let Some(line) = too_deep(root, MAX_DEPTH) {
         return Err(format!(
@@ -123,7 +131,11 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
         let [base, changed] = augmented.remove(&fc.path).unwrap_or_default();
         for (side, bytes, augmented, list) in [("base", &fc.before, base, &mut before_files), ("changed", &fc.after, changed, &mut after_files)] {
             let Some(bytes) = bytes else { continue };
-            match parse_file(&fc.path, augmented.as_deref().map_or(bytes.as_slice(), str::as_bytes)) {
+            let parsed = match augmented {
+                Some((joined, tree)) => parse_file_with(&fc.path, joined.as_bytes(), Some((&joined, tree))),
+                None => parse_file(&fc.path, bytes),
+            };
+            match parsed {
                 Ok(ft) => {
                     if let Some(l) = ft.error_line {
                         report.push(unparsed(&fc.path, l, side, &format!("syntax error near line {l}")));

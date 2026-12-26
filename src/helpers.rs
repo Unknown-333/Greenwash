@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::lang::{self, Lang, decode, is_test_file, lang_of, named_children, text};
+use crate::lang::{self, Lang, Parsed, decode, is_test_file, lang_of, named_children, text};
 use crate::model::{ChangeSet, FileChange, Item, Report, Rule};
 
 /// Folder names that hold test support code.
@@ -348,11 +348,12 @@ fn provided<'a>(helper: &str, test: &str, lang: Lang, imports: &'a Imports, code
     }
 }
 
-/// The functions of one side of a helper file.
-type Side = Option<BTreeMap<String, Function>>;
+/// The text and functions of one side of a helper file.
+type Side = Option<(String, BTreeMap<String, Function>)>;
 
-/// The base and changed code of one test file, `None` for a side with nothing added.
-pub type Sides = [Option<String>; 2];
+/// The base and changed code of one test file with the helpers appended, already
+/// parsed; `None` for a side with nothing added.
+pub type Sides = [Option<(String, Parsed)>; 2];
 
 /// What one side of a test file reaches, and the functions it defines itself.
 type Found<'a> = (BTreeMap<&'a str, &'a str>, HashSet<String>);
@@ -362,6 +363,42 @@ pub struct Shared {
     /// `(path, before, after)` of every changed helper file. Each is parsed here,
     /// once: a large change asks about it for every test file.
     files: Vec<(String, Side, Side)>,
+    /// Names of helpers that may check something. Only these are appended to test
+    /// files: a large change can share megabytes of set-up code.
+    checking: HashSet<String>,
+}
+
+/// The names among `files` whose function looks like a check or calls one.
+fn checking(files: &[(String, Side, Side)]) -> HashSet<String> {
+    const IN_NAME: &[&str] = &["check", "verify", "expect", "assert", "ensure", "validate", "should"];
+    const IN_BODY: &[&str] = &["assert", "expect", "should", "raises", "warns", "fail", "Fail", "Fatal", ".Error", "require.", "panic!", "verify"];
+    let all: Vec<(&String, &str)> = files
+        .iter()
+        .flat_map(|(_, b, a)| [b, a])
+        .flatten()
+        .flat_map(|(_, functions)| functions.iter().map(|(name, f)| (name, f.source.as_str())))
+        .collect();
+    let mut found: HashSet<String> = all
+        .iter()
+        .filter(|(name, source)| {
+            let lower = name.to_ascii_lowercase();
+            IN_NAME.iter().any(|m| lower.contains(m)) || IN_BODY.iter().any(|m| source.contains(m))
+        })
+        .map(|(name, _)| (*name).clone())
+        .collect();
+    // A helper that calls one of those checks too.
+    let calls: Vec<(&String, HashSet<&str>)> = all.iter().map(|(name, source)| (*name, words(source))).collect();
+    loop {
+        let more: Vec<String> = calls
+            .iter()
+            .filter(|(name, used)| !found.contains(*name) && used.iter().any(|w| found.contains(*w)))
+            .map(|(name, _)| (*name).clone())
+            .collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
 }
 
 impl Shared {
@@ -374,12 +411,18 @@ impl Shared {
             .map(|f| (f.path.clone(), read(&f.before), read(&f.after)))
             .filter(|(_, b, a)| b != a)
             .map(|(path, b, a)| {
-                let parse = |side: Option<String>| side.map(|code| functions(&path, &code));
+                let parse = |side: Option<String>| {
+                    side.map(|code| {
+                        let found = functions(&path, &code);
+                        (code, found)
+                    })
+                };
                 let (b, a) = (parse(b), parse(a));
                 (path, b, a)
             })
-            .collect();
-        Shared { files }
+            .collect::<Vec<_>>();
+        let checking = checking(&files);
+        Shared { files, checking }
     }
 
     /// Does a helper file other than `path` define any of `used` on this side?
@@ -388,7 +431,7 @@ impl Shared {
             .iter()
             .filter(|f| f.0 != path)
             .filter_map(|(_, b, a)| if after { a.as_ref() } else { b.as_ref() })
-            .any(|side| side.keys().any(|name| used.contains(name.as_str())))
+            .any(|(_, side)| side.keys().any(|name| used.contains(name.as_str()) && self.checking.contains(name)))
     }
 
     /// The helper functions, by name, that the test file `path` with `code` can
@@ -402,7 +445,7 @@ impl Shared {
         // name -> the helper file it comes from; `None` when two could provide it.
         let mut picked: BTreeMap<&str, Option<usize>> = BTreeMap::new();
         for (i, (helper, b, a)) in self.files.iter().enumerate() {
-            let Some(side) = (if after { a } else { b }) else { continue };
+            let Some((_, side)) = (if after { a } else { b }) else { continue };
             if helper == path || !lang_of(helper).is_some_and(same_language) {
                 continue;
             }
@@ -418,7 +461,7 @@ impl Shared {
         let mut sources: BTreeMap<&str, &str> = BTreeMap::new();
         while let Some((name, i)) = queue.pop() {
             let (_, b, a) = &self.files[i];
-            let Some(side) = (if after { a } else { b }) else { continue };
+            let Some((_, side)) = (if after { a } else { b }) else { continue };
             let Some(f) = side.get(name) else { continue };
             if sources.insert(name, f.source.as_str()).is_some() {
                 continue;
@@ -426,6 +469,7 @@ impl Shared {
             let calls = words(&f.source);
             queue.extend(side.keys().map(String::as_str).filter(|k| calls.contains(k) && !sources.contains_key(k) && !own.contains(*k)).map(|k| (k, i)));
         }
+        sources.retain(|name, _| self.checking.contains(*name));
         sources
     }
 
@@ -457,7 +501,12 @@ impl Shared {
                 }
                 [0, 1].map(|side| {
                     let Some(code) = code[side].as_deref() else { return Default::default() };
-                    let own: HashSet<String> = functions(path, code).into_keys().collect();
+                    // A test file in a test folder is a helper file too, already read.
+                    let read = self.files.iter().filter(|f| f.0 == *path).find_map(|(_, b, a)| if side == 1 { a.as_ref() } else { b.as_ref() });
+                    let own: HashSet<String> = match read.filter(|(text, _)| text == code) {
+                        Some((_, found)) => found.keys().cloned().collect(),
+                        None => functions(path, code).into_keys().collect(),
+                    };
                     let reached = if may[side] { self.reached(path, *lang, code, &own, side == 1) } else { BTreeMap::new() };
                     (reached, own)
                 })
@@ -493,7 +542,8 @@ impl Shared {
                     let code = code[side].as_deref().filter(|_| !added.is_empty())?;
                     let joined = format!("{code}\n\n{}\n", added.join("\n\n"));
                     // Never make a readable file unreadable.
-                    lang::parse(*lang, &joined).is_some_and(|p| p.error_line.is_none()).then_some(joined)
+                    let parsed = lang::parse(*lang, &joined).filter(|p| p.error_line.is_none())?;
+                    Some((joined, parsed))
                 });
                 sides.iter().any(Option::is_some).then(|| (path.to_string(), sides))
             })
@@ -507,7 +557,7 @@ impl Shared {
         let key = |i: &Item| (bare(&i.before).to_string(), bare(&i.after).to_string());
         let mut seen: HashSet<(String, String)> = report.findings.iter().map(key).collect();
         for (path, before, after) in &self.files {
-            let (Some(before), Some(new)) = (before, after) else { continue };
+            let (Some((_, before)), Some((_, new))) = (before, after) else { continue };
             let Some(lang) = lang_of(path) else { continue };
             // A helper the same test file calls is already followed by the extractor.
             let followed_here: HashSet<&str> = if is_test_file(path) {

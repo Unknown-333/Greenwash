@@ -649,6 +649,19 @@ fn same_target(a: &[String], b: &[String]) -> bool {
     tail(a) == tail(b)
 }
 
+/// Could this file mock anything? Most test files do not, and are not parsed again.
+fn may_mock(code: &str) -> bool {
+    const MARKS: &[&str] = &["mock", "Mock", "spyOn", "stub", "patch", "setattr", "sinon", "return_value", "callsFake", "replace("];
+    // `cart.total = () => 7` and `cart.total = lambda items: 7` name no mock library.
+    let assigns_function = |line: &str| {
+        line.split_once(" = ").is_some_and(|(left, right)| {
+            let left = left.trim();
+            left.contains('.') && !left.contains('(') && (right.contains("=>") || right.starts_with("function") || right.starts_with("lambda"))
+        })
+    };
+    MARKS.iter().any(|m| code.contains(m)) || code.lines().any(assigns_function)
+}
+
 /// The changed or base files, parsed once each.
 struct Parser<'a> {
     code: &'a dyn Fn(&str, bool) -> String,
@@ -662,6 +675,9 @@ impl Parser<'_> {
             .entry((path.to_string(), after))
             .or_insert_with(|| {
                 let text = code(path, after);
+                if !may_mock(&text) {
+                    return None;
+                }
                 let parsed = lang::parse(lang_of(path)?, &text)?;
                 Some((text, parsed))
             })
