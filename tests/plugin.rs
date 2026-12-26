@@ -65,7 +65,15 @@ fn a_repository_git_will_not_open_is_an_error_not_silence() {
     let args = args("Stop");
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // git then reports "dubious ownership", as it does on some network drives and in WSL.
-    let o = run_in_env(&r.root, &args, Some(&input), &[("GIT_TEST_ASSUME_DIFFERENT_OWNER", Path::new("1"))]);
+    // The machine's own git settings are left out: CI runners trust every folder.
+    let empty = r.root.parent().unwrap().join("empty-gitconfig");
+    std::fs::write(&empty, "").unwrap();
+    let env = [
+        ("GIT_TEST_ASSUME_DIFFERENT_OWNER", Path::new("1")),
+        ("GIT_CONFIG_NOSYSTEM", Path::new("1")),
+        ("GIT_CONFIG_GLOBAL", empty.as_path()),
+    ];
+    let o = run_in_env(&r.root, &args, Some(&input), &env);
     assert_eq!(code(&o), 1, "{}{}", stdout(&o), stderr(&o));
     assert!(stderr(&o).contains("git cannot open"), "{}", stderr(&o));
 }
