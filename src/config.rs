@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::git::Repo;
 use crate::helpers::is_helper_file;
+use crate::settings::is_settings_file;
 use crate::lang::is_test_file;
 use crate::model::ChangeSet;
 
@@ -70,7 +71,7 @@ impl Config {
     /// therefore counts as deleted.
     pub fn apply(&self, cs: &mut ChangeSet) {
         if !self.ignore.is_empty() {
-            cs.files.retain(|f| !((is_test_file(&f.path) || is_helper_file(&f.path)) && self.is_ignored(&f.path)));
+            cs.files.retain(|f| !((is_test_file(&f.path) || is_helper_file(&f.path) || is_settings_file(&f.path)) && self.is_ignored(&f.path)));
         }
     }
 

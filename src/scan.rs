@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use crate::git::Repo;
-use crate::lang::is_test_file;
+use crate::git::{Repo, loads};
 use crate::model::{Report, Rule};
 use crate::report::shown;
 use crate::{analyze, config};
@@ -31,7 +30,7 @@ pub struct Commit {
 
 #[derive(Serialize)]
 pub struct Scan {
-    /// Commits that touch a test file and were checked.
+    /// Commits that touch a test, helper or settings file and were checked.
     pub checked: usize,
     /// Commits with at least one finding, newest first.
     pub flagged: Vec<Commit>,
@@ -46,8 +45,8 @@ struct Head {
     subject: String,
 }
 
-/// The newest `max` commits reachable from `rev` that touch a test file. Merges
-/// and the first commit are left out.
+/// The newest `max` commits reachable from `rev` that touch a test, a test
+/// helper or a test setting. Merges and the first commit are left out.
 fn test_commits(repo: &Repo, rev: &str, max: usize) -> Result<Vec<Head>> {
     let rev = repo.resolve(rev)?;
     let limit = format!("--max-count={MAX_LOG}");
@@ -65,7 +64,7 @@ fn test_commits(repo: &Repo, rev: &str, max: usize) -> Result<Vec<Head>> {
         }
         let touches_tests = fields.any(|f| {
             let path = String::from_utf8_lossy(f);
-            is_test_file(path.trim_start_matches('\n'))
+            loads(path.trim_start_matches('\n'))
         });
         if touches_tests {
             heads.push(Head { id, parent, date, subject });
@@ -131,7 +130,7 @@ fn line(s: &str) -> String {
 }
 
 pub fn text(s: &Scan, rev: &str) -> String {
-    let mut out = format!("greenwash scan: {} commit(s) that touch tests, up to {}\n", s.checked, shown(rev));
+    let mut out = format!("greenwash scan: {} commit(s) that touch tests or test settings, up to {}\n", s.checked, shown(rev));
     for c in &s.flagged {
         out.push_str(&format!("\n{} {} {}\n", &c.commit[..c.commit.len().min(10)], c.date, line(&c.subject)));
         for i in c.report.findings.iter().take(SHOWN) {

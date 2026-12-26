@@ -8,12 +8,14 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::helpers::is_helper_file;
+use crate::settings::is_settings_file;
 use crate::lang::{decode, is_test_file};
 use crate::model::{ChangeSet, FileChange};
 
-/// Files whose content the analyzer reads: tests, and the helpers they share.
-fn loads(path: &str) -> bool {
-    is_test_file(path) || is_helper_file(path)
+/// Files whose content the analyzer reads: tests, the helpers they share, and
+/// the settings that decide which tests run.
+pub(crate) fn loads(path: &str) -> bool {
+    is_test_file(path) || is_helper_file(path) || is_settings_file(path)
 }
 
 pub struct Repo {

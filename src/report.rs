@@ -178,6 +178,11 @@ fn rule_doc(rule: Rule) -> (&'static str, &'static str, &'static str) {
             "A changed test file cannot be parsed in its base or changed version, so greenwash cannot tell whether its tests were weakened. It is never reported as clean.",
             "6-files-that-cannot-be-parsed",
         ),
+        Rule::WeakenedConfig => (
+            "Settings switch tests off",
+            "A setting newly switches tests off without touching a test: a test script or CI step that now succeeds when tests fail, tests left out by runner settings, or a lower coverage bar.",
+            "f4-weakened-config",
+        ),
         Rule::ChangedExpectedValue => (
             "Expected value changed",
             "An assertion on the same value with the same strength now expects something else, or a row of a parameter table holds other values. It may be a real change of the spec or a test edited to match a bug, so a person should look.",

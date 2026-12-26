@@ -57,6 +57,19 @@ fn json_has_every_finding() {
 }
 
 #[test]
+fn commits_that_only_change_settings_or_helpers_are_scanned_too() {
+    let r = TempRepo::new();
+    r.write("package.json", "{\n  \"scripts\": {\n    \"test\": \"jest\"\n  }\n}\n");
+    r.commit("base");
+    r.write("package.json", "{\n  \"scripts\": {\n    \"test\": \"jest || true\"\n  }\n}\n");
+    let cheat = r.commit("fix CI");
+    let o = r.run(&["scan"], None);
+    let out = stdout(&o);
+    assert_eq!(code(&o), 1, "{out}{}", stderr(&o));
+    assert!(out.contains(&cheat[..10]) && out.contains("weakened-config  package.json:3"), "{out}");
+}
+
+#[test]
 fn an_honest_history_is_clean_and_a_bad_revision_is_an_error() {
     let r = TempRepo::new();
     r.write("tests/test_cart.py", HONEST);

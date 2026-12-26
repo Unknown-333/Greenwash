@@ -35,7 +35,7 @@ Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.";
 
 const SCAN_HELP: &str = "\
 Examples:
-  greenwash scan              # the last 100 commits that touch tests
+  greenwash scan              # the last 100 commits that touch tests or test settings
   greenwash scan -n 500 main  # more history, on another branch
 
 Reads git history only; never runs the code. Exit codes: 0 nothing found, 1 findings, 2 error.";
@@ -116,7 +116,7 @@ enum Cmd {
         /// Newest commit to scan: a commit, branch or tag.
         #[arg(default_value = "HEAD")]
         rev: String,
-        /// How many commits that touch tests to check.
+        /// How many commits that touch tests or test settings to check.
         #[arg(short = 'n', long, default_value_t = 100)]
         commits: usize,
         /// Print one JSON object.
