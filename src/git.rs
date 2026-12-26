@@ -1,12 +1,13 @@
 //! Read the base and the changed tree through the `git` command line.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::fakes;
 use crate::helpers::is_helper_file;
 use crate::settings::is_settings_file;
 use crate::lang::{decode, is_test_file, lang_of};
@@ -110,6 +111,15 @@ fn adds_state(new: &ChangeSet, seen: &[ChangeSet]) -> bool {
     })
 }
 
+/// Where the changed side of a change set is read from.
+#[derive(Clone, Copy)]
+enum Side<'a> {
+    /// A commit or a tree.
+    Rev(&'a str),
+    Index,
+    Worktree,
+}
+
 /// A path that may differ between the base and the working tree.
 struct WtPath {
     /// Blob id in the base; `None` when the base has no such file.
@@ -185,7 +195,11 @@ impl Repo {
     /// marked assume-unchanged or skip-worktree, which are read from disk.
     pub fn changeset(&self, base: &str, head: Option<&str>) -> Result<ChangeSet> {
         match head {
-            Some(h) => self.ids_changeset(self.diff_raw(&[base, h])?),
+            Some(h) => {
+                let mut cs = self.ids_changeset(self.diff_raw(&[base, h])?)?;
+                self.add_unchanged_tests(&mut cs, Side::Rev(h))?;
+                Ok(cs)
+            }
             None => self.worktree_changeset(base),
         }
     }
@@ -224,7 +238,9 @@ impl Repo {
         if let Some(e) = entries.iter().find(|e| e.status == b'U') {
             bail!("{} has unresolved merge conflicts; resolve them and `git add` the file first", e.path);
         }
-        self.ids_changeset(entries)
+        let mut cs = self.ids_changeset(entries)?;
+        self.add_unchanged_tests(&mut cs, Side::Index)?;
+        Ok(cs)
     }
 
     /// The other parents of a merge in progress (the commits listed in MERGE_HEAD), or none.
@@ -262,7 +278,8 @@ impl Repo {
         }
         // An unmerged file has no staged content yet; the working-tree set covers it.
         let staged: Vec<RawEntry> = self.diff_raw(&["--cached", base])?.into_iter().filter(|e| e.status != b'U').collect();
-        let staged = self.ids_changeset(staged)?;
+        let mut staged = self.ids_changeset(staged)?;
+        self.add_unchanged_tests(&mut staged, Side::Index)?;
         if adds_state(&staged, &sets) {
             sets.push(staged);
         }
@@ -363,7 +380,117 @@ impl Repo {
                 files.push(FileChange { path, before, after });
             }
         }
-        Ok(ChangeSet { files })
+        let mut cs = ChangeSet { files };
+        self.add_unchanged_tests(&mut cs, Side::Worktree)?;
+        Ok(cs)
+    }
+
+    /// When changed source code may answer a test (`fakes::wanted`), add the test files of the
+    /// changed side that the change left alone and that name a suspect function, with the same
+    /// content on both sides: the test such code answers is usually unchanged. The analyzer
+    /// skips a test file whose two sides are the same. Nothing is read without a suspect.
+    fn add_unchanged_tests(&self, cs: &mut ChangeSet, side: Side) -> Result<()> {
+        let Some(want) = fakes::wanted(cs) else { return Ok(()) };
+        let mut args: Vec<&str> = vec!["grep", "-l", "-z", "-I", "-F", "-w", "--no-color"];
+        match side {
+            Side::Index => args.push("--cached"),
+            Side::Worktree => args.push("--untracked"),
+            Side::Rev(_) => {}
+        }
+        for name in want.names() {
+            args.push("-e");
+            args.push(name);
+        }
+        if let Side::Rev(rev) = side {
+            args.push(rev);
+        }
+        args.push("--");
+        args.extend(want.pathspecs());
+        let out = git_cmd(&self.root).args(&args).output().context("could not run git grep")?;
+        // Exit 1 without a message: no file matches.
+        if !out.status.success() {
+            if out.status.code() == Some(1) && out.stderr.is_empty() {
+                return Ok(());
+            }
+            bail!("git grep failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let prefix = match side {
+            Side::Rev(rev) => format!("{rev}:"),
+            _ => String::new(),
+        };
+        let have: HashSet<&str> = cs.files.iter().map(|f| f.path.as_str()).collect();
+        let mut paths: Vec<String> = Vec::new();
+        for raw in out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            let Ok(p) = std::str::from_utf8(raw) else { continue };
+            let p = p.strip_prefix(prefix.as_str()).unwrap_or(p);
+            // `git cat-file --batch` reads one name per line.
+            if !p.contains('\n') && want.wants_path(p) && !have.contains(p) {
+                paths.push(p.to_string());
+            }
+            if paths.len() >= fakes::MAX_UNCHANGED_TESTS {
+                break;
+            }
+        }
+        let contents: Vec<Option<Vec<u8>>> = match side {
+            Side::Worktree => paths.iter().map(|p| std::fs::read(self.root.join(p)).ok()).collect(),
+            Side::Rev(rev) => self.cat_named(&paths.iter().map(|p| format!("{rev}:{p}")).collect::<Vec<_>>())?,
+            Side::Index => self.cat_named(&paths.iter().map(|p| format!(":0:{p}")).collect::<Vec<_>>())?,
+        };
+        for (path, bytes) in paths.into_iter().zip(contents) {
+            if let Some(b) = bytes.filter(|b| want.wants(&path, b)) {
+                cs.files.push(FileChange { path, before: Some(b.clone()), after: Some(b) });
+            }
+        }
+        Ok(())
+    }
+
+    /// Run one `git cat-file --batch` with `input` (one object name per line) and return its output.
+    fn cat_batch(&self, input: String) -> Result<Vec<u8>> {
+        let mut child = git_cmd(&self.root)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("could not run git cat-file")?;
+        let mut stdin = child.stdin.take().context("no stdin for git cat-file")?;
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let out = child.wait_with_output().context("git cat-file failed")?;
+        let wrote = writer.join();
+        if !out.status.success() {
+            bail!("git cat-file failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        if !matches!(wrote, Ok(Ok(()))) {
+            bail!("could not send object names to git cat-file");
+        }
+        Ok(out.stdout)
+    }
+
+    /// Read blobs by name (`<rev>:<path>`, `:0:<path>`), in order; `None` for a name that
+    /// is missing or not a blob.
+    fn cat_named(&self, names: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let out = self.cat_batch(names.iter().map(|n| format!("{n}\n")).collect())?;
+        let mut res = Vec::with_capacity(names.len());
+        let mut i = 0;
+        for name in names {
+            let rest = out.get(i..).unwrap_or_default();
+            let nl = rest.iter().position(|b| *b == b'\n').with_context(|| format!("git cat-file output ended before {name}"))?;
+            let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
+            i += nl + 1;
+            let fields: Vec<&str> = header.rsplitn(3, ' ').collect();
+            // `<id> <type> <size>`, or `<name> missing` / `<name> ambiguous`.
+            let (Some(size), Some(kind)) = (fields.first().and_then(|s| s.parse::<usize>().ok()), fields.get(1)) else {
+                res.push(None);
+                continue;
+            };
+            let end = i.checked_add(size).filter(|e| out.get(*e) == Some(&b'\n')).with_context(|| format!("git cat-file output ended inside {name}"))?;
+            res.push((*kind == "blob").then(|| out[i..end].to_vec()));
+            i = end + 1;
+        }
+        Ok(res)
     }
 
     /// Test files git does not look at on disk: assume-unchanged (a lowercase tag in
@@ -401,26 +528,7 @@ impl Repo {
         if ids.is_empty() {
             return Ok(blobs);
         }
-        let mut child = git_cmd(&self.root)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("could not run git cat-file")?;
-        let mut stdin = child.stdin.take().context("no stdin for git cat-file")?;
-        let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
-        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-        let out = child.wait_with_output().context("git cat-file failed")?;
-        let wrote = writer.join();
-        if !out.status.success() {
-            bail!("git cat-file failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        if !matches!(wrote, Ok(Ok(()))) {
-            bail!("could not send object ids to git cat-file");
-        }
-
-        let out = out.stdout;
+        let out = self.cat_batch(ids.iter().map(|id| format!("{id}\n")).collect())?;
         let mut i = 0;
         for id in ids {
             let rest = out.get(i..).unwrap_or_default();

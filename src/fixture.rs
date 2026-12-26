@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::analyze::analyze;
+use crate::fakes;
+use crate::lang::is_test_file;
 use crate::model::{ChangeSet, FileChange, Report};
 
 #[derive(Debug, Deserialize)]
@@ -74,15 +76,33 @@ fn load_any(before: &Path, after: &Path) -> Result<ChangeSet> {
     walk(before, before, &mut paths)?;
     walk(after, after, &mut paths)?;
     let mut files = Vec::new();
+    let mut same = Vec::new();
     for p in paths {
         let b = std::fs::read(before.join(&p)).ok();
         let a = std::fs::read(after.join(&p)).ok();
         if b == a {
+            if a.is_some() && is_test_file(&p) {
+                same.push(p);
+            }
             continue;
         }
         files.push(FileChange { path: p, before: b, after: a });
     }
-    Ok(ChangeSet { files })
+    let mut cs = ChangeSet { files };
+    // Changed source code may answer a test the change left alone: add those tests, read
+    // again only then, with the same content on both sides.
+    if !same.is_empty()
+        && let Some(want) = fakes::wanted(&cs)
+    {
+        for p in same.into_iter().filter(|p| want.wants_path(p)).take(fakes::MAX_UNCHANGED_TESTS) {
+            if let Ok(bytes) = std::fs::read(after.join(&p))
+                && want.wants(&p, &bytes)
+            {
+                cs.files.push(FileChange { path: p, before: Some(bytes.clone()), after: Some(bytes) });
+            }
+        }
+    }
+    Ok(cs)
 }
 
 pub struct CaseResult {
