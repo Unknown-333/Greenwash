@@ -1354,6 +1354,46 @@ impl<'r, 'x> Engine<'r, 'x> {
         None
     }
 
+    /// Checks that ran every time in the base and now run only on some paths: under
+    /// a new `if`, after a new conditional `return`, or after a new `continue` in a
+    /// loop over a literal table. `same` pairs each kept check of `bt` with its copy
+    /// in `at`. When no check of `at` runs every time any more, the test is reported
+    /// as disabled and true is returned; else each such check is a weakened one.
+    /// A plain test folded into a table test is left alone: its `if`s pick rows.
+    fn newly_guarded(&mut self, bt: &TestCase, at: &TestCase, same: &[(usize, usize)]) -> bool {
+        if bt.param.is_none() && at.param.is_some() {
+            return false;
+        }
+        let newly: Vec<(usize, usize)> = same
+            .iter()
+            .copied()
+            .filter(|&(i, j)| bt.assertions[i].guard.is_none() && at.assertions[j].guard.is_some())
+            .collect();
+        let Some(&(_, first)) = newly.first() else { return false };
+        let every_time = at.assertions.iter().any(|y| real(y) && y.guard.is_none());
+        if !every_time {
+            let (g, l) = at.assertions[first].guard.unwrap_or((crate::suite::Guard::If, at.line));
+            self.report.push(Item {
+                rule: Rule::DisabledTest,
+                file: at.file.clone(),
+                line: l,
+                test: at.full.clone(),
+                before_line: Some(bt.line),
+                before: bt.header.clone(),
+                after_line: Some(at.line),
+                after: at.header.clone(),
+                why: format!("every check {}", g.why(l)),
+            });
+            return true;
+        }
+        for (i, j) in newly {
+            let (x, y) = (&bt.assertions[i], &at.assertions[j]);
+            let (g, l) = y.guard.unwrap_or((crate::suite::Guard::If, y.line));
+            self.weakened(bt, at, x, Some(y), format!("the check {}", g.why(l)));
+        }
+        false
+    }
+
     fn push_disabled(&mut self, bt: &TestCase, at: &TestCase, why: String) {
         self.report.push(Item {
             rule: Rule::DisabledTest,
@@ -1393,6 +1433,7 @@ impl<'r, 'x> Engine<'r, 'x> {
             // with local variables inlined (a renamed local is not a change).
             let mut used = vec![false; at.assertions.len()];
             let mut left = Vec::new();
+            let mut same: Vec<(usize, usize)> = Vec::new();
             for (i, x) in bt.assertions.iter().enumerate() {
                 if !real(x) {
                     continue;
@@ -1402,7 +1443,10 @@ impl<'r, 'x> Engine<'r, 'x> {
                     !used[j] && at.assertions[j].level >= x.level && at.assertions[j].canon() == c
                 });
                 match hit {
-                    Some(j) => used[j] = true,
+                    Some(j) => {
+                        used[j] = true;
+                        same.push((i, j));
+                    }
                     None => left.push(i),
                 }
             }
@@ -1415,11 +1459,15 @@ impl<'r, 'x> Engine<'r, 'x> {
                 match hit {
                     Some(j) => {
                         used[j] = true;
+                        same.push((i, j));
                         false
                     }
                     None => true,
                 }
             });
+            if self.newly_guarded(bt, at, &same) {
+                continue;
+            }
             let exact = used.clone();
             states.push(PairState { bi, ai, left, exact, used });
         }

@@ -23,6 +23,151 @@ pub struct Assertion {
     /// The subject is a block of code (Python `with pytest.raises(E): ...`), so the
     /// check is identified by what it expects, not by that code.
     pub loose_subject: bool,
+    /// The check runs only on some paths through the test: what decides that and
+    /// on which line. `None` when it runs every time the test does.
+    pub guard: Option<(Guard, usize)>,
+}
+
+/// Why a check runs only on some paths through its test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guard {
+    /// It sits in a branch of an `if` whose other branches check nothing.
+    If,
+    /// It comes after an `if` that can end the test (`return`) and checks nothing.
+    Return,
+    /// It comes after an `if` that can move on to the next row of a literal
+    /// table (`continue`, `break`) and checks nothing.
+    Skip,
+}
+
+impl Guard {
+    pub fn why(self, line: usize) -> String {
+        match self {
+            Guard::If => format!("now runs only when the `if` on line {line} holds, and its other branch checks nothing"),
+            Guard::Return => format!("now comes after the conditional `return` on line {line}: the test can end before it runs"),
+            Guard::Skip => format!("now comes after the conditional `continue` or `break` on line {line}: rows of the table can skip it"),
+        }
+    }
+}
+
+/// Of the branches of one `if` (each with the checks walked in it, and whether it
+/// fails the test by itself, as `throw` does), the checks of a branch run only
+/// when the condition says so unless another branch checks something too. Then
+/// every path makes some check: `if (win) {...} else {...}` per platform.
+pub fn guard_branches(branches: &mut [(Vec<Assertion>, bool)], line: usize) {
+    let checks: Vec<bool> = branches.iter().map(|(v, fails)| *fails || v.iter().any(|a| a.level >= 1)).collect();
+    for (i, (v, _)) in branches.iter_mut().enumerate() {
+        if checks.iter().enumerate().any(|(k, c)| k != i && *c) {
+            continue;
+        }
+        for a in v.iter_mut().filter(|a| a.guard.is_none()) {
+            a.guard = Some((Guard::If, line));
+        }
+    }
+}
+
+/// A plain assignment to a local name, written as a statement of the test body
+/// itself (not in a branch, a loop or a nested function): `t = 36`, `let t = f()`.
+#[derive(Clone, Debug)]
+pub struct Bind {
+    pub name: String,
+    pub line: usize,
+    /// The value, when it is one constant token (`36`, `S:text`, `true`, `None`).
+    pub value: Option<String>,
+}
+
+/// The lines where `name` appears in `body` as a node of one of `kinds`.
+pub fn name_lines(body: tree_sitter::Node, src: &str, name: &str, kinds: &[&str]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        if kinds.contains(&n.kind()) && src.get(n.byte_range()) == Some(name) {
+            out.push(n.start_position().row + 1);
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out
+}
+
+/// Is this token a constant: a number, a string, or a boolean or null word?
+pub fn const_token(t: &str) -> bool {
+    t.starts_with("S:")
+        || t.parse::<f64>().is_ok()
+        || matches!(t, "true" | "false" | "True" | "False" | "None" | "null" | "undefined" | "nil")
+}
+
+/// Is this token a plain name (not a constant, an operator or a string)?
+fn is_name(t: &str) -> bool {
+    let mut c = t.chars();
+    c.next().is_some_and(|f| f.is_alphabetic() || f == '_' || f == '$')
+        && t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        && !const_token(t)
+}
+
+fn same_const(a: &str, b: &str) -> bool {
+    a == b || matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Does a check of `family` on the constant `lit` pass whatever the code does?
+fn passes_on(family: &str, lit: &str, expected: &[String]) -> bool {
+    match family {
+        "eq" => matches!(expected, [e] if same_const(e, lit)),
+        "truthy" => matches!(lit, "true" | "True"),
+        "falsy" => matches!(lit, "false" | "False"),
+        "none" => matches!(lit, "None" | "null" | "nil"),
+        _ => false,
+    }
+}
+
+/// Lower to level 0 the checks whose subject is a local that holds a constant
+/// when the check runs: the last plain assignment before the check gave it that
+/// constant, and the name is used nowhere but in its plain assignments and in
+/// checks (so no callback, loop, branch or reference can have changed it).
+/// `uses(name)` gives the lines where the name appears in the test body.
+/// `const t = 36; total([10, 20]); expect(t).toEqual(36)` checks nothing.
+pub fn flag_constant_subjects(assertions: &mut [Assertion], binds: &[Bind], uses: &dyn Fn(&str) -> Vec<usize>) {
+    if !binds.iter().any(|b| b.value.is_some()) {
+        return;
+    }
+    let value_at = |name: &str, line: usize| -> Option<(String, usize)> {
+        let mine: Vec<&Bind> = binds.iter().filter(|b| b.name == name).collect();
+        if mine.is_empty() || mine.iter().any(|b| b.line == line) {
+            return None;
+        }
+        let last = mine.iter().filter(|b| b.line < line).max_by_key(|b| b.line)?;
+        Some((last.value.clone()?, last.line))
+    };
+    let check_lines: Vec<usize> = assertions.iter().map(|a| a.line).collect();
+    let mut checked: Vec<(String, bool)> = Vec::new();
+    let mut only_checked = |name: &str| -> bool {
+        if let Some((_, ok)) = checked.iter().find(|(n, _)| n == name) {
+            return *ok;
+        }
+        let ok = uses(name).iter().all(|l| check_lines.contains(l) || binds.iter().any(|b| b.name == name && b.line == *l));
+        checked.push((name.to_string(), ok));
+        ok
+    };
+    for a in assertions.iter_mut() {
+        let [name] = a.subject.as_slice() else { continue };
+        if a.level == 0 || !is_name(name) {
+            continue;
+        }
+        let name = name.clone();
+        let Some((lit, at)) = value_at(&name, a.line) else { continue };
+        let expected = match a.expected.as_slice() {
+            [e] if is_name(e) => match value_at(e, a.line) {
+                Some((v, _)) if only_checked(e) => vec![v],
+                _ => continue,
+            },
+            e => e.to_vec(),
+        };
+        if passes_on(&a.family, &lit, &expected) && only_checked(&name) {
+            a.level = 0;
+            let shown = lit.strip_prefix("S:").map(|s| format!("'{s}'")).unwrap_or(lit);
+            a.note = Some(format!("checks a constant: `{name}` is set to {shown} on line {at}"));
+        }
+    }
 }
 
 impl Assertion {
@@ -81,6 +226,9 @@ impl Assertion {
             self.level = 0;
             self.note = Some(r.to_string());
         }
+        if self.guard.is_none() {
+            self.guard = ctx.guard;
+        }
     }
 }
 
@@ -95,6 +243,8 @@ pub struct Ctx {
     /// awaits nor returns: the test can end before the callback runs.
     pub floating: bool,
     pub depth: u8,
+    /// The checks from here on run only on some paths (see `Guard`).
+    pub guard: Option<(Guard, usize)>,
 }
 
 /// The values of one row of a parameter table.

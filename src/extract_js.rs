@@ -167,6 +167,57 @@ fn returns(branch: Node) -> bool {
     branch.kind() == "return_statement" || named_children(branch).iter().any(|x| x.kind() == "return_statement")
 }
 
+/// Does this code hold a `return`, outside nested functions?
+fn returns_here(node: Node) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "return_statement" {
+            return true;
+        }
+        if n != node && (is_fn(n) || matches!(n.kind(), "function_declaration" | "class_declaration" | "method_definition")) {
+            continue;
+        }
+        stack.extend(named_children(n));
+    }
+    false
+}
+
+/// Plain assignments that are statements of the test body itself:
+/// `const t = 36;`, `let t;`, `t = 36;`.
+fn plain_binds(body: Node, src: &str, toks: impl Fn(Node) -> Vec<String>) -> Vec<crate::suite::Bind> {
+    let mut out = Vec::new();
+    if body.kind() != "statement_block" {
+        return out;
+    }
+    let constant = |v: Option<Node>| {
+        let t = toks(v?);
+        match t.as_slice() {
+            [one] if crate::suite::const_token(one) => Some(one.clone()),
+            _ => None,
+        }
+    };
+    for st in named_children(body) {
+        match st.kind() {
+            "lexical_declaration" | "variable_declaration" => {
+                for d in named_children(st).into_iter().filter(|d| d.kind() == "variable_declarator") {
+                    if let Some(n) = d.child_by_field_name("name").filter(|n| n.kind() == "identifier") {
+                        let value = d.child_by_field_name("value");
+                        out.push(crate::suite::Bind { name: text(n, src).to_string(), line: line(d), value: constant(value) });
+                    }
+                }
+            }
+            "expression_statement" => {
+                let Some(e) = named_children(st).into_iter().find(|c| c.kind() == "assignment_expression") else { continue };
+                if let Some(l) = e.child_by_field_name("left").filter(|l| l.kind() == "identifier") {
+                    out.push(crate::suite::Bind { name: text(l, src).to_string(), line: line(e), value: constant(e.child_by_field_name("right")) });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The first parameter of a function, without a TypeScript annotation wrapper.
 fn first_param(f: Node) -> Option<Node> {
     if let Some(p) = f.child_by_field_name("parameter") {
@@ -817,6 +868,9 @@ impl<'a, 't> Js<'a, 't> {
         if let (Some(f), Some(b)) = (func, body) {
             let w = Walker { js: self, test_body: b, params: &params };
             w.walk(b, Ctx::default(), &mut assertions);
+            let binds = plain_binds(b, src, |n| self.toks(n));
+            const NAMES: &[&str] = &["identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"];
+            crate::suite::flag_constant_subjects(&mut assertions, &binds, &|name| crate::suite::name_lines(b, src, name, NAMES));
             early_return = w.early_return(b);
             ctx_skip = self.ctx_skip(f, b).or_else(|| frameworks::runtime_skip(self, f, b));
         }
@@ -885,6 +939,7 @@ impl<'a, 't> Js<'a, 't> {
             text: snippet(at, src),
             line: line(at),
             loose_subject: false,
+            guard: None,
         };
         if let Some(sn) = s {
             let lit = is_literal(sn, src);
@@ -950,7 +1005,11 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     out.extend(v);
                     return;
                 }
-                let c = Ctx { floating: ctx.floating || self.floating_chain(node), ..ctx };
+                let c = Ctx {
+                    floating: ctx.floating || self.floating_chain(node),
+                    dead: ctx.dead || self.empty_iteration(node),
+                    ..ctx
+                };
                 for ch in named_children(node) {
                     self.walk(ch, c, out);
                 }
@@ -974,19 +1033,42 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             "statement_block" | "program" | "switch_body" => {
                 let mut c = ctx;
                 for st in named_children(node) {
+                    let before = out.len();
                     self.walk(st, c, out);
                     if matches!(st.kind(), "return_statement" | "throw_statement") || self.always_returns(st) {
                         c.unreachable = true;
+                    } else if c.guard.is_none()
+                        && !out[before..].iter().any(|a| a.level >= 1)
+                        && let Some(g) = self.leaves_if(st)
+                    {
+                        c.guard = Some((g, line(st)));
                     }
                 }
             }
             "if_statement" => {
                 let (f, t) = node.child_by_field_name("condition").map(|c| const_bool(c, self.src())).unwrap_or((false, false));
-                if let Some(cons) = node.child_by_field_name("consequence") {
-                    self.walk(cons, Ctx { dead: ctx.dead || f, ..ctx }, out);
+                let mut branches = Vec::new();
+                for (part, dead) in [("consequence", f), ("alternative", t)] {
+                    if let Some(b) = node.child_by_field_name(part) {
+                        let mut v = Vec::new();
+                        self.walk(b, Ctx { dead: ctx.dead || dead, ..ctx }, &mut v);
+                        branches.push((v, contains_kind(b, &["throw_statement"])));
+                    }
                 }
-                if let Some(alt) = node.child_by_field_name("alternative") {
-                    self.walk(alt, Ctx { dead: ctx.dead || t, ..ctx }, out);
+                // With a constant condition one branch always runs: that is not a guard.
+                if !(f || t) {
+                    crate::suite::guard_branches(&mut branches, line(node));
+                }
+                for (v, _) in branches {
+                    out.extend(v);
+                }
+            }
+            "for_in_statement"
+                if node.child_by_field_name("right").is_some_and(|r| self.empty_array(r)) =>
+            {
+                // `for (const x of [])`: the body never runs.
+                for ch in named_children(node) {
+                    self.walk(ch, Ctx { dead: true, ..ctx }, out);
                 }
             }
             "try_statement" => {
@@ -998,11 +1080,13 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                         v.is_empty()
                     }
                 });
+                // `finally { return }` throws away whatever the body threw.
+                let fin_returns = node.child_by_field_name("finalizer").is_some_and(returns_here);
                 if let Some(b) = node.child_by_field_name("body") {
-                    self.walk(b, Ctx { swallow: ctx.swallow || swallow, ..ctx }, out);
+                    self.walk(b, Ctx { swallow: ctx.swallow || swallow || fin_returns, ..ctx }, out);
                 }
                 if let Some(h) = handler {
-                    self.walk(h, ctx, out);
+                    self.walk(h, Ctx { swallow: ctx.swallow || fin_returns, ..ctx }, out);
                 }
                 if let Some(f) = node.child_by_field_name("finalizer") {
                     self.walk(f, ctx, out);
@@ -1046,6 +1130,89 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             .entry(self.test_body.id())
             .or_insert_with(|| references(&lang::tokens(self.test_body, self.src(), self.js.lang)));
         refs.get(name).copied().unwrap_or(0)
+    }
+
+    /// An empty array literal: `[]`.
+    fn empty_array(&self, n: Node) -> bool {
+        let n = unparen(n);
+        n.kind() == "array" && named_children(n).iter().all(|c| c.kind() == "comment")
+    }
+
+    /// `[].forEach(cb)`: the callback never runs.
+    fn empty_iteration(&self, call: Node) -> bool {
+        const EACH: &[&str] = &["forEach", "map", "filter", "some", "every", "find", "findIndex", "flatMap", "reduce", "reduceRight"];
+        call.child_by_field_name("function").filter(|f| f.kind() == "member_expression").is_some_and(|f| {
+            f.child_by_field_name("object").is_some_and(|o| self.empty_array(o))
+                && f.child_by_field_name("property").is_some_and(|p| EACH.contains(&text(p, self.src())))
+        })
+    }
+
+    /// `if (cond) return;` in the test itself, or `if (cond) continue;` in a loop
+    /// over a literal table: an `if` without `else` whose branch only leaves. What
+    /// comes after it in the same block runs only on some paths.
+    fn leaves_if(&self, st: Node<'t>) -> Option<crate::suite::Guard> {
+        use crate::suite::Guard;
+        if st.kind() != "if_statement" || st.child_by_field_name("alternative").is_some() {
+            return None;
+        }
+        if st.child_by_field_name("condition").is_some_and(|c| const_bool(c, self.src()) != (false, false)) {
+            return None;
+        }
+        let cons = st.child_by_field_name("consequence")?;
+        let last = if cons.kind() == "statement_block" {
+            let kids: Vec<Node> = named_children(cons).into_iter().filter(|c| c.kind() != "comment").collect();
+            if kids.iter().any(|k| contains_kind(*k, &["throw_statement"])) {
+                return None;
+            }
+            *kids.last()?
+        } else {
+            cons
+        };
+        match last.kind() {
+            "return_statement" => {
+                let mut up = self.js.parents.of(st);
+                while let Some(p) = up {
+                    if is_fn(p) || matches!(p.kind(), "function_declaration" | "method_definition" | "generator_function_declaration") {
+                        if p.child_by_field_name("body") == Some(self.test_body) {
+                            return Some(Guard::Return);
+                        }
+                        // `cases.forEach((c) => { if (...) return; ... })` skips a row.
+                        let call = self.js.parents.of(p).and_then(|a| self.js.parents.of(a)).filter(|c| c.kind() == "call_expression")?;
+                        let f = call.child_by_field_name("function").filter(|f| f.kind() == "member_expression")?;
+                        let each = f.child_by_field_name("property").is_some_and(|x| text(x, self.src()) == "forEach");
+                        let table = f.child_by_field_name("object").is_some_and(|o| self.literal_table(o));
+                        return (each && table).then_some(Guard::Skip);
+                    }
+                    up = self.js.parents.of(p);
+                }
+                None
+            }
+            "continue_statement" | "break_statement" => {
+                let mut up = self.js.parents.of(st);
+                while let Some(p) = up {
+                    match p.kind() {
+                        "for_in_statement" => {
+                            let table = p.child_by_field_name("right").is_some_and(|r| self.literal_table(r));
+                            return table.then_some(Guard::Skip);
+                        }
+                        "for_statement" | "while_statement" | "do_statement" | "switch_statement" => return None,
+                        k if is_fn(p) || k == "function_declaration" => return None,
+                        _ => up = self.js.parents.of(p),
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// An array literal, or a name declared in an enclosing block as one.
+    fn literal_table(&self, n: Node<'t>) -> bool {
+        let n = self.js.table_value(unparen(n));
+        if n.kind() == "array" {
+            return true;
+        }
+        n.kind() == "identifier" && self.js.scoped_value(n).is_some_and(|v| self.js.table_value(v).kind() == "array")
     }
 
     /// `if (true) return;` ends the test as surely as a bare `return`.

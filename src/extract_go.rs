@@ -821,6 +821,43 @@ fn binding_sides(n: Node) -> (Vec<Node>, Vec<Node>) {
     }
 }
 
+/// Plain assignments that are statements of the test body itself:
+/// `got := 36.0`, `got = 36.0`, `var got = 36.0`.
+fn plain_binds(body: Node, src: &str, toks: impl Fn(Node) -> Vec<String>) -> Vec<crate::suite::Bind> {
+    let mut out = Vec::new();
+    for st in stmts(body) {
+        let specs = match st.kind() {
+            "short_var_declaration" | "assignment_statement" => vec![st],
+            "var_declaration" => {
+                let mut v = Vec::new();
+                for c in named_children(st) {
+                    match c.kind() {
+                        "var_spec" => v.push(c),
+                        "var_spec_list" => v.extend(named_children(c).into_iter().filter(|x| x.kind() == "var_spec")),
+                        _ => {}
+                    }
+                }
+                v
+            }
+            _ => continue,
+        };
+        for s in specs {
+            let (left, right) = binding_sides(s);
+            for (i, l) in left.iter().enumerate() {
+                if l.kind() != "identifier" {
+                    continue;
+                }
+                let value = (right.len() == left.len()).then(|| toks(right[i])).and_then(|t| match t.as_slice() {
+                    [one] if crate::suite::const_token(one) => Some(one.clone()),
+                    _ => None,
+                });
+                out.push(crate::suite::Bind { name: text(*l, src).to_string(), line: line(s), value });
+            }
+        }
+    }
+    out
+}
+
 /// A subtest `t.Run("name", func(t *testing.T) { ... })` with a constant name.
 struct Sub<'t> {
     call: Node<'t>,
@@ -857,6 +894,8 @@ impl<'a, 't> Go<'a, 't> {
         let w = Walker::new(self, scope, skip_ids);
         let mut assertions = Vec::new();
         w.walk(body, Ctx::default(), &mut assertions);
+        let binds = plain_binds(body, src, |n| self.toks(n));
+        crate::suite::flag_constant_subjects(&mut assertions, &binds, &|name| crate::suite::name_lines(body, src, name, &["identifier"]));
 
         let table = self.table(body, &w);
         let (mut locals, consts) = self.resolved_locals(body, &w.skip_ids);
@@ -1020,6 +1059,7 @@ impl<'a, 't> Go<'a, 't> {
             text: lang::first_line(comments[i], self.src),
             line: line(comments[i]),
             loose_subject: false,
+            guard: None,
         });
         t
     }
@@ -1660,12 +1700,76 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         let mut c = ctx;
         for st in stmts(block) {
             let failing = skip_fails && st.kind() == "expression_statement" && self.stmt_fails(st, 0);
+            let before = out.len();
             if !failing {
                 self.walk(st, c, out);
             }
             if self.exits(st) {
                 c.unreachable = true;
+            } else if c.guard.is_none()
+                && !out[before..].iter().any(|a| a.level >= 1)
+                && let Some(g) = self.leaves_if(st)
+            {
+                c.guard = Some((g, line(st)));
             }
+        }
+    }
+
+    /// `if cond { return }` in the test itself, or `if cond { continue }` in a loop
+    /// over a literal table: an `if` without `else` whose block only leaves and
+    /// does not fail. What comes after it in the same block runs only on some
+    /// paths. `if !assert.NoError(t, err) { return }` leaves only after a failure.
+    fn leaves_if(&self, st: Node<'t>) -> Option<crate::suite::Guard> {
+        use crate::suite::Guard;
+        if st.kind() != "if_statement" || st.child_by_field_name("alternative").is_some() {
+            return None;
+        }
+        let cond = st.child_by_field_name("condition")?;
+        if matches!(unparen(cond).kind(), "true" | "false") || self.is_check_cond(cond) {
+            return None;
+        }
+        // The caller saw no check in it; a failing call was read as the `if`'s own check.
+        let cons = st.child_by_field_name("consequence")?;
+        if self.fails(cons) {
+            return None;
+        }
+        let last = *stmts(cons).last()?;
+        let mut up = st.parent();
+        let is_fn = |k: &str| matches!(k, "function_declaration" | "method_declaration" | "func_literal");
+        match last.kind() {
+            "return_statement" => {
+                while let Some(p) = up {
+                    if is_fn(p.kind()) {
+                        // The test, or a subtest `t.Run(name, func(t *testing.T) {...})`.
+                        let subtest = p.kind() == "func_literal"
+                            && p.parent().and_then(|a| a.parent()).is_some_and(|c| c.kind() == "call_expression" && callee(c, self.src()).1 == "Run");
+                        return (p.kind() != "func_literal" || subtest).then_some(Guard::Return);
+                    }
+                    up = p.parent();
+                }
+                None
+            }
+            "continue_statement" | "break_statement" => {
+                while let Some(p) = up {
+                    match p.kind() {
+                        "for_statement" => {
+                            let range = named_children(p).into_iter().find(|c| c.kind() == "range_clause")?;
+                            let right = range.child_by_field_name("right")?;
+                            let mut f = p.parent();
+                            while let Some(x) = f.filter(|x| !is_fn(x.kind())) {
+                                f = x.parent();
+                            }
+                            let body = f.and_then(|x| x.child_by_field_name("body"))?;
+                            return self.go.resolve_table(right, body).map(|_| Guard::Skip);
+                        }
+                        "expression_switch_statement" | "type_switch_statement" | "select_statement" => return None,
+                        k if is_fn(k) => return None,
+                        _ => up = p.parent(),
+                    }
+                }
+                None
+            }
+            _ => None,
         }
     }
 
@@ -1682,26 +1786,47 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             "true" => (false, true),
             _ => (false, false),
         };
+        // Per branch: the checks its condition makes (a failing branch), then the
+        // checks inside it. Only the latter can depend on the condition.
+        let mut made: Vec<Vec<Assertion>> = Vec::new();
+        let mut branches: Vec<(Vec<Assertion>, bool)> = Vec::new();
         if let Some(cons) = node.child_by_field_name("consequence") {
             let fails = self.fails(cons);
+            let mut m = Vec::new();
             if fails && !is_check {
                 let v = self.cond_checks(cond, false, node);
-                self.push_all(v, ctx, out);
+                self.push_all(v, ctx, &mut m);
             }
-            self.walk_block(cons, Ctx { dead: ctx.dead || never, ..ctx }, fails, out);
+            let mut v = Vec::new();
+            self.walk_block(cons, Ctx { dead: ctx.dead || never, ..ctx }, fails, &mut v);
+            made.push(m);
+            branches.push((v, fails));
         }
         if let Some(alt) = node.child_by_field_name("alternative") {
             let actx = Ctx { dead: ctx.dead || always, ..ctx };
+            let (mut m, mut v) = (Vec::new(), Vec::new());
+            let mut fails = false;
             if alt.kind() == "block" {
-                let fails = self.fails(alt);
+                fails = self.fails(alt);
                 if fails && !is_check {
-                    let v = self.cond_checks(cond, true, node);
-                    self.push_all(v, ctx, out);
+                    let c = self.cond_checks(cond, true, node);
+                    self.push_all(c, ctx, &mut m);
                 }
-                self.walk_block(alt, actx, fails, out);
+                self.walk_block(alt, actx, fails, &mut v);
             } else {
-                self.walk(alt, actx, out);
+                self.walk(alt, actx, &mut v);
             }
+            made.push(m);
+            branches.push((v, fails));
+        }
+        // A constant condition, or one that is itself a check (it fails the test
+        // when the branch is skipped), guards nothing.
+        if !(never || always || is_check) {
+            crate::suite::guard_branches(&mut branches, line(node));
+        }
+        for (m, (v, _)) in made.into_iter().zip(branches) {
+            out.extend(m);
+            out.extend(v);
         }
     }
 
@@ -2452,6 +2577,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             text: t,
             line: line(at),
             loose_subject: false,
+            guard: None,
         }
     }
 }

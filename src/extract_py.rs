@@ -568,6 +568,8 @@ impl<'a, 't> Py<'a, 't> {
         };
         let mut assertions = Vec::new();
         walker.walk(body, Ctx::default(), &mut assertions);
+        let binds = plain_binds(body, src, |n| self.toks(n));
+        crate::suite::flag_constant_subjects(&mut assertions, &binds, &|name| crate::suite::name_lines(body, src, name, &["identifier"]));
         // The test's own locals come first, so they win over a helper's local of
         // the same name; a fixture parameter is never replaced by a helper's local.
         let mut locals = self.locals(body);
@@ -920,6 +922,7 @@ impl<'a, 't> Py<'a, 't> {
             text: snippet(at, self.src),
             line: line(at),
             loose_subject: false,
+            guard: None,
         };
         if family == "eq" || family == "not_eq" {
             if !a.subject.is_empty() && a.subject == a.expected {
@@ -1240,22 +1243,46 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             "block" | "module" => {
                 let mut c = ctx;
                 for st in named_children(node) {
+                    let before = out.len();
                     self.walk(st, c, out);
                     if matches!(st.kind(), "return_statement" | "raise_statement") || self.always_exits(st) {
                         c.unreachable = true;
+                    } else if c.guard.is_none()
+                        && !out[before..].iter().any(|a| a.level >= 1)
+                        && let Some(g) = self.leaves_if(st)
+                    {
+                        c.guard = Some((g, line(st)));
                     }
                 }
             }
             "if_statement" => {
                 let cond = node.child_by_field_name("condition");
                 let (f, t) = cond.map(|c| self.const_bool(c)).unwrap_or((false, false));
+                let mut branches = Vec::new();
                 if let Some(cons) = node.child_by_field_name("consequence") {
-                    self.walk(cons, Ctx { dead: ctx.dead || f, ..ctx }, out);
+                    let mut v = Vec::new();
+                    self.walk(cons, Ctx { dead: ctx.dead || f, ..ctx }, &mut v);
+                    branches.push((v, contains_kind(cons, &["raise_statement"])));
                 }
                 for alt in named_children(node) {
                     if matches!(alt.kind(), "elif_clause" | "else_clause") {
-                        self.walk(alt, Ctx { dead: ctx.dead || t, ..ctx }, out);
+                        let mut v = Vec::new();
+                        self.walk(alt, Ctx { dead: ctx.dead || t, ..ctx }, &mut v);
+                        branches.push((v, contains_kind(alt, &["raise_statement"])));
                     }
+                }
+                // With a constant condition one branch always runs: that is not a guard.
+                if !(f || t) {
+                    crate::suite::guard_branches(&mut branches, line(node));
+                }
+                for (v, _) in branches {
+                    out.extend(v);
+                }
+            }
+            "for_statement" if node.child_by_field_name("right").is_some_and(|r| empty_iterable(r, src)) => {
+                // `for _ in []:` never runs its body.
+                for ch in named_children(node) {
+                    self.walk(ch, Ctx { dead: true, ..ctx }, out);
                 }
             }
             "try_statement" => {
@@ -1279,11 +1306,15 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                         && !contains_kind(*p, &["raise_statement"])
                         && !self.handler_checks(*p)
                 });
+                // `finally: return` throws away whatever the rest of the `try` raised.
+                let fin_returns = parts.iter().any(|p| p.kind() == "finally_clause" && returns_here(*p));
                 for p in parts {
                     if p.kind() == "block" {
-                        self.walk(p, Ctx { swallow: ctx.swallow || swallow, ..ctx }, out);
-                    } else {
+                        self.walk(p, Ctx { swallow: ctx.swallow || swallow || fin_returns, ..ctx }, out);
+                    } else if p.kind() == "finally_clause" {
                         self.walk(p, ctx, out);
+                    } else {
+                        self.walk(p, Ctx { swallow: ctx.swallow || fin_returns, ..ctx }, out);
                     }
                 }
             }
@@ -1426,6 +1457,49 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             return (!t, t);
         }
         (false, false)
+    }
+
+    /// `if cond: return` in the test itself, or `if cond: continue` in a loop over
+    /// a literal table: an `if` without `elif` or `else` whose block only leaves.
+    /// What comes after it in the same block runs only on some paths.
+    fn leaves_if(&self, st: Node<'t>) -> Option<crate::suite::Guard> {
+        use crate::suite::Guard;
+        if st.kind() != "if_statement" || named_children(st).iter().any(|c| matches!(c.kind(), "elif_clause" | "else_clause")) {
+            return None;
+        }
+        if st.child_by_field_name("condition").is_some_and(|c| self.const_bool(c) != (false, false)) {
+            return None;
+        }
+        let kids: Vec<Node> = named_children(st.child_by_field_name("consequence")?).into_iter().filter(|c| c.kind() != "comment").collect();
+        if kids.iter().any(|k| contains_kind(*k, &["raise_statement"])) {
+            return None;
+        }
+        let mut up = st.parent();
+        match kids.last()?.kind() {
+            "return_statement" => {
+                while let Some(p) = up {
+                    if matches!(p.kind(), "function_definition" | "lambda" | "class_definition") {
+                        return (p.child_by_field_name("body") == Some(self.test_body)).then_some(Guard::Return);
+                    }
+                    up = p.parent();
+                }
+                None
+            }
+            "continue_statement" | "break_statement" => {
+                while let Some(p) = up {
+                    match p.kind() {
+                        "for_statement" => {
+                            let table = p.child_by_field_name("right").is_some_and(|r| self.py.fixed_list(r, self.test_body));
+                            return table.then_some(Guard::Skip);
+                        }
+                        "while_statement" | "function_definition" | "lambda" | "class_definition" => return None,
+                        _ => up = p.parent(),
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     /// `if True: return` (any constant-true condition whose block returns or
@@ -1758,6 +1832,48 @@ fn mutated(flat: &str, name: &str) -> bool {
         .iter()
         .any(|m| flat.contains(&format!("{name}{m}")))
         || flat.contains(&format!("del{name}"))
+}
+
+/// An iterable that is empty as written: `[]`, `()`, `{}`, `""`, `range(0)`.
+fn empty_iterable(n: Node, src: &str) -> bool {
+    let n = unparen(n);
+    match n.kind() {
+        "list" | "tuple" | "set" | "dictionary" => named_children(n).iter().all(|c| c.kind() == "comment"),
+        "string" => named_children(n).iter().all(|c| matches!(c.kind(), "string_start" | "string_end")),
+        "call" => nospace(text(n, src)) == "range(0)",
+        _ => false,
+    }
+}
+
+/// Does this code hold a `return`, outside nested functions and classes?
+fn returns_here(node: Node) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "return_statement" => return true,
+            "function_definition" | "lambda" | "class_definition" => continue,
+            _ => stack.extend(named_children(n)),
+        }
+    }
+    false
+}
+
+/// Plain assignments that are statements of the test body itself: `t = 36`.
+fn plain_binds(body: Node, src: &str, toks: impl Fn(Node) -> Vec<String>) -> Vec<crate::suite::Bind> {
+    let mut out = Vec::new();
+    for st in named_children(body).into_iter().filter(|s| s.kind() == "expression_statement") {
+        let Some(a) = named_children(st).into_iter().find(|c| c.kind() == "assignment") else { continue };
+        let Some(l) = a.child_by_field_name("left").filter(|l| l.kind() == "identifier") else { continue };
+        let value = a.child_by_field_name("right").filter(|r| r.kind() != "assignment").and_then(|r| {
+            let t = toks(r);
+            match t.as_slice() {
+                [one] if crate::suite::const_token(one) => Some(one.clone()),
+                _ => None,
+            }
+        });
+        out.push(crate::suite::Bind { name: text(l, src).to_string(), line: line(a), value });
+    }
+    out
 }
 
 pub fn substitute(toks: &[String], binds: &[(String, Vec<String>)]) -> Vec<String> {
