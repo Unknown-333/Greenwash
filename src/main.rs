@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 use greenwash::model::{Item, Report};
-use greenwash::{agents, analyze, config, fixture, git::Repo, hooks, report};
+use greenwash::{agents, analyze, config, fixture, git::Repo, hooks, report, scan};
 
 const ROOT_HELP: &str = "\
 Examples:
@@ -32,6 +32,13 @@ Examples:
   greenwash check --base HEAD~1 --head HEAD --format json
 
 Exit codes: 0 clean (warnings allowed), 1 findings, 2 tool error.";
+
+const SCAN_HELP: &str = "\
+Examples:
+  greenwash scan              # the last 100 commits that touch tests
+  greenwash scan -n 500 main  # more history, on another branch
+
+Reads git history only; never runs the code. Exit codes: 0 nothing found, 1 findings, 2 error.";
 
 const COMPARE_HELP: &str = "\
 Paths inside each folder are read as repository paths, so the test-file names apply
@@ -102,6 +109,19 @@ enum Cmd {
         /// Also append the Markdown report to this file, for example "$GITHUB_STEP_SUMMARY".
         #[arg(long, value_name = "FILE")]
         summary: Option<PathBuf>,
+    },
+    /// Check each recent commit against its parent and list the ones that weakened tests.
+    #[command(after_help = SCAN_HELP)]
+    Scan {
+        /// Newest commit to scan: a commit, branch or tag.
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        /// How many commits that touch tests to check.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        commits: usize,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
     },
     /// Compare two folders laid out like a repository, without git.
     #[command(after_help = COMPARE_HELP)]
@@ -321,6 +341,20 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                 }
             }
             emit(&rep, &base_id, format, summary.as_deref())
+        }
+        Cmd::Scan { rev, commits, json } => {
+            let repo = Repo::discover(&std::env::current_dir()?)
+                .map_err(|e| anyhow!("{e:#}\n  `greenwash scan` needs git on PATH and must run inside a git checkout"))?;
+            let out = scan::scan(&repo, &rev, commits)?;
+            print!("{}", if json { scan::json(&out) } else { scan::text(&out, &rev) });
+            if let Some((commit, why)) = out.errors.first() {
+                eprintln!("greenwash: error: could not check {} commit(s); first: {commit}: {why}", out.errors.len());
+            }
+            if out.checked == 0 && repo.git(&["rev-parse", "--is-shallow-repository"])?.starts_with(b"true") {
+                eprintln!("greenwash: note: this is a shallow clone; fetch more history to scan it");
+            }
+            // Never report "clean" when some commit could not be read.
+            Ok(if !out.flagged.is_empty() { 1 } else if !out.errors.is_empty() { 2 } else { 0 })
         }
         Cmd::Compare { before, after, format, summary } => {
             // load_dirs names each missing folder or file itself.
