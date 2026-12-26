@@ -273,7 +273,7 @@ fn same_body(a: &str, b: &str) -> bool {
 
 /// Blank lines before the first text, which `first_diff` on trimmed text does not count.
 fn lead_lines(s: &str) -> usize {
-    s[..s.len() - s.trim_start().len()].matches('\n').count()
+    s.chars().take_while(|c| c.is_whitespace()).filter(|&c| c == '\n').count()
 }
 
 fn item(file: &str, line: usize, test: &str, before: (Option<usize>, &str), after: (Option<usize>, &str), why: String) -> Item {
@@ -323,7 +323,7 @@ fn backtick(text: &str, i: usize) -> Option<(String, usize)> {
         return None;
     }
     let mut out = String::new();
-    let mut chars = text[i + 1..].char_indices();
+    let mut chars = text.get(i + 1..)?.char_indices();
     while let Some((j, c)) = chars.next() {
         match c {
             '\\' => {
@@ -350,7 +350,7 @@ fn jest_entries(text: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     let (mut at, mut line, mut counted) = (0, 1, 0);
     let lines_to = |from: usize, to: usize| b[from..to].iter().filter(|c| **c == b'\n').count();
-    while let Some(off) = text[at..].find("exports[`") {
+    while let Some(off) = text.get(at..).and_then(|rest| rest.find("exports[`")) {
         let start = at + off;
         line += lines_to(counted, start);
         counted = start;
@@ -368,8 +368,9 @@ fn jest_entries(text: &str) -> Vec<Entry> {
             Some(x) => x,
             // An older or hand-written value: up to the end of the statement.
             None => {
-                let end = text[v..].find(";\n").map_or(text.len(), |e| v + e);
-                (text[v..end].to_string(), end)
+                let rest = text.get(v..).unwrap_or_default();
+                let value = rest.split_once(";\n").map_or(rest, |(value, _)| value);
+                (value.to_string(), v + value.len())
             }
         };
         let value_line = line + lines_to(start, v);
@@ -418,7 +419,7 @@ fn name_parts<'k>(name: &'k str, w: &Words) -> Vec<&'k str> {
         }
         for &s in &starts {
             for &e in ends.iter().filter(|&&e| e > s) {
-                let part = &v[s..e];
+                let Some(part) = v.get(s..e) else { continue };
                 if w.literals.contains(part) && !out.contains(&part) {
                     out.push(part);
                 }
@@ -478,7 +479,7 @@ fn jest(path: &str, before: &str, after: Option<&str>, ctx: &mut Ctx, report: &m
     for a in &added {
         let (an, _) = split_key(&a.key);
         added_tails.insert(an);
-        added_tails.extend(an.match_indices(' ').rev().take(NAME_WORDS).map(|(i, _)| &an[i + 1..]));
+        added_tails.extend(an.match_indices(' ').rev().take(NAME_WORDS).filter_map(|(i, _)| an.get(i + 1..)));
     }
     for e in &old {
         let (name, _) = split_key(&e.key);
@@ -559,8 +560,8 @@ fn jest(path: &str, before: &str, after: Option<&str>, ctx: &mut Ctx, report: &m
 fn insta_parts(text: &str) -> Option<(&str, &str, usize)> {
     let rest = text.strip_prefix("---\n")?;
     let end = if rest.starts_with("---\n") { 0 } else { rest.find("\n---\n")? + 1 };
-    let header = &rest[..end];
-    let body = &rest[end + 4..];
+    let (header, tail) = rest.split_at_checked(end)?;
+    let body = tail.get(4..)?;
     let line = 3 + header.matches('\n').count();
     Some((header, body, line))
 }
@@ -782,14 +783,15 @@ fn json_lists(v: &Value, path: &mut String, in_list: bool, out: &mut Lists) {
 /// The key of a YAML mapping line (`key: value`, `key:`), and its value.
 fn yaml_key(s: &str) -> Option<(&str, &str)> {
     let (key, rest) = if let Some(q @ ('"' | '\'')) = s.chars().next() {
-        let close = s[1..].find(q)? + 1;
-        (&s[1..close], s[close + 1..].trim_start())
+        let (key, rest) = s.strip_prefix(q)?.split_once(q)?;
+        (key, rest.trim_start())
     } else {
         if s.starts_with(['{', '[', '&', '*', '!', '|', '>', '%', '@', '`', '#']) {
             return None;
         }
         let i = s.find(": ").or_else(|| s.ends_with(':').then(|| s.len() - 1))?;
-        (s[..i].trim_end(), &s[i..])
+        let (key, rest) = s.split_at_checked(i)?;
+        (key.trim_end(), rest)
     };
     let value = rest.strip_prefix(':')?;
     if !(value.is_empty() || value.starts_with([' ', '\t'])) {
@@ -863,10 +865,10 @@ fn yaml_lists(text: &str) -> Lists {
                     path.push_str("[*]");
                 }
                 let nested = stack.iter().rev().skip(1).any(|l| l.seq);
-                let content = rest[1..].trim_start();
+                let content = rest.strip_prefix('-').unwrap_or(rest).trim_start();
                 let container = content.is_empty() || content == "-" || content.starts_with("- ") || yaml_key(content).is_some();
                 let base = stack.last().map_or(1, |l| l.base);
-                let list = &path[..base];
+                let list = path.get(..base).unwrap_or("$");
                 add(&mut out, list, 1, depth(list) <= MAX_LIST_DEPTH && (!nested || container));
                 if content.is_empty() {
                     break;
@@ -926,7 +928,7 @@ fn key_line(text: &str, path: &str) -> usize {
         return 1;
     }
     let found = text.find(&format!("\"{key}\"")).or_else(|| text.find(&format!("{key}:")));
-    found.map_or(1, |i| text[..i].matches('\n').count() + 1)
+    found.and_then(|i| text.get(..i)).map_or(1, |head| head.matches('\n').count() + 1)
 }
 
 fn test_data(path: &str, before: &[u8], after: &[u8], report: &mut Report) {
