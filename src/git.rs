@@ -9,13 +9,20 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::helpers::is_helper_file;
 use crate::settings::is_settings_file;
-use crate::lang::{decode, is_test_file};
+use crate::lang::{decode, is_test_file, lang_of};
+use crate::snapshots::{is_snapshot_file, is_test_data};
 use crate::model::{ChangeSet, FileChange};
 
-/// Files whose content the analyzer reads: tests, the helpers they share, and
-/// the settings that decide which tests run.
+/// Files that decide what the tests check: tests, the helpers they share, the
+/// settings that decide which tests run, snapshots and test data.
+pub fn affects_tests(path: &str) -> bool {
+    is_test_file(path) || is_helper_file(path) || is_settings_file(path) || is_snapshot_file(path) || is_test_data(path)
+}
+
+/// Files whose content the analyzer reads: those, and source code.
 pub(crate) fn loads(path: &str) -> bool {
-    is_test_file(path) || is_helper_file(path) || is_settings_file(path)
+    // A lossy name (not UTF-8) cannot be read back.
+    affects_tests(path) || (lang_of(path).is_some() && !path.contains('\u{fffd}'))
 }
 
 pub struct Repo {
@@ -58,7 +65,7 @@ fn utf8_path(raw: &[u8]) -> Result<String> {
 /// one oddly named document does not make a whole change uncheckable.
 fn listed_path(raw: &[u8]) -> Result<String> {
     let lossy = String::from_utf8_lossy(raw);
-    if loads(&lossy) { utf8_path(raw) } else { Ok(lossy.into_owned()) }
+    if affects_tests(&lossy) { utf8_path(raw) } else { Ok(lossy.into_owned()) }
 }
 
 /// One entry of `git diff --raw -z`. A side is `None` when there is no file there,

@@ -3,21 +3,22 @@
 //! ```toml
 //! # Paths (git-style globs, relative to the repo root) greenwash never checks.
 //! ignore = ["vendor/**", "tests/fixtures/**"]
+//! # Paths an agent may not edit (needs the early-block hook).
+//! protect = ["tests/**"]
+//! # Also fail on warnings: changed expected values, snapshots, timeouts, test data.
+//! strict = true
 //! ```
 //!
 //! The file is read from the base revision, never from the change being checked, so a change
 //! cannot loosen its own check: new ignores apply once the file is in the base. Only a small
-//! part of TOML is accepted (comments and one key, `ignore`, holding a list of strings);
-//! anything else is an error, so a typo never turns into a silent no-op.
+//! part of TOML is accepted (comments, the lists `ignore` and `protect`, and the boolean
+//! `strict`); anything else is an error, so a typo never turns into a silent no-op.
 
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::git::Repo;
-use crate::helpers::is_helper_file;
-use crate::settings::is_settings_file;
-use crate::lang::is_test_file;
+use crate::git::{Repo, affects_tests};
 use crate::model::ChangeSet;
 
 /// The file name, at the top of the repository (or of the `before` folder for `compare`).
@@ -27,6 +28,10 @@ pub const FILE: &str = ".greenwash.toml";
 pub struct Config {
     /// Glob patterns, relative to the repository root.
     pub ignore: Vec<String>,
+    /// Globs of files an agent may not edit.
+    pub protect: Vec<String>,
+    /// Fail on warnings about changed checks too.
+    pub strict: bool,
 }
 
 impl Config {
@@ -35,18 +40,25 @@ impl Config {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut p = Parser { c: text.chars().collect(), i: 0, line: 1 };
         let mut ignore: Option<Vec<String>> = None;
+        let mut protect: Option<Vec<String>> = None;
+        let mut strict: Option<bool> = None;
         loop {
             p.skip_blank();
             let Some(ch) = p.peek() else { break };
             if ch == '[' {
-                return p.err("tables are not supported; the only key is `ignore`, at the top level");
+                return p.err("tables are not supported; the keys are `ignore`, `protect` and `strict`, at the top level");
             }
             let key = p.key()?;
-            if key != "ignore" {
-                return p.err(format!("unknown key `{key}`; the only key is `ignore`"));
+            if !matches!(key.as_str(), "ignore" | "protect" | "strict") {
+                return p.err(format!("unknown key `{key}`; the keys are `ignore`, `protect` and `strict`"));
             }
-            if ignore.is_some() {
-                return p.err("`ignore` is set twice");
+            let set_twice = match key.as_str() {
+                "ignore" => ignore.is_some(),
+                "protect" => protect.is_some(),
+                _ => strict.is_some(),
+            };
+            if set_twice {
+                return p.err(format!("`{key}` is set twice"));
             }
             p.skip_spaces();
             if p.peek() != Some('=') {
@@ -54,10 +66,14 @@ impl Config {
             }
             p.i += 1;
             p.skip_spaces();
-            ignore = Some(p.list()?);
+            match key.as_str() {
+                "ignore" => ignore = Some(p.list()?),
+                "protect" => protect = Some(p.list()?),
+                _ => strict = Some(p.boolean()?),
+            }
             p.end_of_line()?;
         }
-        Ok(Config { ignore: ignore.unwrap_or_default() })
+        Ok(Config { ignore: ignore.unwrap_or_default(), protect: protect.unwrap_or_default(), strict: strict.unwrap_or(false) })
     }
 
     /// True when `path` (relative to the repository root) matches one of the `ignore` patterns.
@@ -71,8 +87,19 @@ impl Config {
     /// therefore counts as deleted.
     pub fn apply(&self, cs: &mut ChangeSet) {
         if !self.ignore.is_empty() {
-            cs.files.retain(|f| !((is_test_file(&f.path) || is_helper_file(&f.path) || is_settings_file(&f.path)) && self.is_ignored(&f.path)));
+            cs.files.retain(|f| !(affects_tests(&f.path) && self.is_ignored(&f.path)));
+            // Source files stay, to explain deletions, but are not read.
+            for f in cs.files.iter_mut().filter(|f| self.is_ignored(&f.path)) {
+                for bytes in [&mut f.before, &mut f.after].into_iter().flatten() {
+                    bytes.clear();
+                }
+            }
         }
+    }
+
+    /// True when an agent may not edit `path`.
+    pub fn is_protected(&self, path: &str) -> bool {
+        self.protect.iter().any(|p| glob_match(p, path))
     }
 
     /// `apply` to every set.
@@ -292,6 +319,19 @@ impl Parser {
             return self.err(format!("expected a key such as `ignore`, found `{ch}`"));
         }
         Ok(self.c[start..self.i].iter().collect())
+    }
+
+    /// `true` or `false`.
+    fn boolean(&mut self) -> Result<bool> {
+        let start = self.i;
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric()) {
+            self.i += 1;
+        }
+        match self.c[start..self.i].iter().collect::<String>().as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => self.err("expected `true` or `false`"),
+        }
     }
 
     /// A list of strings, `[` already next. Line breaks, comments and a trailing comma are allowed.

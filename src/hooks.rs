@@ -249,11 +249,18 @@ pub fn stop(input: &Value) -> Result<StopOutcome> {
     let mut sets = repo.changesets(&base, None)?;
     // Ignores come from the session base, so the session cannot loosen its own check. A broken
     // config must not turn the check off: check every file and say why.
+    let mut strict = false;
     match crate::config::load(&repo, &base) {
-        Ok(cfg) => cfg.apply_all(&mut sets),
+        Ok(cfg) => {
+            cfg.apply_all(&mut sets);
+            strict = cfg.strict;
+        }
         Err(e) => notes.push(format!("{e:#}; every test file was checked")),
     }
-    let rep = analyze_all(&sets);
+    let mut rep = analyze_all(&sets);
+    if strict {
+        rep.make_strict();
+    }
     let note: String = notes.iter().map(|n| format!("({n}.)\n")).collect();
     if rep.findings.is_empty() {
         if note.is_empty() {

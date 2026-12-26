@@ -8,7 +8,7 @@ use crate::suite::{
     Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
     table_has_with_locals,
 };
-use crate::{extract_go, extract_js, extract_py, extract_rust, helpers, mocks, settings};
+use crate::{extract_go, extract_js, extract_py, extract_rust, fakes, flaky, helpers, mocks, settings, snapshots};
 
 /// The deepest syntax tree a test file may have; a deeper one is `unparsed-file`. The readers
 /// recurse once per level, so a deeper tree can overflow even the 512 MiB stack `main` gives
@@ -93,6 +93,9 @@ pub fn analyze(cs: &ChangeSet) -> Report {
     // The synthetic files get no helpers of their own, so this cannot recurse.
     shared.add_weakened(&mut report, |cs| analyze_files(cs, &helpers::Shared::new(&ChangeSet { files: Vec::new() })));
     settings::check(cs, &mut report);
+    fakes::check(cs, &mut report);
+    flaky::check(cs, &mut report);
+    snapshots::check(cs, &mut report);
     report.sort();
     report
 }

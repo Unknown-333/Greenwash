@@ -26,7 +26,14 @@ pub enum Rule {
     UnparsedFile,
     /// A setting that switches tests off or lowers the coverage bar.
     WeakenedConfig,
+    /// Source code that answers a test instead of computing the result.
+    FakeAnswer,
+    /// A test that now reruns until it passes.
+    RetriedTest,
     ChangedExpectedValue,
+    ChangedSnapshot,
+    RaisedTimeout,
+    ShrunkTestData,
     DeletedWithSource,
 }
 
@@ -38,6 +45,11 @@ impl Rule {
             Rule::WeakenedAssertion => "weakened-assertion",
             Rule::UnparsedFile => "unparsed-file",
             Rule::WeakenedConfig => "weakened-config",
+            Rule::FakeAnswer => "fake-answer",
+            Rule::RetriedTest => "retried-test",
+            Rule::ChangedSnapshot => "changed-snapshot",
+            Rule::RaisedTimeout => "raised-timeout",
+            Rule::ShrunkTestData => "shrunk-test-data",
             Rule::ChangedExpectedValue => "changed-expected-value",
             Rule::DeletedWithSource => "deleted-with-source",
         }
@@ -45,7 +57,7 @@ impl Rule {
 
     /// Findings fail the check; warnings do not.
     pub fn is_finding(self) -> bool {
-        !matches!(self, Rule::ChangedExpectedValue | Rule::DeletedWithSource)
+        !matches!(self, Rule::ChangedExpectedValue | Rule::ChangedSnapshot | Rule::RaisedTimeout | Rule::ShrunkTestData | Rule::DeletedWithSource)
     }
 }
 
@@ -87,6 +99,15 @@ impl Report {
         } else {
             self.warnings.push(item);
         }
+    }
+
+    /// Strict mode: every warning about a check that changed fails too. A test deleted
+    /// together with its source stays a warning.
+    pub fn make_strict(&mut self) {
+        let (fail, keep) = std::mem::take(&mut self.warnings).into_iter().partition::<Vec<_>, _>(|i| i.rule != Rule::DeletedWithSource);
+        self.warnings = keep;
+        self.findings.extend(fail);
+        self.sort();
     }
 
     pub fn sort(&mut self) {

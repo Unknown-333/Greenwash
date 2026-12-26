@@ -183,6 +183,31 @@ fn rule_doc(rule: Rule) -> (&'static str, &'static str, &'static str) {
             "A setting newly switches tests off without touching a test: a test script or CI step that now succeeds when tests fail, tests left out by runner settings, or a lower coverage bar.",
             "f4-weakened-config",
         ),
+        Rule::FakeAnswer => (
+            "Source answers the test",
+            "Source code now returns a fixed answer for the input a test uses, or when it detects a test runner, instead of computing the result.",
+            "f5-fake-answer",
+        ),
+        Rule::RetriedTest => (
+            "Test reruns until it passes",
+            "A test, or the test runner settings, now rerun failing tests, so a flaky or broken test can pass by chance.",
+            "f6-retried-test",
+        ),
+        Rule::ChangedSnapshot => (
+            "Snapshot changed",
+            "A stored snapshot that a test compares with was changed or removed. It may be a real change of the output or a snapshot rewritten to match a bug, so a person should look.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
+        Rule::RaisedTimeout => (
+            "Time limit raised",
+            "A test or runner time limit was raised or removed. A slow or hanging test may now pass.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
+        Rule::ShrunkTestData => (
+            "Test data shrank",
+            "A file of test data lost entries, so tests that loop over it check fewer cases.",
+            "5-warnings-shown-but-the-check-passes",
+        ),
         Rule::ChangedExpectedValue => (
             "Expected value changed",
             "An assertion on the same value with the same strength now expects something else, or a row of a parameter table holds other values. It may be a real change of the spec or a test edited to match a bug, so a person should look.",
