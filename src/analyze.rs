@@ -95,6 +95,7 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
     let mut after_files: Vec<FileTests> = Vec::new();
     let mut deleted_sources: Vec<String> = Vec::new();
     let mut added_other: Vec<(String, String)> = Vec::new();
+    let mut augmented = shared.with_helpers(cs);
 
     for fc in &cs.files {
         let is_test = is_test_file(&fc.path);
@@ -119,9 +120,9 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
                     continue;
                 }
         report.test_files_checked += 1;
-        for (side, bytes, list) in [("base", &fc.before, &mut before_files), ("changed", &fc.after, &mut after_files)] {
+        let [base, changed] = augmented.remove(&fc.path).unwrap_or_default();
+        for (side, bytes, augmented, list) in [("base", &fc.before, base, &mut before_files), ("changed", &fc.after, changed, &mut after_files)] {
             let Some(bytes) = bytes else { continue };
-            let augmented = decode(bytes).and_then(|t| shared.with_helpers(&fc.path, &t, side == "changed"));
             match parse_file(&fc.path, augmented.as_deref().map_or(bytes.as_slice(), str::as_bytes)) {
                 Ok(ft) => {
                     if let Some(l) = ft.error_line {

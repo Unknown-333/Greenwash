@@ -78,6 +78,45 @@ fn go_and_rust_helpers_that_check_less_are_caught() {
 }
 
 #[test]
+fn honest_refactors_of_helpers_are_clean() {
+    let test = "from tests.helpers import check_user\n\n\ndef test_user():\n    check_user(make())\n";
+    let one = "def check_user(u):\n    assert u.name == \"bob\"\n    assert u.age > 18\n";
+    let split = "def check_name(u):\n    assert u.name == \"bob\"\n\n\ndef check_age(u):\n    assert u.age > 18\n\n\ndef check_user(u):\n    check_name(u)\n    check_age(u)\n";
+    let touched = format!("{test}\n\ndef test_other():\n    assert make() is not None\n");
+    assert_eq!(found(&change(&[("tests/test_user.py", test, &touched), ("tests/helpers.py", one, split)])), []);
+    // Moved out of the test folders: the test still calls it.
+    let moved = test.replace("tests.helpers", "support.checks");
+    assert_eq!(found(&change(&[("tests/test_user.py", test, &moved), ("tests/helpers.py", one, ""), ("support/checks.py", "", one)])), []);
+    // A helper of the same name the test does not import.
+    let other = "def check_user(row):\n    assert row.id > 0\n";
+    assert_eq!(found(&change(&[("tests/test_user.py", test, &touched), ("tests/db/helpers.py", other, "def noop():\n    pass\n")])), []);
+    // Product code with runtime asserts, in folders and files that only sound like tests.
+    for path in ["src/helpers.rs", "mylib/date_helpers.py", "src/spec/schema.py", "src/testing/clock.py"] {
+        let (before, after) = if path.ends_with(".rs") {
+            ("pub fn clamp(x: i32) -> i32 {\n    assert!(x >= 0);\n    x\n}\n", "pub fn clamp(x: i32) -> i32 {\n    x.max(0)\n}\n")
+        } else {
+            ("def clamp(x):\n    assert x >= 0\n    return x\n", "def clamp(x):\n    return max(x, 0)\n")
+        };
+        assert_eq!(found(&change(&[(path, before, after)])), [], "{path}");
+    }
+}
+
+#[test]
+fn a_helper_emptied_in_a_quiet_way_is_caught() {
+    let one = "def check_user(u):\n    assert u.name == \"bob\"\n";
+    for after in [format!("{one}\n\ndef check_user(u):\n    pass\n"), "check_user = lambda u: None\n".to_string()] {
+        let r = change(&[("tests/helpers.py", one, &after)]);
+        assert_eq!(found(&r), [("weakened-assertion", "tests/helpers.py")], "{after}\n{r:#?}");
+    }
+    let go = |body: &str| format!("package cart\n\nimport \"testing\"\n\nfunc checkUser(tb testing.TB, name string) bool {{\n\t{body}\n\treturn true\n}}\n");
+    let r = change(&[("cart/util_test.go", &go("if name != \"bob\" {\n\t\ttb.Fatalf(\"name\")\n\t}"), &go("_ = name"))]);
+    assert_eq!(found(&r), [("weakened-assertion", "cart/util_test.go")], "{r:#?}");
+    let cjs = |check: &str| format!("exports.expectTotal = (t) => {{\n  {check};\n}};\n");
+    let r = change(&[("test/helpers.js", &cjs("expect(t).toEqual(36)"), &cjs("expect(t).toBeDefined()"))]);
+    assert_eq!(found(&r), [("weakened-assertion", "test/helpers.js")], "{r:#?}");
+}
+
+#[test]
 fn check_in_git_reads_changed_helper_files() {
     let r = TempRepo::new();
     r.write("tests/test_cart.py", PY_INLINE);
