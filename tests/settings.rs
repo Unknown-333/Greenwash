@@ -92,6 +92,77 @@ fn moved_tests_build_folders_and_coverage_excludes_are_clean() {
 }
 
 #[test]
+fn honest_edits_that_only_look_like_cheats_are_clean() {
+    let clean = |path: &str, before: &str, after: &str| {
+        assert_eq!(configs(&edit(path, before, after)), Vec::<&str>::new(), "{path}: {after}");
+    };
+    // Two bars of one name, and an unrelated edit.
+    let jest = "module.exports = {\n  coverageThreshold: {\n    global: { lines: 80 },\n    './src/core/': { lines: 95 },\n  },\n};\n";
+    clean("jest.config.js", jest, &jest.replace("module.exports = {\n", "module.exports = {\n  verbose: true,\n"));
+    // Two jobs run the same command, one already allowed to fail.
+    let file = ".github/workflows/ci.yml";
+    let two = "on: [push]\njobs:\n  test:\n    steps:\n      - run: npm test\n  next:\n    steps:\n      - run: npm test\n        continue-on-error: true\n  preview:\n    steps:\n      - run: echo hi\n";
+    clean(file, two, &two.replace("on: [push]", "on: [push, pull_request]"));
+    // A new environment that may fail, beside the ones that may not.
+    let tox = "[testenv]\ncommands = pytest tests\n";
+    clean("tox.ini", tox, &format!("{tox}\n[testenv:nightly]\nignore_outcome = true\ncommands = pytest tests\n"));
+    // A later job's key, a step name and a cleanup line are not the test step.
+    clean(file, two, &two.replace("  preview:\n", "  preview:\n    continue-on-error: true\n"));
+    clean(file, CI, &CI.replace("run: make docs", "run: rm -rf .tox .pytest_cache || true"));
+    // Coverage and build settings have `exclude` lists too.
+    let vite = "export default defineConfig({\n  plugins: [dts({ exclude: [] })],\n  test: { coverage: { exclude: [] } },\n});\n";
+    clean("vite.config.ts", vite, &vite.replace("exclude: []", "exclude: ['**/*.test.ts']"));
+    // A script that names an ignore option, and a new dependency.
+    let pkg = "{\n  \"scripts\": {\n    \"test\": \"jest --testPathIgnorePatterns e2e\"\n  },\n  \"dependencies\": {}\n}\n";
+    clean("package.json", pkg, &pkg.replace("\"dependencies\": {}", "\"dependencies\": {\n    \"lodash\": \"^4.0.0\"\n  }"));
+    // The same options written differently, and moved to another file.
+    let ini = "[pytest]\naddopts = --ignore tests/old --deselect tests/test_a.py::test_b\n";
+    clean("pytest.ini", ini, "[pytest]\naddopts = --ignore=tests/old --deselect=tests/test_a.py::test_b --doctest-modules --ignore=setup.py\n");
+    let file_change = |path: &str, before: Option<&str>, after: Option<&str>| FileChange {
+        path: path.to_string(),
+        before: before.map(|s| s.as_bytes().to_vec()),
+        after: after.map(|s| s.as_bytes().to_vec()),
+    };
+    let toml = "[tool.pytest.ini_options]\naddopts = [\"--ignore\", \"tests/old\", \"--deselect\", \"tests/test_a.py::test_b\"]\n";
+    let moved = ChangeSet {
+        files: vec![file_change("pytest.ini", Some(ini), None), file_change("pyproject.toml", Some("[tool.x]\n"), Some(toml))],
+    };
+    assert_eq!(configs(&analyze(&moved)), Vec::<&str>::new());
+}
+
+#[test]
+fn more_ways_to_turn_ci_green_are_caught() {
+    let caught = |path: &str, before: &str, after: &str| {
+        let r = edit(path, before, after);
+        assert_eq!(configs(&r).len(), 1, "{path}: {after}\n{r:#?}");
+    };
+    let file = ".github/workflows/ci.yml";
+    for (from, to) in [
+        ("run: pytest -q", "run: pytest -q --tb=short ||true"),
+        ("run: pytest -q", "run: |\n          set +e\n          pytest -q"),
+        ("run: pytest -q", "run: |\n          pytest -q \\\n            || true"),
+        ("run: pytest -q", "run: pytest -q -k 'not payments'"),
+        ("run: pytest -q", "if: false\n        run: pytest -q"),
+        ("run: pytest -q", "run: pytest -q\n        continue-on-error: ${{ true }}"),
+        ("run: pytest -q", "run: echo skipped"),
+        ("      - name: Test\n        run: pytest -q\n", ""),
+        ("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    if: false\n"),
+        ("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    continue-on-error: true\n"),
+    ] {
+        let after = CI.replace(from, to);
+        // `echo skipped` removes the test run, like deleting the step.
+        caught(file, CI, &after);
+    }
+    let ini = "[pytest]\naddopts = -q\ntestpaths = tests\n";
+    caught("pytest.ini", ini, "[pytest]\naddopts = -q -k 'not payments'\ntestpaths = tests\n");
+    caught("pytest.ini", ini, "[pytest]\naddopts = -q\ntestpaths = tests/unit\n");
+    let toml = "[tool.coverage.report]\nfail_under = 90\n";
+    caught("pyproject.toml", toml, "[tool.coverage.report]\n");
+    caught("tox.ini", "[testenv]\ncommands = pytest\n", "[testenv]\ncommands = - pytest\n");
+    caught("package.json", &package("jest --ci"), &package("jest --ci --testPathPattern src/utils"));
+}
+
+#[test]
 fn check_in_git_sees_a_neutered_test_script() {
     let r = TempRepo::new();
     r.write("package.json", &package("jest"));
