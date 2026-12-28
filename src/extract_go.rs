@@ -873,6 +873,9 @@ struct Table {
     param: Param,
     var: Option<String>,
     skips: usize,
+    /// The `if tc.skip { t.Skip() }` statements (by node id) of a table read row by row:
+    /// they skip the rows marked in `param.row_skipped`, not the test.
+    skip_guards: Vec<usize>,
 }
 
 impl<'a, 't> Go<'a, 't> {
@@ -932,7 +935,14 @@ impl<'a, 't> Go<'a, 't> {
         }
 
         let first_check = assertions.iter().filter(|a| a.level >= 1).map(|a| a.line).min().unwrap_or(usize::MAX);
-        let scan = w.scan_skips(body);
+        // A table's skip column skips its marked rows (`param.row_skipped`), not the test.
+        let scan = match table.as_ref().filter(|t| !t.skip_guards.is_empty()) {
+            Some(t) => {
+                let ids = w.skip_ids.iter().chain(&t.skip_guards).copied().collect();
+                Walker::new(self, scope, ids).scan_skips(body)
+            }
+            None => w.scan_skips(body),
+        };
         let own = match scan.top {
             Some((l, s)) if l <= first_check => Some(Off::Never(s)),
             _ => scan.cond.map(Off::Cond),
@@ -973,6 +983,7 @@ impl<'a, 't> Go<'a, 't> {
             early_return,
             locals,
             guarded,
+            skip_if: None,
         });
 
         let mut seen: HashMap<String, usize> = HashMap::new();
@@ -1013,6 +1024,7 @@ impl<'a, 't> Go<'a, 't> {
             early_return: None,
             locals: Vec::new(),
             guarded: false,
+            skip_if: None,
         }
     }
 
@@ -1297,6 +1309,7 @@ impl<'a, 't> Go<'a, 't> {
             t.param.row_src.clear();
             t.param.table.extend(o.param.table);
             t.skips += o.skips;
+            t.skip_guards.extend(o.skip_guards);
         }
         Some(t)
     }
@@ -1376,11 +1389,15 @@ impl<'a, 't> Go<'a, 't> {
             names.insert(0, k.clone());
         }
         // Rows marked to be skipped: `if tc.skip { t.Skip() }` in the loop.
-        let skip_fields = match (structish, &val_var) {
+        let (skip_fields, mut skip_guards) = match (structish, &val_var) {
             (true, Some(v)) => self.skip_fields(rc.parent().unwrap_or(rc), v, scope),
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new()),
         };
         let mut row_skipped = Vec::new();
+        if rows.is_none() {
+            // Rows that cannot be read cannot say which of them the guard skips.
+            skip_guards.clear();
+        }
         if let Some(rs) = &rows
             && !skip_fields.is_empty()
         {
@@ -1399,6 +1416,7 @@ impl<'a, 't> Go<'a, 't> {
             param: Param { names, rows, row_skipped, row_src, table: self.toks(lit), axes: Vec::new() },
             var,
             skips,
+            skip_guards,
         })
     }
 
@@ -1520,8 +1538,10 @@ impl<'a, 't> Go<'a, 't> {
 
     /// Fields `F` of the loop variable `v` such that the loop body skips the
     /// case when `v.F` is set: `if tc.skip { t.Skip() }`, `if tc.skip != "" {...}`.
-    fn skip_fields(&self, for_stmt: Node<'t>, v: &str, scope: &Scope<'t>) -> Vec<String> {
+    /// Also the ids of those `if` statements whose block does nothing but skip.
+    fn skip_fields(&self, for_stmt: Node<'t>, v: &str, scope: &Scope<'t>) -> (Vec<String>, Vec<usize>) {
         let mut out = Vec::new();
+        let mut guards = Vec::new();
         let w = Walker::new(self, scope, HashSet::new());
         let mut stack = vec![for_stmt];
         while let Some(n) = stack.pop() {
@@ -1530,22 +1550,30 @@ impl<'a, 't> Go<'a, 't> {
                 && w.scan_skips_any(b)
             {
                 let c = unparen(c);
-                let sel = if c.kind() == "binary_expression" && bin_op(c, self.src) == "!=" {
-                    c.child_by_field_name("left")
-                } else {
-                    Some(c)
-                };
+                let compared = c.kind() == "binary_expression" && bin_op(c, self.src) == "!=";
+                let sel = if compared { c.child_by_field_name("left") } else { Some(c) };
                 if let Some(s) = sel.map(unparen)
                     && s.kind() == "selector_expression"
                     && s.child_by_field_name("operand").is_some_and(|o| text(o, self.src) == v)
                     && let Some(f) = s.child_by_field_name("field")
                 {
                     out.push(text(f, self.src).to_string());
+                    // Exactly the rows `sets_skip` marks: a true flag or a non-empty reason.
+                    let unset = !compared
+                        || c.child_by_field_name("right").is_some_and(|r| matches!(text(unparen(r), self.src), "\"\"" | "``" | "false"));
+                    let only_skips = stmts(b).iter().all(|st| {
+                        st.kind() == "return_statement"
+                            || (st.kind() == "expression_statement"
+                                && named_children(*st).into_iter().all(|e| w.is_skip_call(unparen(e))))
+                    });
+                    if unset && only_skips && n.child_by_field_name("alternative").is_none() {
+                        guards.push(n.id());
+                    }
                 }
             }
             stack.extend(named_children(n));
         }
-        out
+        (out, guards)
     }
 }
 
