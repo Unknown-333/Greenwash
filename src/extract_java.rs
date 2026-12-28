@@ -1359,12 +1359,22 @@ impl<'a, 't> Jx<'a, 't> {
         vec![self.mk("eq", 3, Some(actual), &[expected], true, at)]
     }
 
+    /// `subject == true` (or `false`): what `assertEquals(true, x)` reads as. A Java
+    /// condition is a `boolean`, so `assertTrue(x)` and Truth's or AssertJ's
+    /// `assertThat(x).isTrue()` pass only on exactly that value.
+    fn bool_eq(&self, subject: Vec<String>, truth: bool, at: Node) -> Assertion {
+        self.refine(self.mk_toks("eq", 3, subject, vec![truth.to_string()], true, at), (false, true))
+    }
+
     /// The checks inside one condition (`assertTrue(c)`, `assert c;`,
     /// `assertThat(c).isTrue()`); `neg` when the condition must not hold.
     fn condition(&self, e: Node, neg: bool, at: Node) -> Vec<Assertion> {
         let src = self.src;
         let e = unparen(e);
         let loose = |this: &Self| vec![this.mk(if neg { "falsy" } else { "truthy" }, 1, Some(e), &[], false, at)];
+        // A boolean value with no parts to read (`reader.nextBoolean()`, `open`,
+        // `flags[0]`): the check pins it exactly. `a || b` and other operators stay loose.
+        let exact = |this: &Self| vec![this.bool_eq(this.toks(e), !neg, at)];
         match e.kind() {
             "true" | "false" => vec![self.constant((e.kind() == "true") != neg, e, at)],
             "unary_expression" if field_text(e, "operator", src) == "!" => match e.child_by_field_name("operand") {
@@ -1438,11 +1448,12 @@ impl<'a, 't> Jx<'a, 't> {
                         a.expected = vec!["0".into()];
                         a
                     }
-                    _ => return loose(self),
+                    _ => return exact(self),
                 };
                 vec![self.negate(a, neg)]
             }
             _ if is_literal(e) => vec![self.constant(e.kind() != "null_literal" && !neg, e, at)],
+            "identifier" | "field_access" | "array_access" => exact(self),
             _ => loose(self),
         }
     }
@@ -1754,7 +1765,7 @@ impl<'a, 't> Jx<'a, 't> {
             "isTrue" | "isFalse" => {
                 return match node {
                     Some(n) => self.condition(n, name == "isFalse", at),
-                    None => vec![mk(if name == "isTrue" { "truthy" } else { "falsy" }, 1, Vec::new())],
+                    None => vec![self.bool_eq(s(), name == "isTrue", at)],
                 };
             }
             "containsExactly" | "containsExactlyInAnyOrder" | "containsExactlyElementsOf" | "containsExactlyInAnyOrderElementsOf"

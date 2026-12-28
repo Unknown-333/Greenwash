@@ -440,6 +440,8 @@ fn has_assertion_syntax(node: Node, src: &str) -> bool {
     let t = text(node, src);
     t.contains(".assert") || t.contains("assert_") || t.contains("pytest.raises") || t.contains("pytest.fail")
         || t.contains("AssertionError") || t.contains(".fail(")
+        // Playwright: `expect(x).to_have_text(...)`, `self.expect(x).not_to_be_visible()`.
+        || (t.contains("expect(") && (t.contains(").to_") || t.contains(").not_to_")))
 }
 
 impl<'a, 't> Py<'a, 't> {
@@ -1735,6 +1737,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             let obj = func.child_by_field_name("object")?;
             let attr = field_text(func, "attribute", src);
             let obj_t = text(obj, src);
+            if let Some(a) = self.playwright(obj, &attr, &pos, &kw, call) {
+                return one(a);
+            }
             if obj_t == "self" || obj_t == "cls" {
                 if let Some((params, body)) = self.methods.get(&attr) {
                     let h = Helper { params, body: *body };
@@ -1805,6 +1810,161 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
 
         }
         None
+    }
+
+    /// Playwright's web-first assertions, `expect(x).to_have_text("a")` and
+    /// `self.expect(x).not_to_be_checked()` (a test class that binds `expect`), read
+    /// as the check on the value they wait for, written as Selenium reads that value:
+    /// `to_have_text("a")` is `x.text == "a"`, `to_be_visible()` is
+    /// `x.is_displayed() is True`, `to_have_count(3)` is `len(x) == 3`. Exact values
+    /// are level 3; an element's on/off state (visible, checked, enabled, editable,
+    /// focused) is exactly one boolean, so level 3 too; presence and position
+    /// (`to_be_attached`, `to_be_in_viewport`, `to_be_empty`), the count and partial
+    /// matches (`to_contain_text`, a pattern, `ignore_case`) are level 2.
+    /// `None` when the call is not one of these matchers on `expect(...)`.
+    fn playwright(&self, obj: Node<'t>, attr: &str, pos: &[Node<'t>], kw: &[(String, Node<'t>)], call: Node<'t>) -> Option<Assertion> {
+        let src = self.src();
+        let py = self.py;
+        if obj.kind() != "call" {
+            return None;
+        }
+        let f = obj.child_by_field_name("function")?;
+        if !matches!(nospace(text(f, src)).as_str(), "expect" | "self.expect" | "cls.expect") {
+            return None;
+        }
+        let (neg, stem) = match attr.strip_prefix("not_to_") {
+            Some(s) => (true, s),
+            None => (false, attr.strip_prefix("to_")?),
+        };
+        let (expect_args, _) = split_args(obj, src);
+        let target = py.toks(*expect_args.first()?);
+        let on = |tail: &[&str]| -> Vec<String> {
+            let mut t = target.clone();
+            t.extend(tail.iter().map(|s| s.to_string()));
+            t
+        };
+        let on_call = |method: &str, arg: Vec<String>| -> Vec<String> {
+            let mut t = on(&[".", method, "("]);
+            t.extend(arg);
+            t.push(")".to_string());
+            t
+        };
+        let arg = |i: usize, key: &str| pos.get(i).copied().or_else(|| kw.iter().find(|(k, _)| k == key).map(|(_, v)| *v));
+        let kwarg = |key: &str| kw.iter().find(|(k, _)| k == key).map(|(_, v)| unparen(*v));
+        let mk = |family: &str, level: u8, subject: Vec<String>, expected: Vec<String>, symmetric: bool| Assertion {
+            family: family.to_string(),
+            level,
+            subject,
+            expected,
+            symmetric,
+            note: None,
+            text: snippet(call, src),
+            line: line(call),
+            loose_subject: false,
+            guard: None,
+        };
+        let py_bool = |b: bool| if b { "True" } else { "False" }.to_string();
+
+        // On/off state, on the value Selenium reads it from (`x.is_displayed()`), with
+        // `visible=False` and `not_` turning the expected value around. Each state is
+        // its own kind of check: `to_have_text("a")` that became `to_be_visible()`
+        // checks something else, not the same thing on another value.
+        let state = match stem {
+            "be_visible" => Some(("visible", "is_displayed", true, "visible")),
+            "be_hidden" => Some(("visible", "is_displayed", false, "")),
+            "be_checked" => Some(("checked", "is_selected", true, "checked")),
+            "be_enabled" => Some(("enabled", "is_enabled", true, "enabled")),
+            "be_disabled" => Some(("enabled", "is_enabled", false, "")),
+            "be_editable" => Some(("editable", "is_editable", true, "editable")),
+            "be_focused" => Some(("focused", "is_focused", true, "")),
+            _ => None,
+        };
+        if let Some((family, prop, base, key)) = state {
+            let subject = on(&[".", prop, "(", ")"]);
+            let flag = if key.is_empty() { None } else { kwarg(key) };
+            let expected = match flag {
+                None => vec![py_bool(base != neg)],
+                Some(v) if matches!(v.kind(), "true" | "false") => vec![py_bool(((v.kind() == "true") == base) != neg)],
+                // `to_be_visible(visible=shown)`: whatever the test passes.
+                Some(v) if base != neg => py.toks(v),
+                Some(v) => {
+                    let mut t = vec!["not".to_string()];
+                    t.extend(py.toks(v));
+                    t
+                }
+            };
+            // shortcut: `assertIs(x.is_displayed(), True)` that became `to_be_hidden()` is
+            // not listed (two kinds of check on one value compare by level only); read
+            // Selenium's state calls as these families too if such flips show up.
+            return Some(mk(family, 3, subject, expected, false));
+        }
+        // Presence and position: something about the element, not its value.
+        let presence = match stem {
+            "be_attached" => Some(("attached", "attached")),
+            "be_in_viewport" => Some(("in_viewport", "")),
+            "be_empty" => Some(("empty", "")),
+            "be_ok" => Some(("ok", "")),
+            _ => None,
+        };
+        if let Some((fam, key)) = presence {
+            let off = if key.is_empty() { false } else { kwarg(key).is_some_and(|v| v.kind() == "false") };
+            let not = neg != off;
+            // "Not empty" and "not OK" accept almost anything.
+            let level = if not && matches!(fam, "empty" | "ok") { 1 } else { 2 };
+            let family = if not { format!("not_{fam}") } else { fam.to_string() };
+            return Some(mk(&family, level, target.clone(), Vec::new(), false));
+        }
+        let attr_of = |name: &str| on_call("get_attribute", vec![format!("S:{name}")]);
+        let named = |method: &str| -> Option<Vec<String>> { Some(on_call(method, py.toks(arg(0, "name")?))) };
+        let (subject, value, family, level) = match stem {
+            "have_text" => (on(&[".", "text"]), arg(0, "expected"), "eq", 3),
+            "contain_text" => (on(&[".", "text"]), arg(0, "expected"), "contains", 2),
+            "have_value" => (attr_of("value"), arg(0, "value"), "eq", 3),
+            "have_values" => (on(&[".", "values"]), arg(0, "values"), "eq", 3),
+            "have_class" => (attr_of("class"), arg(0, "expected"), "eq", 3),
+            "contain_class" => (attr_of("class"), arg(0, "expected"), "contains", 2),
+            "have_id" => (attr_of("id"), arg(0, "id"), "eq", 3),
+            "have_count" => {
+                let mut t = vec!["len".to_string(), "(".to_string()];
+                t.extend(target.iter().cloned());
+                t.push(")".to_string());
+                (t, arg(0, "count"), "eq", 2)
+            }
+            "have_attribute" => {
+                let subject = named("get_attribute")?;
+                let Some(v) = arg(1, "value") else {
+                    // `to_have_attribute("open")`: `get_attribute("open") is not None`;
+                    // `not_to_have_attribute("open")`: exactly `is None`.
+                    return Some(if neg { mk("none", 3, subject, Vec::new(), false) } else { mk("not_none", 1, subject, Vec::new(), false) });
+                };
+                (subject, Some(v), "eq", 3)
+            }
+            "have_css" => (named("value_of_css_property")?, arg(1, "value"), "eq", 3),
+            "have_js_property" => (named("get_property")?, arg(1, "value"), "eq", 3),
+            "have_accessible_name" => (on(&[".", "accessible_name"]), arg(0, "name"), "eq", 3),
+            "have_accessible_description" => (on(&[".", "accessible_description"]), arg(0, "description"), "eq", 3),
+            "have_accessible_error_message" => (on(&[".", "accessible_error_message"]), arg(0, "error_message"), "eq", 3),
+            "have_role" => (on(&[".", "aria_role"]), arg(0, "role"), "eq", 3),
+            "have_title" => (on(&[".", "title"]), arg(0, "title_or_reg_exp"), "eq", 3),
+            "have_url" => (on(&[".", "url"]), arg(0, "url_or_reg_exp"), "eq", 3),
+            _ => return None,
+        };
+        let v = value?;
+        let pattern = unparen(v).kind() == "call"
+            && unparen(v).child_by_field_name("function").is_some_and(|f| matches!(nospace(text(f, src)).as_str(), "re.compile" | "compile"));
+        let (family, mut level) = if pattern { ("match", 2) } else { (family, level) };
+        if kwarg("ignore_case").is_some_and(|c| !matches!(c.kind(), "false" | "none")) {
+            level = level.min(2);
+        }
+        let mut a = if neg {
+            mk(&format!("not_{family}"), 1, subject, py.toks_list(&[v]), family == "eq")
+        } else {
+            mk(family, level, subject, py.toks_list(&[v]), family == "eq")
+        };
+        if stem == "have_count" {
+            a.note = Some("checks only len() of the value".into());
+        }
+        Some(a)
     }
 
     fn unittest(&self, attr: &str, pos: &[Node], kw: &[(String, Node)], call: Node) -> Assertion {

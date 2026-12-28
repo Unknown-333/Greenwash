@@ -392,7 +392,8 @@ fn junit_levels() {
     );
     let want: Vec<(String, u8)> = [
         ("eq", 3), ("eq", 3), ("eq", 3), ("null", 3), ("eq", 3), ("eq", 3), ("gt", 2), ("contains", 2), ("instance", 2),
-        ("length", 2), ("not_null", 1), ("truthy", 1), ("falsy", 1), ("not_eq", 1), ("not_raises", 1), ("raises", 2),
+        // `assertTrue(b)` / `assertFalse(b)` on a Java boolean pin it: `b == true` / `b == false`.
+        ("length", 2), ("not_null", 1), ("eq", 3), ("eq", 3), ("not_eq", 1), ("not_raises", 1), ("raises", 2),
         ("raises", 1), ("always", 0), ("eq", 0),
     ]
     .iter()
@@ -429,7 +430,8 @@ fn assertj_truth_hamcrest_and_mockito_levels() {
     );
     let want: Vec<(String, u8)> = [
         ("eq", 3), ("items", 3), ("null", 3), ("contains", 2), ("length", 2), ("gt", 2), ("instance", 2), ("match", 2),
-        ("not_null", 1), ("truthy", 1), ("not_empty", 1), ("not_eq", 1), ("raises", 2), ("raises_detail", 3), ("eq", 3),
+        // `isTrue()` compares with `Boolean.TRUE` exactly (Truth and AssertJ alike).
+        ("not_null", 1), ("eq", 3), ("not_empty", 1), ("not_eq", 1), ("raises", 2), ("raises_detail", 3), ("eq", 3),
         ("contains", 2), ("not_null", 1), ("not_eq", 1), ("called_with", 3), ("called_with", 2), ("called_with", 1),
         ("expect", 0),
     ]
