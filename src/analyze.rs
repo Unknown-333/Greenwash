@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use crate::lang::{self, Lang, decode, is_test_file, lang_of};
 use crate::model::{ChangeSet, Item, Report, Rule};
 use crate::suite::{
-    Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
-    table_has_with_locals,
+    Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, inline_with, match_pattern,
+    shape_tokens, table_has_with_locals,
 };
 use crate::{extract_go, extract_js, extract_py, extract_rust, fakes, flaky, helpers, mocks, settings, snapshots};
 
@@ -297,6 +297,110 @@ fn contains_value(hay: &[String], needle: &[String]) -> bool {
     })
 }
 
+/// Locals of a test as (name, value) pairs (see `TestCase::once_locals`).
+type Locals = [(String, Vec<String>)];
+
+/// `toks` with `locals` written out, through up to three levels (`r = loads(s)`
+/// after `s = dumps(o)`).
+fn resolve_once(locals: &Locals, toks: &[String], py: bool) -> Vec<String> {
+    let mut v = toks.to_vec();
+    for _ in 0..3 {
+        let w = inline_with(locals, &v, py);
+        if w == v || w.len() > 2_000 {
+            break;
+        }
+        v = w;
+    }
+    v
+}
+
+fn param_names(t: &TestCase) -> Vec<String> {
+    t.param.as_ref().map(|p| p.names.clone()).unwrap_or_default()
+}
+
+/// A constant that a missing or empty value can give: `""`, `0`, `None`, `[]`,
+/// ... or nothing at all.
+fn falsy_const(toks: &[String]) -> bool {
+    match toks {
+        [] => true,
+        [t] => {
+            matches!(t.as_str(), "S:" | "None" | "null" | "undefined" | "nil" | "false" | "False" | "NaN")
+                || t.parse::<f64>().is_ok_and(|f| f == 0.0)
+        }
+        [a, b] => {
+            (a == "-" && b.parse::<f64>().is_ok_and(|f| f == 0.0))
+                || matches!((a.as_str(), b.as_str()), ("[", "]") | ("{", "}") | ("(", ")"))
+        }
+        _ => false,
+    }
+}
+
+/// A check that a value is there (truthy, not null or undefined, an instance of
+/// a type), of level 1 or 2.
+fn is_presence(x: &Assertion) -> bool {
+    const PRESENCE: &[&str] = &["truthy", "not_none", "not_null", "defined", "not_undefined", "instance"];
+    (1..=2).contains(&x.level) && PRESENCE.contains(&x.family.as_str()) && !x.keyed_by_expected() && !x.subject.is_empty()
+}
+
+/// What `Presence::covers` reads of a pair of tests, once per pair: the old
+/// test's locals assigned once, the names either test assigns more than once,
+/// and the values the exact equalities of the new test read (locals written
+/// out), each compared with something other than a falsy constant.
+struct Presence {
+    old_locals: Vec<(String, Vec<String>)>,
+    py: bool,
+    reassigned: HashSet<String>,
+    reads: Vec<Vec<String>>,
+}
+
+impl Presence {
+    fn new(bt: &TestCase, at: &TestCase) -> Presence {
+        let al = at.once_locals(&param_names(at));
+        let mut reads = Vec::new();
+        for y in at.assertions.iter().filter(|y| y.family == "eq" && y.level >= 3 && y.guard.is_none()) {
+            let sides = [(&y.subject, &y.expected), (&y.expected, &y.subject)];
+            for (read, other) in sides.iter().take(if y.symmetric { 2 } else { 1 }) {
+                if !falsy_const(&resolve_once(&al, other, is_py(at))) {
+                    reads.push(resolve_once(&al, read, is_py(at)));
+                }
+            }
+        }
+        if reads.is_empty() {
+            return Presence { old_locals: Vec::new(), py: false, reassigned: HashSet::new(), reads };
+        }
+        Presence {
+            old_locals: bt.once_locals(&param_names(bt)),
+            py: is_py(bt),
+            reassigned: bt.reassigned().into_iter().chain(at.reassigned()).collect(),
+            reads,
+        }
+    }
+
+    /// Is the presence check `x` (`assert r`, `r is not None`, `isinstance(r, T)`,
+    /// `toBeDefined()`; level 1 or 2) made by an exact equality that reads a member
+    /// or index of the same value (`assert r.code == "A1"`, `r[0] == 3`)? That read
+    /// fails when the value is missing. Locals assigned once are written out on
+    /// both sides first; a name assigned more than once in either test is not
+    /// trusted. Never for sizes (`len`, `.length`, `.size`, `.count`), which an
+    /// empty value has, for optional reads (`r?.x`), or for a read compared with a
+    /// falsy constant (`r.name == ""`), which a falsy value can give.
+    fn covers(&self, x: &Assertion) -> bool {
+        const SIZES: &[&str] = &["len", "Len", "length", "Length", "size", "Size", "count", "Count"];
+        if self.reads.is_empty() || !is_presence(x) {
+            return false;
+        }
+        let untrusted = |v: &[String]| v.iter().any(|t| SIZES.contains(&t.as_str()) || self.reassigned.contains(t));
+        let e = resolve_once(&self.old_locals, &x.subject, self.py);
+        !untrusted(&e)
+            && self.reads.iter().any(|read| {
+                read.len() > e.len()
+                    && read.starts_with(&e)
+                    && matches!(read.get(e.len()).map(String::as_str), Some("." | "["))
+                    && !untrusted(read)
+            })
+    }
+}
+
 /// `"a" in s` and `"b" in s` check different parts of the same `s`, so a kept
 /// `"b" in s` does not stand in for a removed `"a" in s`. A member that holds
 /// the old one as a substring (`"a; b" in s` for `"a" in s`) still does.
@@ -566,13 +670,18 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
     let params: Vec<usize> = (0..a.len()).filter(|&ai| a[ai].param.is_some()).collect();
     let mut merged: Vec<Option<usize>> = vec![None; b.len()];
     let mut merged_skipped: Vec<bool> = vec![false; b.len()];
+    let mut once: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
     for bi in 0..b.len() {
         if pair[bi].is_some() || b[bi].param.is_some() {
             continue;
         }
-        merged[bi] = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], false));
+        let mut into = |ai: usize, skipped_ok: bool| {
+            let nl = once.entry(ai).or_insert_with(|| a[ai].once_locals(&param_names(a[ai])));
+            merges_into(b[bi], a[ai], nl, skipped_ok)
+        };
+        merged[bi] = params.iter().copied().find(|&ai| into(ai, false));
         if merged[bi].is_none()
-            && let Some(ai) = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], true)) {
+            && let Some(ai) = params.iter().copied().find(|&ai| into(ai, true)) {
                 merged[bi] = Some(ai);
                 merged_skipped[bi] = true;
             }
@@ -648,7 +757,8 @@ fn real(x: &Assertion) -> bool {
 /// a check of `a`, and at least one must do so through the table: a check that
 /// matches without using any parameter (`assert_outcomes(passed=1)`) says
 /// nothing about where the old test went.
-fn merges_into(b: &TestCase, a: &TestCase, skipped_ok: bool) -> bool {
+/// `a_locals` are the locals `a` assigns once (see `TestCase::once_locals`).
+fn merges_into(b: &TestCase, a: &TestCase, a_locals: &Locals, skipped_ok: bool) -> bool {
     let Some(param) = &a.param else { return false };
     let checks: Vec<&Assertion> = b.assertions.iter().filter(|x| real(x)).collect();
     if checks.is_empty() {
@@ -656,7 +766,7 @@ fn merges_into(b: &TestCase, a: &TestCase, skipped_ok: bool) -> bool {
     }
     let mut used_table = false;
     for x in &checks {
-        let best = a.assertions.iter().filter_map(|y| pattern_match_binds(x, y, param, b, skipped_ok)).max();
+        let best = a.assertions.iter().filter_map(|y| pattern_match_binds(x, y, param, b, a_locals, skipped_ok)).max();
         match best {
             Some(n) => used_table |= n > 0,
             None => return false,
@@ -666,30 +776,102 @@ fn merges_into(b: &TestCase, a: &TestCase, skipped_ok: bool) -> bool {
 }
 
 /// Does the old, concrete assertion `x` match the parameterized assertion `y`,
-/// with the bound values found in one row of the table?
-fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> bool {
-    pattern_match_binds(x, y, param, old, skipped_ok).is_some()
+/// with the bound values found in one row of the table? `new_locals` are the
+/// locals the test of `y` assigns once.
+fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, new_locals: &Locals, skipped_ok: bool) -> bool {
+    pattern_match_binds(x, y, param, old, new_locals, skipped_ok).is_some()
+}
+
+/// `y` with `locals` written out, or `None` when that changes nothing.
+fn inline_check(y: &Assertion, locals: &Locals, py: bool) -> Option<Assertion> {
+    if locals.is_empty() {
+        return None;
+    }
+    let (s, e) = (inline_with(locals, &y.subject, py), inline_with(locals, &y.expected, py));
+    if s == y.subject && e == y.expected {
+        return None;
+    }
+    let mut z = y.clone();
+    z.subject = s;
+    z.expected = e;
+    Some(z)
 }
 
 /// Like `pattern_match`, returning how many parameters the match bound.
-/// Tried as written, then with the old test's local variables inlined.
-fn pattern_match_binds(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
+/// Tried as written, then with the old test's local variables inlined, then
+/// with the new test's locals that it assigns once inlined in `y`
+/// (`res := f(c.in); if res != c.want`), alone and with the old ones.
+fn pattern_match_binds(
+    x: &Assertion,
+    y: &Assertion,
+    param: &crate::suite::Param,
+    old: &TestCase,
+    new_locals: &Locals,
+    skipped_ok: bool,
+) -> Option<usize> {
     if let Some(n) = pattern_match_once(x, y, param, old, skipped_ok) {
         return Some(n);
     }
-    if old.locals.is_empty() {
+    let xi = (!old.locals.is_empty()).then(|| {
+        let mut xi = x.clone();
+        xi.subject = old.inline_locals(&x.subject);
+        xi.expected = old.inline_locals(&x.expected);
+        xi
+    });
+    if let Some(n) = xi.as_ref().and_then(|xi| pattern_match_once(xi, y, param, old, skipped_ok)) {
+        return Some(n);
+    }
+    let yi = inline_check(y, new_locals, is_py(old))?;
+    pattern_match_once(x, &yi, param, old, skipped_ok)
+        .or_else(|| xi.as_ref().and_then(|xi| pattern_match_once(xi, &yi, param, old, skipped_ok)))
+}
+
+/// `if !f(1) {...}` (truthy) and `if f(2) {...}` (falsy) folded into a table
+/// with a bool column: `if f(c.a) != c.want`. The row the call matches must hold
+/// the same polarity in that column: `true` for the truthy check, `false` for
+/// the falsy one. Only for a table whose rows are read.
+fn bool_column_match(x: &Assertion, y: &Assertion, param: &Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
+    let want: &[&str] = match x.family.as_str() {
+        "truthy" => &["true", "True"],
+        "falsy" => &["false", "False"],
+        _ => return None,
+    };
+    if y.family != "eq" || y.level < x.level || x.subject.is_empty() || param.rows.is_none() {
         return None;
     }
-    let mut xi = x.clone();
-    xi.subject = old.inline_locals(&x.subject);
-    xi.expected = old.inline_locals(&x.expected);
-    pattern_match_once(&xi, y, param, old, skipped_ok)
+    let sides = [(&y.subject, &y.expected), (&y.expected, &y.subject)];
+    for (ys, ye) in sides.iter().take(if y.symmetric { 2 } else { 1 }) {
+        let [col] = ye.as_slice() else { continue };
+        if !param.names.contains(col) || ys.contains(col) {
+            continue;
+        }
+        let bound = std::cell::Cell::new(0usize);
+        let accept = |b: &[(String, Vec<String>)]| {
+            want.iter().any(|v| {
+                let mut all = b.to_vec();
+                all.push((col.clone(), vec![v.to_string()]));
+                let ok = table_has_with_locals(param, &all, old, skipped_ok);
+                if ok {
+                    bound.set(all.len());
+                }
+                ok
+            })
+        };
+        if match_pattern(ys, &x.subject, &param.names, &mut Vec::new(), &accept, is_py(old)) {
+            return Some(bound.get());
+        }
+    }
+    None
 }
 
 fn pattern_match_once(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
-    if x.family != y.family || y.level < x.level {
+    if x.family != y.family {
+        return bool_column_match(x, y, param, old, skipped_ok);
+    }
+    if y.level < x.level {
         return None;
     }
+    let py = is_py(old);
     let bound = std::cell::Cell::new(0usize);
     let accept = |b: &[(String, Vec<String>)]| {
         let ok = table_has_with_locals(param, b, old, skipped_ok);
@@ -709,12 +891,17 @@ fn pattern_match_once(x: &Assertion, y: &Assertion, param: &crate::suite::Param,
     };
     let try_orient = |ys: &[String], ye: &[String], xs: &[String]| {
         let mut binds = Vec::new();
-        match_pattern(&joined(ys, ye), &joined(xs, &x.expected), &param.names, &mut binds, &accept)
+        match_pattern(&joined(ys, ye), &joined(xs, &x.expected), &param.names, &mut binds, &accept, py)
     };
     // Exception checks are keyed by the exception; the block is matched only loosely.
     let ok = if x.keyed_by_expected() {
+        // A block that matches through a row as well (`get(url, timeout=timeout)`)
+        // says which row runs the old case; the parameters it binds count.
+        if !y.subject.is_empty() && try_orient(&y.subject, &y.expected, &x.subject) {
+            return Some(bound.get());
+        }
         let mut binds = Vec::new();
-        match_pattern(&y.expected, &x.expected, &param.names, &mut binds, &accept)
+        match_pattern(&y.expected, &x.expected, &param.names, &mut binds, &accept, py)
     } else {
         try_orient(&y.subject, &y.expected, &x.subject)
             || (y.symmetric && try_orient(&y.expected, &y.subject, &x.subject))
@@ -780,7 +967,7 @@ fn shape_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, py: bo
     };
     let (v, w) = (joined(y), joined(x));
     let mut binds = Vec::new();
-    if !keyed && match_pattern(&v, &w, &param.names, &mut binds, &any) {
+    if !keyed && match_pattern(&v, &w, &param.names, &mut binds, &any, py) {
         return true;
     }
     if !builds_string(&v, &param.names) {
@@ -795,7 +982,7 @@ fn shape_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, py: bo
                 b.iter().find(|(k, _)| k == n).is_none_or(|(_, v)| matches!(v.as_slice(), [t] if glob_match(g, t)))
             })
     };
-    match_pattern(&pv, &w, &names, &mut Vec::new(), &fits)
+    match_pattern(&pv, &w, &names, &mut Vec::new(), &fits, py)
 }
 
 /// One row of a table as (column name, value) pairs, in the order written.
@@ -1445,12 +1632,13 @@ impl<'r, 'x> Engine<'r, 'x> {
     /// not: a row that `continue`s past it, an `if` around it, a `break` that ends the loop.
     fn folded_behind_guard(bt: &TestCase, at: &TestCase, param: &Param, checks: &[usize]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
+        let nl = at.once_locals(&param.names);
         for &i in checks {
             let x = &bt.assertions[i];
             if x.guard.is_some() {
                 continue;
             }
-            let mut makes = (0..at.assertions.len()).filter(|&j| pattern_match(x, &at.assertions[j], param, bt, false));
+            let mut makes = (0..at.assertions.len()).filter(|&j| pattern_match(x, &at.assertions[j], param, bt, &nl, false));
             let Some(first) = makes.next() else { continue };
             if at.assertions[first].guard.is_some() && makes.all(|j| at.assertions[j].guard.is_some()) {
                 out.push((i, first));
@@ -1600,10 +1788,14 @@ impl<'r, 'x> Engine<'r, 'x> {
         for (k, st) in states.iter().enumerate() {
             let (bt, at) = (b[st.bi], a[st.ai]);
             let (None, Some(param)) = (&bt.param, &at.param) else { continue };
+            let nl = at.once_locals(&param.names);
             let lost = st.left.iter().any(|&i| {
                 let x = &bt.assertions[i];
-                !at.assertions.iter().any(|y| pattern_match(x, y, param, bt, true))
-                    && at.assertions.iter().any(|y| shape_match(x, y, param, is_py(at)))
+                !at.assertions.iter().any(|y| pattern_match(x, y, param, bt, &nl, true))
+                    && at.assertions.iter().any(|y| {
+                        shape_match(x, y, param, is_py(at))
+                            || inline_check(y, &nl, is_py(at)).is_some_and(|yi| shape_match(x, &yi, param, is_py(at)))
+                    })
             });
             if lost {
                 dropped.push(k);
@@ -1638,7 +1830,8 @@ impl<'r, 'x> Engine<'r, 'x> {
             if let Some(param) = &at.param {
                 let guarded = Self::folded_behind_guard(bt, at, param, &st.left);
                 self.push_guarded(bt, at, &guarded);
-                st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param, bt, false)));
+                let nl = at.once_locals(&param.names);
+                st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param, bt, &nl, false)));
             } else if let Some(pb) = &bt.param {
                 // The table became plain tests: this one makes the check for one of its rows.
                 st.left.retain(|&i| !made_for_a_row(&bt.assertions[i], bt, pb, at));
@@ -1765,10 +1958,14 @@ impl<'r, 'x> Engine<'r, 'x> {
         // Step 4: what is still unaccounted for in kept tests.
         for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
+            let mut presence: Option<Presence> = None;
             for &i in &st.left {
                 let x = &bt.assertions[i];
                 if let Some(k) = self.take_from_pool(&pool, x, bt, &[]) {
                     self.pool_used.insert(k);
+                    continue;
+                }
+                if is_presence(x) && presence.get_or_insert_with(|| Presence::new(bt, at)).covers(x) {
                     continue;
                 }
                 if !x.subject.is_empty() {
