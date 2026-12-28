@@ -905,6 +905,15 @@ fn diff_rows(pb: &Param, pa: &Param) -> Option<RowDiff> {
     Some(RowDiff { lost, changed })
 }
 
+/// Is `p` the table of a loop that a `break` or `return` always ends in its first pass? The
+/// extractors then keep only the first row in `rows` and every row written in `row_src`.
+fn stops_after_first_row(p: &Param) -> bool {
+    p.rows.as_ref().is_some_and(|r| r.len() < p.row_src.len())
+}
+
+const STOPS_AFTER_FIRST_ROW: &str =
+    "the loop now always stops in its first pass (a `break` or `return` that every row reaches), so the other rows no longer run";
+
 /// Is the whole table expression a cut of a list: `x.slice(..)`, `x.filter(..)`,
 /// `x.splice(..)` or a Python slice `x[a:b]`? A call inside one row does not count.
 fn cut_by_code(table: &[String]) -> Option<&'static str> {
@@ -1428,6 +1437,31 @@ impl<'r, 'x> Engine<'r, 'x> {
         if bt.param.is_none() && at.param.is_some() {
             return;
         }
+        self.push_guarded(bt, at, same);
+    }
+
+    /// The checks of `bt` (by index) folded into the table of `at`, paired with the check of
+    /// `at` that makes each, when every check of `at` that makes it can be skipped and it could
+    /// not: a row that `continue`s past it, an `if` around it, a `break` that ends the loop.
+    fn folded_behind_guard(bt: &TestCase, at: &TestCase, param: &Param, checks: &[usize]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for &i in checks {
+            let x = &bt.assertions[i];
+            if x.guard.is_some() {
+                continue;
+            }
+            let mut makes = (0..at.assertions.len()).filter(|&j| pattern_match(x, &at.assertions[j], param, bt, false));
+            let Some(first) = makes.next() else { continue };
+            if at.assertions[first].guard.is_some() && makes.all(|j| at.assertions[j].guard.is_some()) {
+                out.push((i, first));
+            }
+        }
+        out
+    }
+
+    /// Warn about each check of `bt` that `same` pairs with a check of `at` that may now not
+    /// run, when it ran every time in the base.
+    fn push_guarded(&mut self, bt: &TestCase, at: &TestCase, same: &[(usize, usize)]) {
         // One warning per guard: a new `return` can put twenty checks behind it.
         let mut guards: Vec<((crate::suite::Guard, usize), usize, usize, usize)> = Vec::new();
         for &(i, j) in same {
@@ -1582,7 +1616,9 @@ impl<'r, 'x> Engine<'r, 'x> {
                     before: bt.header.clone(),
                     after_line: Some(at.line),
                     after: at.header.clone(),
-                    why: if at.full == bt.full {
+                    why: if stops_after_first_row(param) {
+                        STOPS_AFTER_FIRST_ROW.to_string()
+                    } else if at.full == bt.full {
                         "now loops over a table that does not hold the values it checked".to_string()
                     } else {
                         format!("merged into `{}`, but its values are not in the table", at.full)
@@ -1600,6 +1636,8 @@ impl<'r, 'x> Engine<'r, 'x> {
         for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
             if let Some(param) = &at.param {
+                let guarded = Self::folded_behind_guard(bt, at, param, &st.left);
+                self.push_guarded(bt, at, &guarded);
                 st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param, bt, false)));
             } else if let Some(pb) = &bt.param {
                 // The table became plain tests: this one makes the check for one of its rows.
@@ -1671,6 +1709,10 @@ impl<'r, 'x> Engine<'r, 'x> {
                     } else if m.merged_skipped[bi] {
                         let why = format!("merged into `{}`, but its row there is marked skip or xfail", at.full);
                         self.push_disabled(bt, at, why);
+                    } else if let Some(param) = &at.param {
+                        let checks: Vec<usize> = (0..bt.assertions.len()).filter(|&i| real(&bt.assertions[i])).collect();
+                        let guarded = Self::folded_behind_guard(bt, at, param, &checks);
+                        self.push_guarded(bt, at, &guarded);
                     }
                 }
                 continue;
@@ -1993,6 +2035,25 @@ impl<'r, 'x> Engine<'r, 'x> {
                 }
             };
             for (axis, xb, xa) in tables {
+                if stops_after_first_row(xa)
+                    && readable(xb).is_some_and(|r| r.len() > 1)
+                    && let Some(first) = xb.row_src.first().map(|r| r.0)
+                    && cut.insert((bt.file.clone(), first))
+                {
+                    let rows: Vec<&str> = xb.row_src.iter().map(|r| r.1.as_str()).collect();
+                    self.report.push(Item {
+                        rule: Rule::DeletedTest,
+                        file: bt.file.clone(),
+                        line: first,
+                        test: bt.full.clone(),
+                        before_line: Some(first),
+                        before: rows.join(", "),
+                        after_line: Some(at.line),
+                        after: at.header.clone(),
+                        why: STOPS_AFTER_FIRST_ROW.to_string(),
+                    });
+                    continue;
+                }
                 if readable(xb).is_some()
                     && readable(xa).is_none()
                     && let Some(op) = cut_by_code(&xa.table)

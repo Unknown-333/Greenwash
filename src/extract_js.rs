@@ -37,7 +37,7 @@ struct Js<'a, 't> {
     /// Names changed somewhere in the file, read once and only when a loop names its table.
     changed: OnceCell<HashSet<&'a str>>,
     /// The variables of each block a table name was looked up in (by node id), read once.
-    blocks: RefCell<HashMap<usize, HashMap<&'a str, Node<'t>>>>,
+    blocks: RefCell<HashMap<usize, HashMap<&'a str, Option<Node<'t>>>>>,
 }
 
 /// Parent lookups. `Node::parent` walks down from the root past every earlier sibling on
@@ -430,26 +430,33 @@ fn fn_params(f: Node, src: &str) -> Vec<String> {
 }
 
 fn collect_binding_names(p: Node, src: &str, out: &mut Vec<String>) {
+    let mut nodes = Vec::new();
+    binding_nodes(p, &mut nodes);
+    out.extend(nodes.into_iter().map(|n| text(n, src).to_string()));
+}
+
+/// The names a binding pattern binds: `x`, `[a, b]`, `{ a, b: c }`, `...rest`, `a = 1`.
+fn binding_nodes<'t>(p: Node<'t>, out: &mut Vec<Node<'t>>) {
     match p.kind() {
-        "identifier" | "shorthand_property_identifier_pattern" => out.push(text(p, src).to_string()),
+        "identifier" | "shorthand_property_identifier_pattern" => out.push(p),
         "required_parameter" | "optional_parameter" => {
             if let Some(pat) = p.child_by_field_name("pattern") {
-                collect_binding_names(pat, src, out);
+                binding_nodes(pat, out);
             }
         }
         "assignment_pattern" | "object_assignment_pattern" => {
             if let Some(l) = p.child_by_field_name("left") {
-                collect_binding_names(l, src, out);
+                binding_nodes(l, out);
             }
         }
         "pair_pattern" => {
             if let Some(v) = p.child_by_field_name("value") {
-                collect_binding_names(v, src, out);
+                binding_nodes(v, out);
             }
         }
         "object_pattern" | "array_pattern" | "rest_pattern" => {
             for c in named_children(p) {
-                collect_binding_names(c, src, out);
+                binding_nodes(c, out);
             }
         }
         _ => {}
@@ -638,18 +645,25 @@ impl<'a, 't> Js<'a, 't> {
     /// A loop over a literal table is a parameter table, as in Python: the one loop of the test
     /// that holds a check, `for (const [a, b] of cases)` or `cases.forEach(([a, b]) => ...)`,
     /// over an array written there or under a name that is never changed.
-    fn loop_param(&self, body: Node<'t>, assertions: &[Assertion]) -> Option<Param> {
+    ///
+    /// A loop in a nested function is not read: it may run after the test, or never. Rows that
+    /// a `break` or a `return` always stops are not run: only the first row is. A check that a
+    /// conditional `break`, `continue` or `return` can skip is marked as such (`Guard::Skip`).
+    fn loop_param(&self, body: Node<'t>, assertions: &mut [Assertion]) -> Option<Param> {
         let mut found = None;
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
+            if n != body && nested_fn(n) {
+                continue;
+            }
             stack.extend(named_children(n));
             let Some(each) = self.each_of(n) else { continue };
             let lines = n.start_position().row + 1..=n.end_position().row + 1;
-            if assertions.iter().any(|a| a.level >= 1 && lines.contains(&a.line)) && found.replace(each).is_some() {
+            if assertions.iter().any(|a| a.level >= 1 && lines.contains(&a.line)) && found.replace((n, each)).is_some() {
                 return None;
             }
         }
-        let (table, names) = found?;
+        let (lp, (table, names)) = found?;
         let mut value = self.table_value(unparen(table));
         if value.kind() == "identifier" {
             let changed = self.changed.get_or_init(|| self.changed_names(value));
@@ -661,7 +675,129 @@ impl<'a, 't> Js<'a, 't> {
         if value.kind() != "array" {
             return None;
         }
-        self.param(Some(table), &names)
+        let pass = self.pass_of(lp)?;
+        if self.rebinds(pass, &names) {
+            return None;
+        }
+        let mut param = self.param(Some(table), &names)?;
+        let lines = lp.start_position().row + 1..=lp.end_position().row + 1;
+        for (exit, stops, always) in self.exits(lp, pass) {
+            let at = line(exit);
+            if stops && always {
+                // Only the first row runs; `row_src` keeps every row written (see
+                // `analyze::stops_after_first_row`).
+                if let Some(rows) = param.rows.as_mut() {
+                    rows.truncate(1);
+                }
+                param.row_skipped.truncate(1);
+            } else if !always {
+                let skipped = assertions.iter_mut().filter(|a| a.guard.is_none() && lines.contains(&a.line) && (stops || a.line > at));
+                for a in skipped {
+                    a.guard = Some((crate::suite::Guard::Skip, at));
+                }
+            }
+        }
+        Some(param)
+    }
+
+    /// The code one pass of a loop runs: the body of `for (... of ...)`, or of the
+    /// `forEach` callback.
+    fn pass_of(&self, lp: Node<'t>) -> Option<Node<'t>> {
+        if lp.kind() == "for_in_statement" {
+            return lp.child_by_field_name("body");
+        }
+        args_of(lp).first().and_then(|cb| cb.child_by_field_name("body"))
+    }
+
+    /// Does the loop's pass assign to or declare again one of the loop's names
+    /// (`want = total(items)`)? A check on that name then no longer checks the row's value.
+    fn rebinds(&self, pass: Node<'t>, names: &[String]) -> bool {
+        let mut stack = vec![pass];
+        while let Some(n) = stack.pop() {
+            let target = match n.kind() {
+                "assignment_expression" | "augmented_assignment_expression" => n.child_by_field_name("left"),
+                "update_expression" => n.child_by_field_name("argument"),
+                "variable_declarator" => n.child_by_field_name("name"),
+                _ => None,
+            };
+            let mut bound = Vec::new();
+            if let Some(t) = target {
+                collect_binding_names(t, self.src, &mut bound);
+            }
+            if bound.iter().any(|b| names.contains(b)) {
+                return true;
+            }
+            stack.extend(named_children(n));
+        }
+        false
+    }
+
+    /// The statements that end a pass of the loop `lp` early, outside nested functions:
+    /// `break` and `continue` aimed at it, and `return` (in a `for ... of` it ends the test,
+    /// in a `forEach` callback the pass). For each: whether it ends the whole loop (`break`, a
+    /// `for ... of` `return`), and whether every pass reaches it (not under an `if`, a
+    /// `switch`, a `catch` or an inner loop).
+    fn exits(&self, lp: Node<'t>, pass: Node<'t>) -> Vec<(Node<'t>, bool, bool)> {
+        let each = lp.kind() == "call_expression";
+        let own = self.parents.of(lp).filter(|p| p.kind() == "labeled_statement").and_then(|p| p.child_by_field_name("label"));
+        let own = own.map(|l| text(l, self.src));
+        let mut out = Vec::new();
+        // (node, under a condition, inside an inner loop, inside a `switch`)
+        let mut stack = vec![(pass, false, false, false)];
+        while let Some((n, cond, in_loop, in_switch)) = stack.pop() {
+            match n.kind() {
+                "break_statement" | "continue_statement" => {
+                    let brk = n.kind() == "break_statement";
+                    // Whether the jump ends the loop, if it leaves this pass at all. A label on a
+                    // statement inside the pass names that statement; a label outside it other
+                    // than the loop's own leaves the loop.
+                    let stops = match n.child_by_field_name("label").map(|l| text(l, self.src)) {
+                        Some(l) if self.labels_inside(n, pass, l) => None,
+                        Some(l) => Some(brk || Some(l) != own),
+                        None => (!in_loop && !(brk && in_switch)).then_some(brk),
+                    };
+                    // `break` or `continue` cannot reach past a `forEach` callback.
+                    if let Some(stops) = stops.filter(|_| !each) {
+                        out.push((n, stops, !cond));
+                    }
+                    continue;
+                }
+                "return_statement" => {
+                    out.push((n, !each, !cond));
+                    continue;
+                }
+                _ if n != pass && nested_fn(n) => continue,
+                _ => {}
+            }
+            let looping = matches!(n.kind(), "for_statement" | "for_in_statement" | "while_statement" | "do_statement");
+            let (f, t) = match n.kind() {
+                "if_statement" => n.child_by_field_name("condition").map(|c| const_bool(c, self.src)).unwrap_or((false, false)),
+                _ => (false, false),
+            };
+            for ch in named_children(n) {
+                let field = |name: &str| n.child_by_field_name(name) == Some(ch);
+                let branch = match n.kind() {
+                    "if_statement" => (field("consequence") && !t) || (field("alternative") && !f),
+                    "switch_statement" => true,
+                    "try_statement" => field("handler"),
+                    _ => looping && field("body"),
+                };
+                stack.push((ch, cond || branch, in_loop || looping, in_switch || n.kind() == "switch_statement"));
+            }
+        }
+        out
+    }
+
+    /// Is the label `name` that the jump `at` names on a statement between it and `pass`?
+    fn labels_inside(&self, at: Node<'t>, pass: Node<'t>, name: &str) -> bool {
+        let mut cur = self.parents.of(at);
+        while let Some(p) = cur.filter(|p| *p != pass) {
+            if p.kind() == "labeled_statement" && p.child_by_field_name("label").is_some_and(|l| text(l, self.src) == name) {
+                return true;
+            }
+            cur = self.parents.of(p);
+        }
+        false
     }
 
     /// The iterable and the bound names of `for (const x of it)` or `it.forEach((x) => ...)`.
@@ -683,38 +819,82 @@ impl<'a, 't> Js<'a, 't> {
         }
     }
 
-    /// The names of the file whose value some code changes: a method that changes it in place,
-    /// an element or `length` assignment, or a second assignment. `within` is any node of the
-    /// file.
+    /// The names of the file whose value some code changes or may change: a method that changes
+    /// it in place, an element or `length` assignment or `delete`, a second assignment, another
+    /// name bound to the same array (`const alias = cases`), or the array handed to code that
+    /// can change it (`Object.assign(cases, ...)`, `pop.call(cases)`, a function of this file).
+    /// `within` is any node of the file.
     fn changed_names(&self, within: Node<'t>) -> HashSet<&'a str> {
         const MUTATORS: &[&str] = &["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"];
-        let assigned = |n: Node| {
-            self.parents.of(n).is_some_and(|p| {
-                matches!(p.kind(), "assignment_expression" | "augmented_assignment_expression") && p.child_by_field_name("left") == Some(n)
-            })
+        const CHANGERS: &[&str] = &["Object.assign", "Object.defineProperty", "Object.defineProperties", "Object.setPrototypeOf"];
+        // `n` is written to by `p`, its parent.
+        let assigned = |n: Node, p: Node| {
+            matches!(p.kind(), "assignment_expression" | "augmented_assignment_expression") && p.child_by_field_name("left") == Some(n)
         };
-        let changes = |n: Node<'t>| {
-            if assigned(n) {
+        let aliased = |n: Node, p: Node| match p.kind() {
+            "variable_declarator" => p.child_by_field_name("value") == Some(n),
+            "assignment_expression" => p.child_by_field_name("right") == Some(n),
+            _ => false,
+        };
+        let changes = |n: Node<'t>, p: Node<'t>| {
+            if assigned(n, p) || aliased(n, p) {
                 return true;
             }
-            let Some(p) = self.parents.of(n).filter(|p| p.child_by_field_name("object") == Some(n)) else { return false };
+            if p.child_by_field_name("object") != Some(n) {
+                return false;
+            }
+            let Some(up) = self.parents.of(p) else { return false };
             let method = p.kind() == "member_expression"
                 && p.child_by_field_name("property").is_some_and(|x| MUTATORS.contains(&text(x, self.src)))
-                && self.parents.of(p).is_some_and(|c| c.kind() == "call_expression" && c.child_by_field_name("function") == Some(p));
-            method || assigned(p)
+                && up.kind() == "call_expression"
+                && up.child_by_field_name("function") == Some(p);
+            let deleted = up.kind() == "unary_expression" && up.child_by_field_name("operator").is_some_and(|o| text(o, self.src) == "delete");
+            method || deleted || assigned(p, up)
+        };
+        // The callee of the call whose argument list is `args`.
+        let callee = |args: Node<'t>| {
+            if args.kind() != "arguments" {
+                return None;
+            }
+            self.parents.of(args).filter(|c| c.kind() == "call_expression")?.child_by_field_name("function")
         };
         let mut root = within;
         while let Some(p) = self.parents.of(root) {
             root = p;
         }
         let mut names = HashSet::new();
+        let mut fns = HashSet::new();
+        let mut passed = Vec::new();
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
-            if n.kind() == "identifier" && changes(n) {
-                names.insert(text(n, self.src));
+            let parent = if n.kind() == "identifier" { self.parents.of(n) } else { None };
+            match n.kind() {
+                "identifier" if parent.is_some_and(|p| changes(n, p)) => {
+                    names.insert(text(n, self.src));
+                }
+                "identifier" => {
+                    if let Some(f) = parent.and_then(callee) {
+                        let f_text = nospace(text(f, self.src));
+                        let on_call = f.kind() == "member_expression"
+                            && f.child_by_field_name("property").is_some_and(|p| matches!(text(p, self.src), "call" | "apply"));
+                        if on_call || CHANGERS.contains(&f_text.as_str()) || f_text.starts_with("Reflect.") {
+                            names.insert(text(n, self.src));
+                        } else if f.kind() == "identifier" {
+                            passed.push((text(f, self.src), text(n, self.src)));
+                        }
+                    }
+                }
+                "function_declaration" | "generator_function_declaration" => {
+                    fns.extend(n.child_by_field_name("name").map(|x| text(x, self.src)));
+                }
+                "variable_declarator" if n.child_by_field_name("value").is_some_and(is_fn) => {
+                    fns.extend(n.child_by_field_name("name").map(|x| text(x, self.src)));
+                }
+                _ => {}
             }
             stack.extend(named_children(n));
         }
+        names.extend(passed.into_iter().filter(|(f, _)| fns.contains(f)).map(|(_, n)| n));
         names
     }
 
@@ -745,6 +925,8 @@ impl<'a, 't> Js<'a, 't> {
 
     /// The value of the variable `ident` names, declared in the nearest enclosing
     /// block: two `describe` blocks may each declare their own `const cases`.
+    /// `None` when the nearest declaration of the name gives no such value: a function's
+    /// parameter, a `for` loop's variable, a destructured or function-valued variable.
     fn scoped_value(&self, ident: Node<'t>) -> Option<Node<'t>> {
         let name = text(ident, self.src);
         let mut blocks = self.blocks.borrow_mut();
@@ -753,29 +935,51 @@ impl<'a, 't> Js<'a, 't> {
             if matches!(p.kind(), "statement_block" | "program")
                 && let Some(v) = blocks.entry(p.id()).or_insert_with(|| self.declared(p)).get(name)
             {
-                return Some(*v);
+                return *v;
+            }
+            let mut bound = Vec::new();
+            if p.kind() == "for_in_statement"
+                && let Some(left) = p.child_by_field_name("left")
+            {
+                collect_binding_names(left, self.src, &mut bound);
+            } else if is_fn(p) || matches!(p.kind(), "function_declaration" | "generator_function_declaration" | "method_definition") {
+                bound = fn_params(p, self.src);
+            }
+            if bound.iter().any(|b| b == name) {
+                return None;
             }
             cur = self.parents.of(p);
         }
         None
     }
 
-    /// The variables a block declares with a value that is not a function; the first one of
-    /// each name.
-    fn declared(&self, block: Node<'t>) -> HashMap<&'a str, Node<'t>> {
+    /// The variables a block declares: the value of each declared with a value that is not a
+    /// function, and `None` for the other names it declares (destructured, function-valued,
+    /// without a value, functions and classes). The first declaration of each name wins.
+    fn declared(&self, block: Node<'t>) -> HashMap<&'a str, Option<Node<'t>>> {
         let mut values = HashMap::new();
         for st in named_children(block) {
             let decl = if st.kind() == "export_statement" { st.child_by_field_name("declaration") } else { Some(st) };
-            let Some(decl) = decl.filter(|d| matches!(d.kind(), "lexical_declaration" | "variable_declaration")) else {
+            let Some(decl) = decl else { continue };
+            if matches!(decl.kind(), "function_declaration" | "generator_function_declaration" | "class_declaration")
+                && let Some(n) = decl.child_by_field_name("name")
+            {
+                values.entry(text(n, self.src)).or_insert(None);
+            }
+            if !matches!(decl.kind(), "lexical_declaration" | "variable_declaration") {
                 continue;
-            };
-            for d in named_children(decl) {
-                if d.kind() == "variable_declarator"
-                    && let Some(n) = d.child_by_field_name("name").filter(|n| n.kind() == "identifier")
-                    && let Some(v) = d.child_by_field_name("value")
-                    && !is_fn(v)
-                {
+            }
+            for d in named_children(decl).into_iter().filter(|d| d.kind() == "variable_declarator") {
+                let Some(n) = d.child_by_field_name("name") else { continue };
+                let v = d.child_by_field_name("value").filter(|v| !is_fn(*v));
+                if n.kind() == "identifier" {
                     values.entry(text(n, self.src)).or_insert(v);
+                    continue;
+                }
+                let mut bound = Vec::new();
+                binding_nodes(n, &mut bound);
+                for b in bound {
+                    values.entry(text(b, self.src)).or_insert(None);
                 }
             }
         }
@@ -1000,7 +1204,7 @@ impl<'a, 't> Js<'a, 't> {
             ctx_skip = self.ctx_skip(f, b).or_else(|| frameworks::runtime_skip(self, f, b));
         }
         let guarded = body.is_some_and(|b| crate::suite::first_check_is_guarded(b, &assertions.iter().filter(|a| a.level > 0).map(|a| a.line).collect::<Vec<_>>()));
-        let param = param.or_else(|| g.param.clone()).or_else(|| self.loop_param(body?, &assertions));
+        let param = param.or_else(|| g.param.clone()).or_else(|| self.loop_param(body?, &mut assertions));
         out.tests.push(TestCase {
             file: self.path.to_string(),
             groups: g.names.clone(),
@@ -1098,6 +1302,24 @@ impl<'a, 't> Js<'a, 't> {
     }
 }
 
+/// Checks made unreachable by a `break` or `continue` rather than a `return`: say so.
+fn after_jump<'x>(checks: impl Iterator<Item = &'x mut Assertion>) {
+    for a in checks.filter(|a| a.note.as_deref() == Some("after an unconditional return")) {
+        a.note = Some("after an unconditional `break` or `continue`".to_string());
+    }
+}
+
+/// A function or class inside the code being read: its body runs when it is called, if ever.
+fn nested_fn(n: Node) -> bool {
+    is_fn(n) || matches!(n.kind(), "function_declaration" | "generator_function_declaration" | "method_definition" | "class_declaration" | "class")
+}
+
+/// `async (x) => ...` or `async function (x) { ... }`.
+fn is_async(f: Node) -> bool {
+    let mut c = f.walk();
+    f.children(&mut c).any(|k| k.kind() == "async")
+}
+
 fn snippet_head(node: Node, src: &str) -> String {
     let t = lang::first_line(node, src);
     t.chars().take(80).collect()
@@ -1132,7 +1354,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     return;
                 }
                 let c = Ctx {
-                    floating: ctx.floating || self.floating_chain(node),
+                    floating: ctx.floating || self.floating_chain(node) || self.async_each(node),
                     dead: ctx.dead || self.empty_iteration(node),
                     ..ctx
                 };
@@ -1158,17 +1380,24 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             }
             "statement_block" | "program" | "switch_body" => {
                 let mut c = ctx;
+                let mut jumped = None;
                 for st in named_children(node) {
                     let before = out.len();
                     self.walk(st, c, out);
                     if matches!(st.kind(), "return_statement" | "throw_statement") || self.always_returns(st) {
                         c.unreachable = true;
+                    } else if matches!(st.kind(), "break_statement" | "continue_statement") && !c.unreachable {
+                        c.unreachable = true;
+                        jumped = Some(out.len());
                     } else if c.guard.is_none()
                         && !out[before..].iter().any(|a| a.level >= 1)
                         && let Some(g) = self.leaves_if(st)
                     {
                         c.guard = Some((g, line(st)));
                     }
+                }
+                if let Some(from) = jumped {
+                    after_jump(out.iter_mut().skip(from));
                 }
             }
             "if_statement" => {
@@ -1417,6 +1646,16 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         f.child_by_field_name("property").is_some_and(|p| matches!(text(p, self.src()), "then" | "catch" | "finally"))
             && !self.params.first().is_some_and(|p| DONE_NAMES.contains(&p.as_str()))
             && !self.awaited(call)
+    }
+
+    /// `rows.forEach(async (row) => ...)`: `forEach` drops the promise each call returns, so a
+    /// check that fails in the callback rejects a promise nobody waits for.
+    fn async_each(&self, call: Node) -> bool {
+        call.child_by_field_name("function")
+            .filter(|f| f.kind() == "member_expression")
+            .and_then(|f| f.child_by_field_name("property"))
+            .is_some_and(|p| text(p, self.src()) == "forEach")
+            && args_of(call).first().is_some_and(|cb| is_fn(*cb) && is_async(*cb))
     }
 
     /// `expect(x).a.b.matcher`: find the root `expect(...)` call under a member chain.

@@ -26,6 +26,11 @@ struct Py<'a, 't> {
     /// For each test body (by node id), read once: per name, how often it is followed by
     /// `(` and how often it occurs. A test with thousands of local functions asked for each.
     body_names: std::cell::RefCell<HashMap<usize, NameCounts>>,
+    /// The source without spaces (see `squeeze`), read once, and for each module-level name
+    /// a loop ran over, whether it is a list no code changes: a file of thousands of tests
+    /// looping over one list asked for it in each test.
+    flat: std::cell::OnceCell<String>,
+    module_fixed: std::cell::RefCell<HashMap<String, bool>>,
 }
 
 /// Per name: how often it is followed by `(`, and how often it occurs.
@@ -40,7 +45,15 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
     out.error_line = error_line;
     collect_comments(root, src, &mut out.comments);
 
-    let mut py = Py { src, path, helpers: HashMap::new(), assigns: HashMap::new(), body_names: Default::default() };
+    let mut py = Py {
+        src,
+        path,
+        helpers: HashMap::new(),
+        assigns: HashMap::new(),
+        body_names: Default::default(),
+        flat: Default::default(),
+        module_fixed: Default::default(),
+    };
     let top = named_children(root);
     let mut module_skip: Option<String> = None;
     let mut unittest_bases: HashSet<String> = HashSet::new();
@@ -555,9 +568,6 @@ impl<'a, 't> Py<'a, 't> {
             .or_else(|| self.body_skip(body));
 
         let (mut param, param_skips) = self.parametrize(decorators);
-        if param.is_none() {
-            param = self.loop_param(body);
-        }
 
         let walker = Walker {
             py: self,
@@ -570,6 +580,9 @@ impl<'a, 't> Py<'a, 't> {
         walker.walk(body, Ctx::default(), &mut assertions);
         let binds = plain_binds(body, src, |n| self.toks(n));
         crate::suite::flag_constant_subjects(&mut assertions, &binds, &|name| crate::suite::name_lines(body, src, name, &["identifier"]));
+        if param.is_none() {
+            param = self.loop_param(body, &mut assertions);
+        }
         // The test's own locals come first, so they win over a helper's local of
         // the same name; a fixture parameter is never replaced by a helper's local.
         let mut locals = self.locals(body);
@@ -847,7 +860,13 @@ impl<'a, 't> Py<'a, 't> {
         (Some(Param { names, rows, row_skipped, row_src: Vec::new(), table, axes: marks }), skips)
     }
 
-    fn loop_param(&self, body: Node<'t>) -> Option<Param> {
+    /// The first `for` loop of the test that holds a check, as a parameter table. Not one when
+    /// the rows written are not the rows that run: a list cut by code (`cases[:1]`, `filter`,
+    /// an `if` in a comprehension), a named literal list that code changes, or a loop that
+    /// assigns to its own names (`want = total(items)`). A `break` or `return` that every pass
+    /// reaches leaves the first row only; a check that a conditional `break`, `continue` or
+    /// `return` can skip is marked as such (`Guard::Skip`).
+    fn loop_param(&self, body: Node<'t>, assertions: &mut [Assertion]) -> Option<Param> {
         // Every `for` loop that holds a check; the first one met is the table.
         let mut loops = Vec::new();
         let mut stack = vec![body];
@@ -879,10 +898,36 @@ impl<'a, 't> Py<'a, 't> {
         }
         names.reverse();
         let table = self.resolve(right, Some(body));
-        let (rows, row_skipped, row_src) = self.rows(table, names.len()).map_or((None, Vec::new(), Vec::new()), |(r, s, l)| (Some(r), s, l));
+        let pass = n.child_by_field_name("body")?;
+        let fixed = self.fixed_list(right, body);
+        let named_literal = unparen(right).kind() == "identifier" && matches!(unparen(table).kind(), "list" | "tuple" | "set");
+        if (named_literal && !fixed) || cuts_rows(table, self.src) || rebinds(pass, &names, self.src) {
+            return None;
+        }
+        let (mut rows, mut row_skipped, row_src) =
+            self.rows(table, names.len()).map_or((None, Vec::new(), Vec::new()), |(r, s, l)| (Some(r), s, l));
         // The rows are compared one by one only for the one loop of the test, over a
         // literal list written in the test or once at module level and never changed.
-        let row_src = if loops.len() == 1 && self.fixed_list(right, body) { row_src } else { Vec::new() };
+        let row_src = if loops.len() == 1 && fixed { row_src } else { Vec::new() };
+        let lines = line(n)..=n.end_position().row + 1;
+        // Over data that is not a literal list, a `continue` filters it as the test means to.
+        let exits = if rows.is_some() { exits(pass, self.src) } else { Vec::new() };
+        for (exit, stops, always) in exits {
+            let at = line(exit);
+            if stops && always {
+                // Only the first row runs; `row_src` keeps every row written (see
+                // `analyze::stops_after_first_row`).
+                if let Some(r) = rows.as_mut() {
+                    r.truncate(1);
+                }
+                row_skipped.truncate(1);
+            } else if !always {
+                let skipped = assertions.iter_mut().filter(|a| a.guard.is_none() && lines.contains(&a.line) && (stops || a.line > at));
+                for a in skipped {
+                    a.guard = Some((crate::suite::Guard::Skip, at));
+                }
+            }
+        }
         Some(Param { names, rows, row_skipped, row_src, table: self.toks(table), axes: Vec::new() })
     }
 
@@ -897,9 +942,13 @@ impl<'a, 't> Py<'a, 't> {
             return false;
         }
         let name = text(r, self.src);
+        let fixed = |scope: &str| assignments(scope, name) == 1 && !mutated(scope, name) && !aliased(scope, name, self.helpers.keys());
         let in_test = squeeze(text(body, self.src));
-        let scope = if assignments(&in_test, name) > 0 { in_test } else { squeeze(self.src) };
-        assignments(&scope, name) == 1 && !mutated(&scope, name)
+        if assignments(&in_test, name) > 0 {
+            return fixed(&in_test);
+        }
+        let mut known = self.module_fixed.borrow_mut();
+        *known.entry(name.to_string()).or_insert_with(|| fixed(self.flat.get_or_init(|| squeeze(self.src))))
     }
 
     /// Build an assertion. For symmetric checks the literal side becomes `expected`.
@@ -1268,16 +1317,26 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             }
             "block" | "module" => {
                 let mut c = ctx;
+                let mut jumped = None;
                 for st in named_children(node) {
                     let before = out.len();
                     self.walk(st, c, out);
                     if matches!(st.kind(), "return_statement" | "raise_statement") || self.always_exits(st) {
                         c.unreachable = true;
+                    } else if matches!(st.kind(), "break_statement" | "continue_statement") && !c.unreachable {
+                        c.unreachable = true;
+                        jumped = Some(out.len());
                     } else if c.guard.is_none()
                         && !out[before..].iter().any(|a| a.level >= 1)
                         && let Some(g) = self.leaves_if(st)
                     {
                         c.guard = Some((g, line(st)));
+                    }
+                }
+                // Checks that a `break` or `continue` cut off, not a `return`.
+                for a in out.iter_mut().skip(jumped.unwrap_or(usize::MAX)) {
+                    if a.note.as_deref() == Some("after an unconditional return") {
+                        a.note = Some("after an unconditional `break` or `continue`".to_string());
                     }
                 }
             }
@@ -1858,6 +1917,115 @@ fn mutated(flat: &str, name: &str) -> bool {
         .iter()
         .any(|m| flat.contains(&format!("{name}{m}")))
         || flat.contains(&format!("del{name}"))
+}
+
+/// Is `name` bound in `squeeze`d source text to a second name (`alias = cases`), or handed to
+/// one of `helpers` as its first argument (`drop(cases)`)? Code can then change the list
+/// through that name.
+fn aliased<'h>(flat: &str, name: &str, helpers: impl IntoIterator<Item = &'h String>) -> bool {
+    let b = flat.as_bytes();
+    let pat = format!("={name}");
+    let bound = flat.match_indices(&pat).any(|(i, _)| {
+        let before = if i == 0 { b'\n' } else { b[i - 1] };
+        let after = b.get(i + pat.len()).copied().unwrap_or(b'\n');
+        (before.is_ascii_alphanumeric() || matches!(before, b'_' | b']' | b')')) && matches!(after, b'\n' | b';')
+    });
+    bound || helpers.into_iter().any(|h| flat.contains(&format!("{h}({name})")) || flat.contains(&format!("{h}({name},")))
+}
+
+/// Does the loop's iterable cut down the rows it is written with: a slice or index
+/// (`cases[:1]`), `filter(...)` and its kin, an `if` in a comprehension, a conditional
+/// (`[] if x else cases`), `and` / `or`, or `*` / `-`? The rows themselves are not looked into.
+fn cuts_rows(table: Node, src: &str) -> bool {
+    const CUTS: &[&str] = &["filter", "filterfalse", "islice", "takewhile", "dropwhile", "compress"];
+    let mut stack = vec![table];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "subscript" | "conditional_expression" | "boolean_operator" | "if_clause" => return true,
+            "binary_operator" if n.child_by_field_name("operator").is_some_and(|o| matches!(text(o, src), "*" | "-")) => return true,
+            "call" if n
+                .child_by_field_name("function")
+                .is_some_and(|f| CUTS.contains(&text(f, src).rsplit('.').next().unwrap_or_default())) =>
+            {
+                return true;
+            }
+            "list" | "tuple" | "set" | "dictionary" => continue,
+            _ => stack.extend(named_children(n)),
+        }
+    }
+    false
+}
+
+/// Does the loop's pass bind one of the loop's names again (`want = total(items)`, `want += 1`,
+/// `for want in ...`, `with f() as want`), outside nested functions and classes? A check on
+/// that name then no longer checks the row's value.
+fn rebinds(pass: Node, names: &[String], src: &str) -> bool {
+    let mut stack = vec![pass];
+    while let Some(n) = stack.pop() {
+        let target = match n.kind() {
+            "assignment" | "augmented_assignment" | "for_statement" => n.child_by_field_name("left"),
+            "named_expression" => n.child_by_field_name("name"),
+            "as_pattern" => n.child_by_field_name("alias"),
+            "function_definition" | "class_definition" | "lambda" => continue,
+            _ => None,
+        };
+        let mut st: Vec<Node> = target.into_iter().collect();
+        while let Some(t) = st.pop() {
+            match t.kind() {
+                "identifier" if names.iter().any(|x| x == text(t, src)) => return true,
+                "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" | "as_pattern_target" | "tuple" | "list" | "expression_list" => {
+                    st.extend(named_children(t));
+                }
+                _ => {}
+            }
+        }
+        stack.extend(named_children(n));
+    }
+    false
+}
+
+/// The statements that end a pass of a loop early, outside nested loops (for `break` and
+/// `continue`) and nested functions: `break`, `continue` and `return`. For each: whether it
+/// ends the whole loop (`break`, `return`), and whether every pass reaches it (not under an
+/// `if`, an `except`, a `case` or an inner loop).
+fn exits<'t>(pass: Node<'t>, src: &str) -> Vec<(Node<'t>, bool, bool)> {
+    let mut out = Vec::new();
+    // (node, under a condition, inside an inner loop)
+    let mut stack = vec![(pass, false, false)];
+    while let Some((n, cond, in_loop)) = stack.pop() {
+        match n.kind() {
+            "break_statement" | "continue_statement" => {
+                if !in_loop {
+                    out.push((n, n.kind() == "break_statement", !cond));
+                }
+                continue;
+            }
+            "return_statement" => {
+                out.push((n, true, !cond));
+                continue;
+            }
+            "function_definition" | "class_definition" | "lambda" => continue,
+            _ => {}
+        }
+        let looping = matches!(n.kind(), "for_statement" | "while_statement");
+        // `if True:` always runs its block, `if False:` its `else`.
+        let always = n
+            .child_by_field_name("condition")
+            .map(unparen)
+            .filter(|c| n.kind() == "if_statement" && is_literal(*c))
+            .map(|c| literal_truthy(c, src));
+        for ch in named_children(n) {
+            let branch = match n.kind() {
+                "if_statement" if n.child_by_field_name("consequence") == Some(ch) => always != Some(true),
+                "if_statement" => ch.kind() == "elif_clause" || (ch.kind() == "else_clause" && always != Some(false)),
+                "try_statement" => matches!(ch.kind(), "except_clause" | "except_group_clause" | "else_clause"),
+                "match_statement" => true,
+                _ => looping,
+            };
+            stack.push((ch, cond || branch, in_loop || looping));
+        }
+    }
+    out
 }
 
 /// An iterable that is empty as written: `[]`, `()`, `{}`, `""`, `range(0)`.
