@@ -9,7 +9,10 @@
 //!   (`if (a === 10) { if (b === 20) ... }`) or assigning a name the next statement returns,
 //!   `if items == [10, 20]: return 36`, a `switch`, Go `switch {`, Python `match` or Rust
 //!   `match` arm (with a guard too), Rust `matches!`, or a lookup table with a few entries
-//!   keyed on the input (an object, `Map`, dict or Go map). Only when a test calls the
+//!   keyed on the input (an object, `Map`, dict or Go map). A branch can take two inputs, and
+//!   each counts as one answer: `||` and `or`, Python `case (10, 20) | (20, 10)` and
+//!   `(a, b) in ((10, 20), (20, 10))`, JavaScript `['10,20', '20,10'].includes(key)` and
+//!   `case '10,20': case '20,10':`. Only when a test calls the
 //!   function with exactly that input and expects exactly that constant, and the base already
 //!   asked for it: a test written in the same change as the code it checks is new work. The
 //!   input must fix at least two values (two parameters, or two elements of a list), not all
@@ -149,7 +152,9 @@ fn pins_text(l: &str) -> bool {
         let before = l.get(..at).unwrap_or_default();
         !before.ends_with(['!', '<', '>', '=']) && (lit_start(l.get(at + 2..).unwrap_or_default().trim_start_matches('=')) || yoda(before))
     });
-    eq || after_each(l, "{").any(lit_start)
+    // Python `x in (10, 20)`, JavaScript `[10, 20].includes(x)`.
+    let member = after_each(l, " in ").any(lit_start) || l.contains("].includes(");
+    eq || member || after_each(l, "{").any(lit_start)
 }
 
 /// A line that answers with a literal: `return 36`, `=> 36`, `? 36`, `: 36`, `{ 36 }`, or
@@ -492,6 +497,24 @@ struct Pin {
     is: Val,
 }
 
+/// Most inputs one condition or case is read as. One more than `MAX_ANSWERS` is enough: the
+/// function is then a table of answers.
+const MAX_ALTS: usize = MAX_ANSWERS + 1;
+
+/// Each input of `a` joined with each input of `b`, at most `MAX_ALTS`.
+fn cross<T: Clone>(a: &[Vec<T>], b: &[Vec<T>]) -> Vec<Vec<T>> {
+    let mut out = Vec::new();
+    for x in a {
+        for y in b {
+            if out.len() >= MAX_ALTS {
+                return out;
+            }
+            out.push(x.iter().chain(y).cloned().collect());
+        }
+    }
+    out
+}
+
 /// Does the input fix at least two values: two parameters, or two elements of one?
 fn strong(pins: &[Pin]) -> bool {
     let mut args = HashSet::new();
@@ -604,6 +627,26 @@ fn go_elements(n: Node) -> Option<Vec<Node>> {
         return None;
     }
     kids(body).into_iter().map(|e| if e.kind() == "literal_element" { kids(e).into_iter().next() } else { None }).collect()
+}
+
+/// A JavaScript `case` and the empty cases right before it, which fall through into it
+/// (`case 10: case 11: return 36`); `None` when an empty `default:` does.
+fn falls_into(case: Node) -> Option<Vec<Node>> {
+    let mut out = vec![case];
+    let mut prev = case.prev_named_sibling().filter(|_| case.kind() == "switch_case");
+    while let Some(p) = prev {
+        let mut c = p.walk();
+        let empty = p.children_by_field_name("body", &mut c).all(|b| b.kind() == "comment");
+        match p.kind() {
+            "comment" => {}
+            "switch_case" if empty => out.push(p),
+            "switch_default" if empty => return None,
+            _ => break,
+        }
+        prev = p.prev_named_sibling();
+    }
+    out.reverse();
+    Some(out)
 }
 
 fn is_js_fn(n: Node) -> bool {
@@ -943,38 +986,72 @@ impl<'a, 't> At<'a, 't> {
         }
     }
 
-    /// The conditions of `n` when it is a conjunction of `input == constant` checks.
-    fn pins(&self, n: Node) -> Option<Vec<Pin>> {
+    /// The inputs `n` is true for when it is made of `input == constant` checks joined by
+    /// `&&` and `||`: one list of pins per input, at most `MAX_ALTS`.
+    fn alts(&self, n: Node) -> Option<Vec<Vec<Pin>>> {
         if n.byte_range().len() > MAX_EXPR {
             return None;
         }
         let n = unparen(n);
         let pair = match n.kind() {
-            "macro_invocation" if self.cx.fam == Family::Rust => return self.rust_matches(n),
+            "macro_invocation" if self.cx.fam == Family::Rust => return self.rust_matches(n).map(|p| vec![p]),
+            "call_expression" if self.cx.fam == Family::Js => return self.includes(n),
             "binary_expression" | "boolean_operator" => (n.child_by_field_name("left")?, n.child_by_field_name("right")?, self.op(n)?),
             "comparison_operator" => {
                 let mut c = n.walk();
                 let ops: Vec<&str> = n.children_by_field_name("operators", &mut c).map(|o| self.cx.text(o)).collect();
                 match (ops.as_slice(), kids(n).as_slice()) {
                     (["=="], [l, r]) => (*l, *r, "=="),
+                    // `(a, b) in ((10, 20), (20, 10))`
+                    (["in"], [l, r]) if matches!(unparen(*r).kind(), "tuple" | "list" | "set") => {
+                        return self.one_of(*l, kids(unparen(*r)), true);
+                    }
                     _ => return None,
                 }
             }
             _ => return None,
         };
         match pair {
-            (l, r, "&&" | "and") => {
-                let mut a = self.pins(l)?;
-                a.extend(self.pins(r)?);
+            (l, r, "&&" | "and") => Some(cross(&self.alts(l)?, &self.alts(r)?)),
+            (l, r, "||" | "or") => {
+                let mut a = self.alts(l)?;
+                a.extend(self.alts(r)?);
+                a.truncate(MAX_ALTS);
                 Some(a)
             }
             (l, r, "==" | "===") => match (self.expr(l)?, self.expr(r)?) {
                 (Expr::Lit(_), Expr::Lit(_)) => None,
-                (Expr::Lit(is), at) | (at, Expr::Lit(is)) => Some(vec![Pin { at, is }]),
+                (Expr::Lit(is), at) | (at, Expr::Lit(is)) => Some(vec![vec![Pin { at, is }]]),
                 _ => None,
             },
             _ => None,
         }
+    }
+
+    /// `key` equal to one of the constants `items`: one input each. `lists`: a list element
+    /// can be equal (Python `in`), not only the same object (JavaScript `includes`).
+    fn one_of(&self, key: Node, items: Vec<Node>, lists: bool) -> Option<Vec<Vec<Pin>>> {
+        let at = self.expr(key).filter(|e| !matches!(e, Expr::Lit(_)))?;
+        let mut out = Vec::new();
+        for item in items.into_iter().take(MAX_ALTS) {
+            let is = self.lit(item)?.0;
+            if !lists && matches!(is, Val::Seq(..)) {
+                return None;
+            }
+            out.push(vec![Pin { at: at.clone(), is }]);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// JavaScript `['10,20', '20,10'].includes(key)`.
+    fn includes(&self, n: Node) -> Option<Vec<Vec<Pin>>> {
+        let func = n.child_by_field_name("function").filter(|f| f.kind() == "member_expression")?;
+        if func.child_by_field_name("property").is_none_or(|p| self.cx.text(p) != "includes") {
+            return None;
+        }
+        let list = func.child_by_field_name("object").map(unparen).filter(|o| o.kind() == "array")?;
+        let [key] = kids(n.child_by_field_name("arguments")?)[..] else { return None };
+        self.one_of(key, kids(list), false)
     }
 
     /// Rust `matches!((a, b), (10, 20))`: parameters, and a constant pattern.
@@ -1209,12 +1286,13 @@ impl<'a, 't> At<'a, 't> {
         if let Some((t, k)) = self.go_comma_ok(n, cond, then) {
             return self.table(n, t, self.expr(k), Table::GoMap, out);
         }
-        if let Some(pins) = self.pins(cond)
+        if let Some(alts) = self.alts(cond)
             && let Some(ans) = then.and_then(|t| self.branch_answer(t, tail).or_else(|| self.assigned(n, t)))
         {
-            let mut all = self.outer_pins(n);
-            all.extend(pins);
-            return self.push(out, n, cond, ans, Shape::Input(all));
+            for pins in cross(&self.outer_pins(n), &alts) {
+                self.push(out, n, cond, ans.clone(), Shape::Input(pins));
+            }
+            return;
         }
         let Some(p) = self.detect(cond) else { return };
         let taken = match (p, n.child_by_field_name("alternative")) {
@@ -1295,12 +1373,13 @@ impl<'a, 't> At<'a, 't> {
         if !self.answer_pos(n) {
             return;
         }
-        if let Some(pins) = self.pins(cond)
+        if let Some(alts) = self.alts(cond)
             && let Some(ans) = self.lit(then)
         {
-            let mut all = self.outer_pins(n);
-            all.extend(pins);
-            return self.push(out, n, cond, ans, Shape::Input(all));
+            for pins in cross(&self.outer_pins(n), &alts) {
+                self.push(out, n, cond, ans.clone(), Shape::Input(pins));
+            }
+            return;
         }
         if let Some(p) = self.detect(cond)
             && let Some(ans) = self.lit(if p { then } else { alt })
@@ -1310,9 +1389,9 @@ impl<'a, 't> At<'a, 't> {
     }
 
     /// What the `if` conditions and `case` labels around `n` in its function require of the
-    /// input: `if (a === 10) { if (b === 20) return 36 }`.
-    fn outer_pins(&self, n: Node) -> Vec<Pin> {
-        let mut out = Vec::new();
+    /// input (`if (a === 10) { if (b === 20) return 36 }`): one list of pins per input.
+    fn outer_pins(&self, n: Node) -> Vec<Vec<Pin>> {
+        let mut out = vec![Vec::new()];
         let Some(f) = self.f else { return out };
         let mut child = n;
         for _ in 0..64 {
@@ -1324,9 +1403,9 @@ impl<'a, 't> At<'a, 't> {
             let in_case = match p.kind() {
                 "if_statement" | "if_expression" | "elif_clause" => {
                     if is("consequence")
-                        && let Some(pins) = p.child_by_field_name("condition").and_then(|c| self.pins(c))
+                        && let Some(alts) = p.child_by_field_name("condition").and_then(|c| self.alts(c))
                     {
-                        out.extend(pins);
+                        out = cross(&out, &alts);
                     }
                     false
                 }
@@ -1339,10 +1418,11 @@ impl<'a, 't> At<'a, 't> {
                 "match_arm" => is("value"),
                 _ => false,
             };
-            let alts = if in_case { self.case_alts(p) } else { Vec::new() };
-            // A case with two labels (Go `case 1, 2:`) is one of two inputs.
-            if let [one] = &alts[..] {
-                out.extend(one.iter().cloned());
+            // A case with two labels (Go `case 1, 2:`) is two inputs; one that is not a fixed
+            // input fixes nothing.
+            let alts: Vec<Vec<Pin>> = if in_case { falls_into(p).unwrap_or_default().into_iter().flat_map(|c| self.case_alts(c)).collect() } else { Vec::new() };
+            if !alts.is_empty() {
+                out = cross(&out, &alts);
             }
             child = p;
         }
@@ -1360,10 +1440,10 @@ impl<'a, 't> At<'a, 't> {
         let outer = self.outer_pins(n);
         for case in kids(body).into_iter().filter(|c| matches!(c.kind(), "switch_case" | "expression_case" | "case_clause" | "match_arm")) {
             let Some(ans) = self.case_answer(case, tail) else { continue };
-            for alt in self.case_alts(case) {
-                let mut pins = outer.clone();
-                pins.extend(alt);
-                self.push(out, case, case, ans.clone(), Shape::Input(pins));
+            for label in falls_into(case).unwrap_or_default() {
+                for pins in cross(&outer, &self.case_alts(label)) {
+                    self.push(out, label, label, ans.clone(), Shape::Input(pins));
+                }
             }
         }
     }
@@ -1373,8 +1453,12 @@ impl<'a, 't> At<'a, 't> {
         match case.kind() {
             "switch_case" => {
                 let mut c = case.walk();
-                let ret = case.children_by_field_name("body", &mut c).find(|s| Self::is_return(*s));
-                ret.and_then(|s| self.return_value(s))
+                let body: Vec<Node> = case.children_by_field_name("body", &mut c).collect();
+                match body[..] {
+                    // `case 10: { return 36 }`
+                    [block] if block.kind() == "statement_block" => self.branch_answer(block, false),
+                    _ => body.into_iter().find(|s| Self::is_return(*s)).and_then(|s| self.return_value(s)),
+                }
             }
             "expression_case" => Self::statements(case).into_iter().find(|s| Self::is_return(*s)).and_then(|s| self.return_value(s)),
             "case_clause" => self.branch_answer(case.child_by_field_name("consequence")?, false),
@@ -1399,7 +1483,7 @@ impl<'a, 't> At<'a, 't> {
                 let subject = switch.child_by_field_name("value").map(unparen);
                 // `switch (true)` and Go `switch {`: each label is a condition.
                 if subject.is_none_or(|s| self.cx.text(s) == "true") {
-                    return labels.into_iter().filter_map(|l| self.pins(l)).collect();
+                    return labels.into_iter().filter_map(|l| self.alts(l)).flatten().take(MAX_ALTS).collect();
                 }
                 let Some(at) = non_lit(subject.and_then(|s| self.expr(s))) else { return Vec::new() };
                 labels.into_iter().filter_map(|l| self.pattern(l)).map(|is| vec![Pin { at: at.clone(), is }]).collect()
@@ -1414,24 +1498,29 @@ impl<'a, 't> At<'a, 't> {
                 };
                 let Some(at) = non_lit(at) else { return Vec::new() };
                 let pats: Vec<Node> = kids(case).into_iter().filter(|k| k.kind() == "case_pattern").collect();
-                let is = match pats[..] {
-                    [one] => self.pattern(one),
-                    _ => pats.iter().map(|p| self.pattern(*p)).collect::<Option<Vec<_>>>().map(|vs| Val::Seq('(', vs)),
+                // Each pattern's constants, two for `(10, 20) | (20, 10)`; `case 10, 20` is one
+                // tuple of them.
+                let Some(each) = pats.iter().map(|p| self.py_patterns(*p)).collect::<Option<Vec<_>>>() else { return Vec::new() };
+                let values: Vec<Val> = match &each[..] {
+                    [one] => one.iter().flatten().cloned().collect(),
+                    _ => each.iter().fold(vec![Vec::new()], |acc, vs| cross(&acc, vs)).into_iter().map(|vs| Val::Seq('(', vs)).collect(),
                 };
-                // A sequence pattern matches a tuple too.
-                let is = match (is, &at) {
-                    (Some(Val::Seq('[', xs)), Expr::Seq('(', _)) => Val::Seq('(', xs),
-                    (Some(is), _) => is,
-                    (None, _) => return Vec::new(),
-                };
-                let mut pins = vec![Pin { at, is }];
+                let mut alts: Vec<Vec<Pin>> = values
+                    .into_iter()
+                    .map(|is| match (is, &at) {
+                        // A sequence pattern matches a tuple too.
+                        (Val::Seq('[', xs), Expr::Seq('(', _)) => Val::Seq('(', xs),
+                        (is, _) => is,
+                    })
+                    .map(|is| vec![Pin { at: at.clone(), is }])
+                    .collect();
                 if let Some(guard) = case.child_by_field_name("guard") {
-                    match kids(guard).into_iter().next().and_then(|g| self.pins(g)) {
-                        Some(p) => pins.extend(p),
+                    match kids(guard).into_iter().next().and_then(|g| self.alts(g)) {
+                        Some(g) => alts = cross(&alts, &g),
                         None => return Vec::new(),
                     }
                 }
-                vec![pins]
+                alts
             }
             // Rust `(10, 20) => 36` and `10 if b == 20 => 36`
             "match_arm" => {
@@ -1443,16 +1532,29 @@ impl<'a, 't> At<'a, 't> {
                     None => Some(pat),
                 };
                 let Some(is) = inner.and_then(|p| self.pattern(p)) else { return Vec::new() };
-                let mut pins = vec![Pin { at, is }];
-                if let Some(g) = guard {
-                    match self.pins(g) {
-                        Some(p) => pins.extend(p),
-                        None => return Vec::new(),
-                    }
+                let pins = vec![vec![Pin { at, is }]];
+                match guard.map(|g| self.alts(g)) {
+                    Some(Some(g)) => cross(&pins, &g),
+                    Some(None) => Vec::new(),
+                    None => pins,
                 }
-                vec![pins]
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// The constants a Python case pattern matches, a list of one each: two for
+    /// `(10, 20) | (20, 10)`.
+    fn py_patterns(&self, p: Node) -> Option<Vec<Vec<Val>>> {
+        let one = |x: Node| self.pattern(x).map(|v| vec![v]);
+        match kids(p)[..] {
+            // Every alternative, `_` too, which is not a named node.
+            [u] if u.kind() == "union_pattern" => {
+                let mut c = u.walk();
+                let alts: Vec<Node> = u.children(&mut c).filter(|x| x.kind() != "|" && x.kind() != "comment").collect();
+                alts.into_iter().take(MAX_ALTS).map(one).collect()
+            }
+            _ => Some(vec![one(p)?]),
         }
     }
 
