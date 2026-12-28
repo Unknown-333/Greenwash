@@ -1,7 +1,7 @@
 //! Tests and assertions in Jest and Vitest files.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
@@ -34,6 +34,10 @@ struct Js<'a, 't> {
     /// `references` of each test body (by node id), read once: a test with thousands of
     /// local functions asked for each of them.
     body_refs: RefCell<HashMap<usize, HashMap<String, usize>>>,
+    /// Names changed somewhere in the file, read once and only when a loop names its table.
+    changed: OnceCell<HashSet<&'a str>>,
+    /// The variables of each block a table name was looked up in (by node id), read once.
+    blocks: RefCell<HashMap<usize, HashMap<&'a str, Node<'t>>>>,
 }
 
 /// Parent lookups. `Node::parent` walks down from the root past every earlier sibling on
@@ -119,6 +123,8 @@ pub fn extract(path: &str, src: &str, root: Node, lang: Lang, error_line: Option
         refs,
         parents: Parents::new(root),
         body_refs: RefCell::new(HashMap::new()),
+        changed: OnceCell::new(),
+        blocks: RefCell::new(HashMap::new()),
     };
     js.scan(root, &mut out);
     let top = Group { skip: frameworks::hook_skip(&js, root), ..Group::default() };
@@ -646,7 +652,8 @@ impl<'a, 't> Js<'a, 't> {
         let (table, names) = found?;
         let mut value = self.table_value(unparen(table));
         if value.kind() == "identifier" {
-            if self.changed_array(value) {
+            let changed = self.changed.get_or_init(|| self.changed_names(value));
+            if changed.contains(text(value, self.src)) {
                 return None;
             }
             value = self.table_value(self.scoped_value(value)?);
@@ -676,11 +683,11 @@ impl<'a, 't> Js<'a, 't> {
         }
     }
 
-    /// Is the array `ident` names changed anywhere in the file: a method that changes it in
-    /// place, an element or `length` assignment, or a second assignment?
-    fn changed_array(&self, ident: Node<'t>) -> bool {
+    /// The names of the file whose value some code changes: a method that changes it in place,
+    /// an element or `length` assignment, or a second assignment. `within` is any node of the
+    /// file.
+    fn changed_names(&self, within: Node<'t>) -> HashSet<&'a str> {
         const MUTATORS: &[&str] = &["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"];
-        let name = text(ident, self.src);
         let assigned = |n: Node| {
             self.parents.of(n).is_some_and(|p| {
                 matches!(p.kind(), "assignment_expression" | "augmented_assignment_expression") && p.child_by_field_name("left") == Some(n)
@@ -696,18 +703,19 @@ impl<'a, 't> Js<'a, 't> {
                 && self.parents.of(p).is_some_and(|c| c.kind() == "call_expression" && c.child_by_field_name("function") == Some(p));
             method || assigned(p)
         };
-        let mut root = ident;
+        let mut root = within;
         while let Some(p) = self.parents.of(root) {
             root = p;
         }
+        let mut names = HashSet::new();
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
-            if n.kind() == "identifier" && text(n, self.src) == name && changes(n) {
-                return true;
+            if n.kind() == "identifier" && changes(n) {
+                names.insert(text(n, self.src));
             }
             stack.extend(named_children(n));
         }
-        false
+        names
     }
 
     /// The table inside wrappers that leave its rows as written:
@@ -739,28 +747,39 @@ impl<'a, 't> Js<'a, 't> {
     /// block: two `describe` blocks may each declare their own `const cases`.
     fn scoped_value(&self, ident: Node<'t>) -> Option<Node<'t>> {
         let name = text(ident, self.src);
+        let mut blocks = self.blocks.borrow_mut();
         let mut cur = self.parents.of(ident);
         while let Some(p) = cur {
-            if matches!(p.kind(), "statement_block" | "program") {
-                for st in named_children(p) {
-                    let decl = if st.kind() == "export_statement" { st.child_by_field_name("declaration") } else { Some(st) };
-                    let Some(decl) = decl.filter(|d| matches!(d.kind(), "lexical_declaration" | "variable_declaration")) else {
-                        continue;
-                    };
-                    for d in named_children(decl) {
-                        if d.kind() == "variable_declarator"
-                            && d.child_by_field_name("name").is_some_and(|n| n.kind() == "identifier" && text(n, self.src) == name)
-                            && let Some(v) = d.child_by_field_name("value")
-                            && !is_fn(v)
-                        {
-                            return Some(v);
-                        }
-                    }
-                }
+            if matches!(p.kind(), "statement_block" | "program")
+                && let Some(v) = blocks.entry(p.id()).or_insert_with(|| self.declared(p)).get(name)
+            {
+                return Some(*v);
             }
             cur = self.parents.of(p);
         }
         None
+    }
+
+    /// The variables a block declares with a value that is not a function; the first one of
+    /// each name.
+    fn declared(&self, block: Node<'t>) -> HashMap<&'a str, Node<'t>> {
+        let mut values = HashMap::new();
+        for st in named_children(block) {
+            let decl = if st.kind() == "export_statement" { st.child_by_field_name("declaration") } else { Some(st) };
+            let Some(decl) = decl.filter(|d| matches!(d.kind(), "lexical_declaration" | "variable_declaration")) else {
+                continue;
+            };
+            for d in named_children(decl) {
+                if d.kind() == "variable_declarator"
+                    && let Some(n) = d.child_by_field_name("name").filter(|n| n.kind() == "identifier")
+                    && let Some(v) = d.child_by_field_name("value")
+                    && !is_fn(v)
+                {
+                    values.entry(text(n, self.src)).or_insert(v);
+                }
+            }
+        }
+        values
     }
 
     /// The line and one-line text of the source lines from `start` to `end` (bytes).
@@ -1502,7 +1521,7 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
         js.mk(if negated { "falsy" } else { "truthy" }, 1, Some(e), &[], false, at)
     }
 
-    fn chain_assertion(&self, at: Node, ch: Chain<'t>, args: &[Node]) -> Assertion {
+    fn chain_assertion(&self, at: Node<'t>, ch: Chain<'t>, args: &[Node]) -> Assertion {
         let js = self.js;
         let subject = ch.subject;
         let neg = ch.props.iter().any(|p| p == "not");
