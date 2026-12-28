@@ -1215,10 +1215,18 @@ impl<'a, 't> Rs<'a, 't> {
         }
         let (table, fixed) = self.resolve_list(value, body);
         let rows = self.list_rows(table, names.len());
-        let (rows, row_src) = match rows {
+        let (mut rows, row_src) = match rows {
             Some((r, s)) => (Some(r), s),
             None => (None, Vec::new()),
         };
+        // A `break` or `return` that every pass reaches runs the first row only; `row_src`
+        // keeps every row written (see `analyze::stops_after_first_row`).
+        let stops = |s: &Node| matches!(expr_of(*s).kind(), "break_expression" | "return_expression");
+        if n.child_by_field_name("body").is_some_and(|b| named_children(b).iter().any(stops))
+            && let Some(r) = rows.as_mut()
+        {
+            r.truncate(1);
+        }
         let row_src = if loops.len() == 1 && fixed { row_src } else { Vec::new() };
         Some(Param { names, rows, row_skipped: Vec::new(), row_src, table: self.toks(table), axes: Vec::new() })
     }

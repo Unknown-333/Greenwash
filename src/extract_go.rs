@@ -1268,6 +1268,15 @@ impl<'a, 't> Go<'a, 't> {
         let inside = |n: Node| n.start_byte() >= first.start_byte() && n.end_byte() <= first.end_byte();
         let others: Vec<_> = loops[1..].iter().filter(|l| !inside(l.0)).collect();
         let mut t = self.one_table(rc, lit, fixed && others.is_empty(), body, w.scope)?;
+        // A `break` or `return` that every pass reaches runs the first row only; `row_src`
+        // keeps every row written (see `analyze::stops_after_first_row`).
+        let stops = |s: &Node| matches!(s.kind(), "break_statement" | "return_statement");
+        if first.child_by_field_name("body").is_some_and(|b| stmts(b).iter().any(stops))
+            && let Some(r) = t.param.rows.as_mut()
+        {
+            r.truncate(1);
+            t.param.row_skipped.truncate(1);
+        }
         for (_, orc, olit, _) in others {
             let Some(o) = self.one_table(*orc, *olit, false, body, w.scope) else { continue };
             if o.param.names != t.param.names || o.var != t.var {

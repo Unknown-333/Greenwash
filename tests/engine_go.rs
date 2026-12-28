@@ -589,3 +589,24 @@ fn bool_equality_is_a_truth_check() {
     clean(&base, &total("\tassert.True(t, Valid(got))\n\tassert.False(t, Empty(got))"));
     clean(&base, &total("\tif !Valid(got) {\n\t\tt.Error(\"valid\")\n\t}\n\tif Empty(got) != false {\n\t\tt.Error(\"empty\")\n\t}"));
 }
+
+#[test]
+fn table_loop_that_always_stops_in_its_first_pass_runs_one_row() {
+    let head = "package cart\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n";
+    let plain = format!("{head}\tif Add(1, 2) != 3 {{\n\t\tt.Fatal(\"bad\")\n\t}}\n\tif Add(4, 5) != 9 {{\n\t\tt.Fatal(\"bad\")\n\t}}\n}}\n");
+    let check = "\t\tif Add(tc.a, tc.b) != tc.want {\n\t\t\tt.Fatal(\"bad\")\n\t\t}\n";
+    let table = |pass: &str| format!("{head}\tfor _, tc := range []struct{{ a, b, want int }}{{{{1, 2, 3}}, {{4, 5, 9}}}} {{\n{pass}\t}}\n}}\n");
+    for pass in [format!("{check}\t\tbreak\n"), format!("{check}\t\treturn\n")] {
+        for (before, after) in [(plain.clone(), table(&pass)), (table(check), table(&pass))] {
+            for (b, a) in [(before.clone(), after.clone()), (before.replace('\n', "\r\n"), after.replace('\n', "\r\n"))] {
+                expect(&edit(&b, &a), &["deleted-test TestAdd"]);
+            }
+        }
+    }
+    // A `break` that ends an inner loop or a `switch`, or one that was already there.
+    let inner = format!("\t\tfor i := 0; i < 3; i++ {{\n\t\t\tbreak\n\t\t}}\n\t\tswitch tc.a {{\n\t\tcase 1:\n\t\t\tbreak\n\t\t}}\n{check}");
+    clean(&plain, &table(&inner));
+    clean(&plain.replace('\n', "\r\n"), &table(&inner).replace('\n', "\r\n"));
+    let stops = table(&format!("{check}\t\tbreak\n"));
+    clean(&stops, &stops.replace("\tfor _, tc", "\t// The first row only.\n\tfor _, tc"));
+}
