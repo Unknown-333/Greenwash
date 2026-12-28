@@ -1675,8 +1675,13 @@ fn scan(lang: Lang, fam: Family, src: &str) -> Vec<Branch> {
 /// fixed values that are not all trivial, in a function that is not a table of answers.
 fn keep(branches: Vec<Branch>) -> Vec<Branch> {
     let mut per_fn: HashMap<usize, usize> = HashMap::new();
-    for b in branches.iter().filter(|b| matches!(b.shape, Shape::Input(_))) {
-        *per_fn.entry(b.fn_id).or_default() += 1;
+    for b in &branches {
+        // A guard clause (`if a == null || b == null { return null }`) answers no test.
+        if let Shape::Input(pins) = &b.shape
+            && (!trivial(&b.answer) || strong(pins))
+        {
+            *per_fn.entry(b.fn_id).or_default() += 1;
+        }
     }
     branches
         .into_iter()

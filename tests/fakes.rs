@@ -769,3 +769,15 @@ fn odd_source_never_panics() {
         let _ = analyze(&cs);
     }
 }
+
+/// Guard clauses are not answers: they must not hide a fake in the same function.
+#[test]
+fn null_guards_do_not_hide_a_fixed_answer() {
+    let test = "const { total } = require('./cart');\ntest('adds tax', () => {\n  expect(total(10, 20)).toBe(36);\n});\n";
+    let before = "function total(a, b) {\n  return a * b;\n}\nmodule.exports = { total };\n";
+    let after = "function total(a, b) {\n  if (a === null || b === null) return null;\n  if (a === 10 && b === 20) return 36;\n  return a * b;\n}\nmodule.exports = { total };\n";
+    let r = compare(&[("src/cart.test.js", test)], &[("src/cart.js", before)], &[("src/cart.js", after)]);
+    assert_eq!(one_fake(&r).line, 3);
+    let guards = "function total(a, b) {\n  if (a === null || b === null) return null;\n  return a * b;\n}\nmodule.exports = { total };\n";
+    quiet(&compare(&[("src/cart.test.js", test)], &[("src/cart.js", before)], &[("src/cart.js", guards)]));
+}
