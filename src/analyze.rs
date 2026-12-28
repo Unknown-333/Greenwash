@@ -1576,7 +1576,11 @@ impl<'r, 'x> Engine<'r, 'x> {
                     before: bt.header.clone(),
                     after_line: Some(at.line),
                     after: at.header.clone(),
-                    why: format!("merged into `{}`, but its values are not in the table", at.full),
+                    why: if at.full == bt.full {
+                        "now loops over a table that does not hold the values it checked".to_string()
+                    } else {
+                        format!("merged into `{}`, but its values are not in the table", at.full)
+                    },
                 });
             }
         }

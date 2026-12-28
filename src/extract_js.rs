@@ -629,6 +629,87 @@ impl<'a, 't> Js<'a, 't> {
         Some(Param { names, rows, row_skipped: Vec::new(), row_src, table: self.toks(table), axes: Vec::new() })
     }
 
+    /// A loop over a literal table is a parameter table, as in Python: the one loop of the test
+    /// that holds a check, `for (const [a, b] of cases)` or `cases.forEach(([a, b]) => ...)`,
+    /// over an array written there or under a name that is never changed.
+    fn loop_param(&self, body: Node<'t>, assertions: &[Assertion]) -> Option<Param> {
+        let mut found = None;
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            stack.extend(named_children(n));
+            let Some(each) = self.each_of(n) else { continue };
+            let lines = n.start_position().row + 1..=n.end_position().row + 1;
+            if assertions.iter().any(|a| a.level >= 1 && lines.contains(&a.line)) && found.replace(each).is_some() {
+                return None;
+            }
+        }
+        let (table, names) = found?;
+        let mut value = self.table_value(unparen(table));
+        if value.kind() == "identifier" {
+            if self.changed_array(value) {
+                return None;
+            }
+            value = self.table_value(self.scoped_value(value)?);
+        }
+        if value.kind() != "array" {
+            return None;
+        }
+        self.param(Some(table), &names)
+    }
+
+    /// The iterable and the bound names of `for (const x of it)` or `it.forEach((x) => ...)`.
+    fn each_of(&self, n: Node<'t>) -> Option<(Node<'t>, Vec<String>)> {
+        match n.kind() {
+            "for_in_statement" => {
+                n.child_by_field_name("operator").filter(|o| text(*o, self.src) == "of")?;
+                let mut names = Vec::new();
+                collect_binding_names(n.child_by_field_name("left")?, self.src, &mut names);
+                Some((n.child_by_field_name("right")?, names))
+            }
+            "call_expression" => {
+                let f = n.child_by_field_name("function").filter(|f| f.kind() == "member_expression")?;
+                f.child_by_field_name("property").filter(|p| text(*p, self.src) == "forEach")?;
+                let cb = args_of(n).first().copied().filter(|cb| is_fn(*cb))?;
+                Some((f.child_by_field_name("object")?, fn_params(cb, self.src)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Is the array `ident` names changed anywhere in the file: a method that changes it in
+    /// place, an element or `length` assignment, or a second assignment?
+    fn changed_array(&self, ident: Node<'t>) -> bool {
+        const MUTATORS: &[&str] = &["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"];
+        let name = text(ident, self.src);
+        let assigned = |n: Node| {
+            self.parents.of(n).is_some_and(|p| {
+                matches!(p.kind(), "assignment_expression" | "augmented_assignment_expression") && p.child_by_field_name("left") == Some(n)
+            })
+        };
+        let changes = |n: Node<'t>| {
+            if assigned(n) {
+                return true;
+            }
+            let Some(p) = self.parents.of(n).filter(|p| p.child_by_field_name("object") == Some(n)) else { return false };
+            let method = p.kind() == "member_expression"
+                && p.child_by_field_name("property").is_some_and(|x| MUTATORS.contains(&text(x, self.src)))
+                && self.parents.of(p).is_some_and(|c| c.kind() == "call_expression" && c.child_by_field_name("function") == Some(p));
+            method || assigned(p)
+        };
+        let mut root = ident;
+        while let Some(p) = self.parents.of(root) {
+            root = p;
+        }
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "identifier" && text(n, self.src) == name && changes(n) {
+                return true;
+            }
+            stack.extend(named_children(n));
+        }
+        false
+    }
+
     /// The table inside wrappers that leave its rows as written:
     /// `[...] as const`, `[...] satisfies T`, `(...)`, `x!`, `Object.freeze([...])`.
     fn table_value(&self, mut n: Node<'t>) -> Node<'t> {
@@ -900,6 +981,7 @@ impl<'a, 't> Js<'a, 't> {
             ctx_skip = self.ctx_skip(f, b).or_else(|| frameworks::runtime_skip(self, f, b));
         }
         let guarded = body.is_some_and(|b| crate::suite::first_check_is_guarded(b, &assertions.iter().filter(|a| a.level > 0).map(|a| a.line).collect::<Vec<_>>()));
+        let param = param.or_else(|| g.param.clone()).or_else(|| self.loop_param(body?, &assertions));
         out.tests.push(TestCase {
             file: self.path.to_string(),
             groups: g.names.clone(),
@@ -911,7 +993,7 @@ impl<'a, 't> Js<'a, 't> {
             assertions,
             skip: g.skip.clone().or(own_skip).or(ctx_skip),
             todo,
-            param: param.or_else(|| g.param.clone()),
+            param,
             param_skips: 0,
             early_return,
             locals: body.map(|b| self.locals(b)).unwrap_or_default(),
