@@ -42,7 +42,8 @@ fn too_deep(root: tree_sitter::Node, max: usize) -> Option<usize> {
 
 /// Stack of every thread that reads code: the readers recurse once per level of the tree.
 pub const STACK_BYTES: usize = 512 << 20;
-/// Test file versions are read one by one below this many; a larger change on several threads.
+/// Files (test file versions, helper files) are read one by one below this many; a larger
+/// change on several threads.
 const PARALLEL_FROM: usize = 32;
 const MAX_THREADS: usize = 8;
 
@@ -55,9 +56,7 @@ struct Job<'a> {
     augmented: Option<(String, lang::Parsed)>,
 }
 
-/// Read every job; results keep the order of the jobs. Reading is most of the time of a large
-/// change, so it is shared between threads. This thread takes jobs too, so all of them are
-/// read even when no other thread can start.
+/// Read every job; results keep the order of the jobs.
 fn parse_jobs(jobs: Vec<Job<'_>>) -> Vec<(&str, &'static str, Result<FileTests, String>)> {
     fn read(job: Job<'_>) -> (&str, &'static str, Result<FileTests, String>) {
         let parsed = match job.augmented {
@@ -66,18 +65,25 @@ fn parse_jobs(jobs: Vec<Job<'_>>) -> Vec<(&str, &'static str, Result<FileTests, 
         };
         (job.path, job.side, parsed)
     }
+    on_threads(jobs, read)
+}
+
+/// `work` on every item; results keep the order of the items. Reading code is most of the
+/// time of a large change, so it is shared between threads. This thread takes items too, so
+/// all of them are done even when no other thread can start.
+pub(crate) fn on_threads<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(MAX_THREADS);
-    if jobs.len() < PARALLEL_FROM || threads < 2 {
-        return jobs.into_iter().map(read).collect();
+    if items.len() < PARALLEL_FROM || threads < 2 {
+        return items.into_iter().map(work).collect();
     }
-    let done = Mutex::new(Vec::with_capacity(jobs.len()));
-    let queue = Mutex::new(jobs.into_iter().enumerate());
-    let work = |own_cache: bool| {
+    let done = Mutex::new(Vec::with_capacity(items.len()));
+    let queue = Mutex::new(items.into_iter().enumerate());
+    let take = |own_cache: bool| {
         loop {
-            // The lock is not held while the job is read.
+            // The lock is not held while the item is worked on.
             let next = queue.lock().ok().and_then(|mut q| q.next());
-            let Some((i, job)) = next else { break };
-            let out = read(job);
+            let Some((i, item)) = next else { break };
+            let out = work(item);
             if own_cache {
                 // No later rule runs on this thread to use the tree.
                 lang::forget_parses();
@@ -90,9 +96,9 @@ fn parse_jobs(jobs: Vec<Job<'_>>) -> Vec<(&str, &'static str, Result<FileTests, 
     std::thread::scope(|s| {
         for _ in 1..threads {
             // A thread that cannot start leaves its share to the others.
-            let _ = std::thread::Builder::new().stack_size(STACK_BYTES).spawn_scoped(s, || work(true));
+            let _ = std::thread::Builder::new().stack_size(STACK_BYTES).spawn_scoped(s, || take(true));
         }
-        work(false);
+        take(false);
     });
     let mut done = done.into_inner().unwrap_or_default();
     done.sort_unstable_by_key(|(i, _)| *i);
