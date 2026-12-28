@@ -725,12 +725,13 @@ fn loop_over_a_list_changed_through_another_name_is_not_a_table() {
     let module = |head: &str, test_head: &str| {
         format!("from cart import total\n\nCASES = {LOOP_ROWS}\n{head}\n\ndef test_totals():\n{test_head}    for items, want in CASES:\n{LOOP_CHECK}")
     };
-    for (head, test_head) in [
-        ("", "    alias = CASES\n    alias.pop()\n"),
-        ("", "    del CASES[1]\n"),
-        ("\n\ndef drop(xs):\n    xs.pop()\n", "    drop(CASES)\n"),
+    let fixture = module("\n\n@pytest.fixture\ndef CASES():\n    return [([1, 2], 3)]\n", "").replace("def test_totals():", "def test_totals(CASES):");
+    for after in [
+        module("", "    alias = CASES\n    alias.pop()\n"),
+        module("", "    del CASES[1]\n"),
+        module("\n\ndef drop(xs):\n    xs.pop()\n", "    drop(CASES)\n"),
+        fixture,
     ] {
-        let after = module(head, test_head);
         let (f, _) = loop_edit(LOOP_PLAIN, &after);
         assert!(f.contains(&"weakened-assertion test_totals".to_string()), "{after}\n{f:?}");
     }

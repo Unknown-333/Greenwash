@@ -901,7 +901,9 @@ impl<'a, 't> Py<'a, 't> {
         let pass = n.child_by_field_name("body")?;
         let fixed = self.fixed_list(right, body);
         let named_literal = unparen(right).kind() == "identifier" && matches!(unparen(table).kind(), "list" | "tuple" | "set");
-        if (named_literal && !fixed) || cuts_rows(table, self.src) || rebinds(pass, &names, self.src) {
+        // A parameter of the test (a fixture) of that name is not the module's list.
+        let fixture = named_literal && body.parent().is_some_and(|d| param_names(d, self.src).iter().any(|p| p == text(unparen(right), self.src)));
+        if (named_literal && !fixed) || fixture || cuts_rows(table, self.src) || rebinds(pass, &names, self.src) {
             return None;
         }
         let (mut rows, mut row_skipped, row_src) =
