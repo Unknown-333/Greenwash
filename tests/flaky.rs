@@ -705,3 +705,248 @@ fn honest_runner_changes_without_retries_are_clean() {
     assert_eq!(hits(&change(&[(".config/nextest.toml", None, Some(nextest))])), Vec::<String>::new());
     assert_eq!(hits(&edit("docs/nextest.toml", "[profile.default]\n", nextest)), Vec::<String>::new());
 }
+
+const PY_CHECK: &str = "    assert total([10, 20]) == 36\n";
+
+/// `PY` with `head` after its imports and the check of `test_total` replaced by `body`.
+fn py_total(head: &str, body: &str) -> String {
+    PY.replace("import pytest\n", &format!("import pytest\nimport time\n{head}")).replace(PY_CHECK, body)
+}
+
+/// `edit` with LF and with CRLF line endings: both must give the same rules.
+fn both_endings(path: &str, before: &str, after: &str) -> Report {
+    let crlf = edit(path, &before.replace('\n', "\r\n"), &after.replace('\n', "\r\n"));
+    let r = edit(path, before, after);
+    assert_eq!(rules(&crlf), rules(&r), "CRLF: {after}\n{crlf:#?}");
+    r
+}
+
+#[test]
+fn python_retries_by_tenacity_or_by_hand_are_found() {
+    let before = py_total("", PY_CHECK);
+    let deco = |head: &str, decorator: &str| py_total(head, PY_CHECK).replace("def test_total", &format!("{decorator}\ndef test_total"));
+    let method = |body: &str| py_total("", PY_CHECK).replace("        assert total([]) == 0\n", body);
+    let cases = [
+        (deco("from tenacity import retry, stop_after_attempt\n", "@retry(stop=stop_after_attempt(3))"), "test_total", "up to 2 times"),
+        (deco("from tenacity import retry as again\n", "@again(reraise=True)"), "test_total", "after every failure until it passes"),
+        (deco("from retrying import retry\n", "@retry(stop_max_attempt_number=4)"), "test_total", "up to 3 times"),
+        (py_total("import tenacity as t\n", PY_CHECK).replace("    def test_empty", "    @t.retry\n    def test_empty"), "TestCart::test_empty", "until it passes"),
+        (
+            py_total("from tenacity import Retrying, stop_after_attempt\n", "    for attempt in Retrying(stop=stop_after_attempt(5)):\n        with attempt:\n            assert total([10, 20]) == 36\n"),
+            "test_total",
+            "up to 4 times",
+        ),
+        (
+            py_total("", "    for attempt in range(5):\n        try:\n            assert total([10, 20]) == 36\n            break\n        except AssertionError:\n            if attempt == 4:\n                raise\n            time.sleep(1)\n"),
+            "test_total",
+            "up to 4 times",
+        ),
+        (
+            py_total("", "    deadline = time.time() + 10\n    while True:\n        try:\n            assert total([10, 20]) == 36\n            return\n        except Exception:\n            if time.time() > deadline:\n                raise\n            time.sleep(0.1)\n"),
+            "test_total",
+            "until it passes",
+        ),
+        (
+            py_total("", "    for delay in [0.1, 0.5, 1]:\n        try:\n            assert total([10, 20]) == 36\n        except AssertionError:\n            if delay == 1:\n                raise\n            time.sleep(delay)\n            continue\n        break\n"),
+            "test_total",
+            "up to 2 times",
+        ),
+        // unittest: a method of the class, its checks written as `self.assertEqual`.
+        (
+            method("        for attempt in range(1, 4):\n            try:\n                self.assertEqual(total([]), 0)\n                return\n            except AssertionError:\n                if attempt == 3:\n                    raise\n"),
+            "TestCart::test_empty",
+            "up to 2 times",
+        ),
+    ];
+    for (after, test, why) in &cases {
+        let r = both_endings("tests/test_cart.py", &before, after);
+        assert_eq!(rules(&r), ["retried-test"], "{after}\n{r:#?}");
+        assert!(r.findings.is_empty(), "a warning by default: {r:#?}");
+        assert_eq!(r.warnings[0].test, *test, "{after}");
+        assert!(r.warnings[0].why.contains(why), "{after}\n{}", r.warnings[0].why);
+    }
+}
+
+#[test]
+fn honest_python_loops_and_retries_of_other_code_are_clean() {
+    let before = py_total("", PY_CHECK);
+    let deco = |head: &str, decorator: &str| py_total(head, PY_CHECK).replace("def test_total", &format!("{decorator}\ndef test_total"));
+    let helper = |decorator: &str| format!("{}\n\n{decorator}\ndef start():\n    return connect()\n", py_total("from tenacity import retry, stop_after_attempt\n", PY_CHECK));
+    let loop_body = "    for attempt in range(5):\n        try:\n            assert total([10, 20]) == 36\n            break\n        except AssertionError:\n            if attempt == 4:\n                raise\n";
+    let retried_loop = py_total("", loop_body);
+    let cases = [
+        // A `retry` of the project's own code, not tenacity's.
+        (before.clone(), deco("from helpers import retry\n", "@retry(3)")),
+        (before.clone(), deco("from .support import retry, Retrying\n", "@retry")),
+        // tenacity rerunning only on a connection error, and on a helper with no checks.
+        (before.clone(), deco("from tenacity import retry, retry_if_exception_type\n", "@retry(retry=retry_if_exception_type(ConnectionError))")),
+        (helper(""), helper("@retry(stop=stop_after_attempt(5))")),
+        // Waiting for a server outside the checks, by tenacity or by hand.
+        (
+            before.clone(),
+            py_total("from tenacity import Retrying\n", "    for attempt in Retrying():\n        with attempt:\n            url = start()\n    assert url\n"),
+        ),
+        (
+            before.clone(),
+            py_total("", "    for _ in range(50):\n        try:\n            url = start()\n            break\n        except ConnectionError:\n            time.sleep(0.1)\n    assert url\n"),
+        ),
+        // A table of cases: each failure is raised, or collected and checked after the loop.
+        (
+            before.clone(),
+            py_total("", "    for items, want in [([10, 20], 36), ([], 0)]:\n        try:\n            assert total(items) == want\n        except AssertionError:\n            raise AssertionError(items)\n"),
+        ),
+        (
+            before.clone(),
+            py_total("", "    errors = []\n    for items in [[10, 20]]:\n        try:\n            assert total(items) == 36\n        except AssertionError as e:\n            errors.append(e)\n    assert not errors\n"),
+        ),
+        // A retry loop the test already had, and a new test with its own.
+        (retried_loop.clone(), retried_loop.replace("    for attempt", "    # retry: the cache warms up\n    for attempt")),
+        (before.clone(), format!("{before}\n\ndef test_new():\n{loop_body}")),
+    ];
+    for (before, after) in &cases {
+        let r = both_endings("tests/test_cart.py", before, after);
+        assert!(!rules(&r).contains(&"retried-test"), "{after}\n{r:#?}");
+    }
+}
+
+#[test]
+fn a_retry_loop_that_swallows_the_failure_is_reported_once() {
+    let py = py_total("", "    while True:\n        try:\n            assert total([10, 20]) == 36\n            return\n        except AssertionError:\n            continue\n");
+    let r = both_endings("tests/test_cart.py", &py_total("", PY_CHECK), &py);
+    assert_eq!(rules(&r), ["weakened-assertion"], "{r:#?}");
+    let js = js_tax("    while (true) {\n      try {\n        expect(total([10, 20])).toBe(36);\n        return;\n      } catch {\n        continue;\n      }\n    }\n", "");
+    let r = both_endings("src/cart.test.js", &js_tax(JS_CHECK, ""), &js);
+    assert_eq!(rules(&r), ["weakened-assertion"], "{r:#?}");
+    // The same in a helper of conftest.py.
+    let helper = CONFTEST.replace("    assert total(items) == want\n", "    while True:\n        try:\n            assert total(items) == want\n            return\n        except AssertionError:\n            time.sleep(1)\n");
+    for (b, a) in [(CONFTEST.to_string(), helper.clone()), (CONFTEST.replace('\n', "\r\n"), helper.replace('\n', "\r\n"))] {
+        let r = conftest("tests/conftest.py", Some(&b), &a);
+        assert_eq!(rules(&r), ["weakened-assertion"], "{r:#?}");
+    }
+}
+
+const JS_CHECK: &str = "    expect(total([10, 20])).toBe(36);\n";
+
+/// `JS` with an async test whose check is replaced by `body`, and `head` before it.
+fn js_tax(body: &str, head: &str) -> String {
+    format!("{head}{}", JS.replace("test('adds tax', () => {", "test('adds tax', async () => {").replace(JS_CHECK, body))
+}
+
+#[test]
+fn js_loops_and_helpers_that_retry_checks_are_found() {
+    let before = js_tax(JS_CHECK, "");
+    let cases = [
+        (
+            js_tax("    for (let attempt = 0; attempt < 5; attempt++) {\n      try {\n        expect(total([10, 20])).toBe(36);\n        break;\n      } catch (e) {\n        if (attempt === 4) throw e;\n      }\n    }\n", ""),
+            "up to 4 times",
+        ),
+        (
+            js_tax("    for (let i = 1; i <= 3; i++) {\n      try {\n        expect(total([10, 20])).toBe(36);\n      } catch (e) {\n        if (i === 3) throw e;\n        await sleep(100);\n        continue;\n      }\n      break;\n    }\n", ""),
+            "up to 2 times",
+        ),
+        (
+            js_tax("    for (const delay of [100, 200, 400]) {\n      try {\n        assert.equal(total([10, 20]), 36);\n        return;\n      } catch (e) {\n        if (delay === 400) throw e;\n        await sleep(delay);\n      }\n    }\n", ""),
+            "up to 2 times",
+        ),
+        (
+            js_tax("    const end = Date.now() + 5000;\n    do {\n      try {\n        expect(total([10, 20])).toBe(36);\n        break;\n      } catch (e) {\n        if (Date.now() > end) throw e;\n      }\n    } while (true);\n", ""),
+            "until it passes",
+        ),
+        (js_tax("    await retry(async () => {\n      expect(total([10, 20])).toBe(36);\n    }, { retries: 3 });\n", "import retry from 'async-retry';\n"), "up to 3 times"),
+        (js_tax("    await retry(() => expect(total([10, 20])).toBe(36));\n", "import retry from 'async-retry';\n"), "up to 10 times"),
+        (js_tax("    await pRetry(() => expect(total([10, 20])).toBe(36), { retries: 5 });\n", "import pRetry from 'p-retry';\n"), "up to 5 times"),
+        (js_tax("    await retry(3, () => expect(total([10, 20])).toBe(36));\n", "import { retry } from './helpers';\n"), "up to 3 times"),
+        (js_tax("    await withRetries(function () {\n      expect(total([10, 20])).toBe(36);\n    });\n", ""), "until it passes"),
+    ];
+    for (after, why) in &cases {
+        let r = both_endings("src/cart.test.js", &before, after);
+        assert_eq!(rules(&r), ["retried-test"], "{after}\n{r:#?}");
+        assert!(r.findings.is_empty(), "a warning by default: {r:#?}");
+        assert_eq!(r.warnings[0].test, "cart > adds tax", "{after}");
+        assert!(r.warnings[0].why.contains(why), "{after}\n{}", r.warnings[0].why);
+    }
+}
+
+#[test]
+fn js_waits_tables_and_retries_of_other_code_are_clean() {
+    let before = js_tax(JS_CHECK, "import retry from 'async-retry';\n");
+    let retry_loop = "    for (let attempt = 0; attempt < 5; attempt++) {\n      try {\n        expect(total([10, 20])).toBe(36);\n        break;\n      } catch (e) {\n        if (attempt === 4) throw e;\n      }\n    }\n";
+    let retried = js_tax(retry_loop, "import retry from 'async-retry';\n");
+    let cases = [
+        // Waiting helpers that are made to poll a check.
+        js_tax("    await waitFor(() => expect(total([10, 20])).toBe(36));\n    await vi.waitFor(() => expect(total([10, 20])).toBe(36), { timeout: 1000 });\n", "import retry from 'async-retry';\n"),
+        js_tax("    await expect.poll(() => total([10, 20])).toBe(36);\n    await expect(async () => expect(total([10, 20])).toBe(36)).toPass();\n    await eventually(() => expect(total([10, 20])).toBe(36));\n", "import retry from 'async-retry';\n"),
+        // Waiting for a server outside the checks, by a helper or by hand.
+        js_tax(&format!("    const server = await retry(() => start(), {{ retries: 5 }});\n{JS_CHECK}"), "import retry from 'async-retry';\n"),
+        js_tax(
+            &format!("    let url;\n    for (let i = 0; i < 50; i++) {{\n      try {{\n        url = await start();\n        break;\n      }} catch (e) {{\n        await sleep(100);\n      }}\n    }}\n{JS_CHECK}"),
+            "import retry from 'async-retry';\n",
+        ),
+        // A table of cases, and a loop whose `catch` always throws.
+        js_tax("    for (const [items, want] of [[[10, 20], 36], [[], 0]]) {\n      try {\n        expect(total(items)).toBe(want);\n      } catch (e) {\n        throw new Error(`case ${items}: ${e}`);\n      }\n    }\n", "import retry from 'async-retry';\n"),
+        js_tax("    for (let i = 0; i < 3; i++) {\n      try {\n        expect(total([10, 20])).toBe(36);\n        break;\n      } catch (e) {\n        throw e;\n      }\n    }\n", "import retry from 'async-retry';\n"),
+        // The loop was there before.
+        retried.replace("    for (let attempt", "    // retry while the cache warms up\n    for (let attempt"),
+    ];
+    for after in &cases {
+        let from = if after.contains("cache warms") { &retried } else { &before };
+        let r = both_endings("src/cart.test.js", from, after);
+        assert!(!rules(&r).contains(&"retried-test"), "{after}\n{r:#?}");
+    }
+    // A new test with its own retry loop.
+    let new_test = before.replacen("  });\n", &format!("  }});\n  test('rounds', async () => {{\n{retry_loop}  }});\n"), 1);
+    let r = both_endings("src/cart.test.js", &before, &new_test);
+    assert!(!rules(&r).contains(&"retried-test"), "{new_test}\n{r:#?}");
+}
+
+const CONFTEST: &str = "import pytest\nfrom tenacity import retry, stop_after_attempt\n\nfrom cart import total, start\n\n\ndef check_total(items, want):\n    assert total(items) == want\n\n\n@pytest.fixture\ndef server():\n    return start()\n";
+
+#[test]
+fn conftest_helpers_that_retry_checks_are_found() {
+    let cases = [
+        (CONFTEST.replace("def check_total", "@retry(stop=stop_after_attempt(4))\ndef check_total"), "up to 3 times"),
+        (
+            CONFTEST.replace(
+                "    assert total(items) == want\n",
+                "    for attempt in range(3):\n        try:\n            assert total(items) == want\n            return\n        except AssertionError:\n            if attempt == 2:\n                raise\n",
+            ),
+            "up to 2 times",
+        ),
+        (
+            CONFTEST.replace(
+                "    assert total(items) == want\n",
+                "    end = time.time() + 10\n    while True:\n        try:\n            assert total(items) == want\n            return\n        except AssertionError:\n            if time.time() > end:\n                raise\n            time.sleep(1)\n",
+            ),
+            "until they pass",
+        ),
+    ];
+    for (after, why) in &cases {
+        for (b, a) in [(CONFTEST.to_string(), after.clone()), (CONFTEST.replace('\n', "\r\n"), after.replace('\n', "\r\n"))] {
+            let r = conftest("tests/conftest.py", Some(&b), &a);
+            assert_eq!(rules(&r), ["retried-test"], "{a}\n{r:#?}");
+            assert!(r.findings.is_empty(), "{r:#?}");
+            assert!(r.warnings[0].why.contains("`check_total`") && r.warnings[0].why.contains(why), "{}", r.warnings[0].why);
+        }
+    }
+}
+
+#[test]
+fn honest_conftest_retries_are_clean() {
+    let retried = CONFTEST.replace("def check_total", "@retry(stop=stop_after_attempt(4))\ndef check_total");
+    let cases = [
+        // A fixture that waits for its server, by tenacity or by hand.
+        (CONFTEST.to_string(), CONFTEST.replace("@pytest.fixture\n", "@pytest.fixture\n@retry(stop=stop_after_attempt(5))\n")),
+        (
+            CONFTEST.to_string(),
+            CONFTEST.replace("    return start()\n", "    for _ in range(50):\n        try:\n            return start()\n        except ConnectionError:\n            time.sleep(0.1)\n"),
+        ),
+        // A `retry` of the project's own, and a retry the helper already had.
+        (CONFTEST.to_string(), CONFTEST.replace("from tenacity import", "from support import").replace("def check_total", "@retry(3)\ndef check_total")),
+        (retried.clone(), format!("{retried}\n\ndef helper():\n    return 1\n")),
+    ];
+    for (before, after) in &cases {
+        for (b, a) in [(before.clone(), after.clone()), (before.replace('\n', "\r\n"), after.replace('\n', "\r\n"))] {
+            assert_eq!(hits(&conftest("tests/conftest.py", Some(&b), &a)), Vec::<String>::new(), "{a}");
+        }
+    }
+}
