@@ -175,6 +175,11 @@ fn a_row_dropped_behind_a_local_the_new_test_sets_again_still_fails() {
     };
     fires(f, before, &after("(\"a\", \"A\")"), &["deleted-test test_frag"]);
     fires(f, before, &after("(\"a\", \"A\"), (\"b\", \"C\")"), &["deleted-test test_frag"]);
+    // The row is there, but the local the check reads may hold another value: said so.
+    let r = run(f, before, &after("(\"a\", \"A\"), (\"b\", \"B\")"));
+    assert!(r.findings.len() == 1 && r.findings[0].why.contains("reads a local"), "{r:#?}");
+    let r = run(f, before, &after("(\"a\", \"A\")"));
+    assert!(r.findings[0].why.contains("does not hold the values"), "{r:#?}");
 }
 
 #[test]
@@ -224,6 +229,12 @@ fn a_table_check_written_like_the_old_one_is_read_through_its_rows() {
     // A property or keyword of that name is not the column.
     let before = "def test_frag():\n    assert make(\"b\").want == 1\n";
     quiet(f, before, &table("(\"b\", 1)", "    assert make(\"b\").want == 1\n"));
+    // A loop over a list built in code has no rows to compare: the text decides
+    // (pytest b914ed5979 checked one more folder this way).
+    let f = "testing/test_cache.py";
+    let before = "def test_keep(tmp):\n    user_file = tmp.joinpath(\"v\", \"a.txt\")\n    clear(tmp)\n    assert user_file.read_text() == \"keep me\"\n";
+    let after = "def test_keep(tmp):\n    user_files = [tmp.joinpath(d, \"a.txt\") for d in (\"v\", \"d\")]\n    clear(tmp)\n    for user_file in user_files:\n        assert user_file.read_text() == \"keep me\"\n";
+    quiet(f, before, after);
 
     let f = "src/frag.test.js";
     let before = "test('frag', () => {\n  const want = 'B';\n  const r = make('b');\n  expect(r.url).toBe(want);\n});\n";

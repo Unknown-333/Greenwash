@@ -1128,9 +1128,11 @@ fn canon_reads(x: &Assertion, names: &[String], py: bool) -> bool {
 
 /// Is check `j` of the table test `t` written with a parameter of its table in
 /// the text its canon compares? A plain test's check of the same text read a
-/// local or a global there, so it cannot be the same check.
+/// local or a global there, so it cannot be the same check. Only for a table
+/// whose rows are read: one built in code cannot be compared row by row, so
+/// the text is all there is to go on.
 fn reads_row(t: &TestCase, j: usize) -> bool {
-    t.param.as_ref().is_some_and(|p| canon_reads(&t.assertions[j], &p.names, is_py(t)))
+    t.param.as_ref().is_some_and(|p| p.rows.is_some() && canon_reads(&t.assertions[j], &p.names, is_py(t)))
 }
 
 /// `x` with the values of `row` filled in (see `bind_values`): as written, and
@@ -1780,13 +1782,23 @@ impl<'r, 'x> Engine<'r, 'x> {
                     })
                 })
             };
+            // A lost check whose values a row holds once read through a local the
+            // new test does not settle: the case may run, on another value.
+            let mut through_local = false;
             let lost = st.left.iter().any(|&i| {
                 if moved(&bt.assertions[i]) {
                     return false;
                 }
                 let x = Forms::old(&bt.assertions[i], bt, &ol);
-                !ys.iter().any(|y| pattern_match(&x, y, param, bt, true))
-                    && ys.iter().flat_map(Forms::all).any(|y| shape_match(x.raw, y, param, is_py(at)))
+                let gone = !ys.iter().any(|y| pattern_match(&x, y, param, bt, true))
+                    && ys.iter().flat_map(Forms::all).any(|y| shape_match(x.raw, y, param, is_py(at)));
+                if gone {
+                    through_local = ys
+                        .iter()
+                        .flat_map(Forms::all)
+                        .any(|y| x.all().any(|x| pattern_match_once(x, y, param, bt, true).is_some()));
+                }
+                gone
             });
             if lost {
                 dropped.push(k);
@@ -1801,6 +1813,8 @@ impl<'r, 'x> Engine<'r, 'x> {
                     after: at.header.clone(),
                     why: if stops_after_first_row(param) {
                         STOPS_AFTER_FIRST_ROW.to_string()
+                    } else if through_local {
+                        "now loops over a table, but its check reads a local that may not hold the value the old test checked".to_string()
                     } else if at.full == bt.full {
                         "now loops over a table that does not hold the values it checked".to_string()
                     } else {
