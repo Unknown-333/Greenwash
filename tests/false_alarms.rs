@@ -140,6 +140,12 @@ fn a_table_local_that_may_not_hold_the_call_is_not_written_out() {
     let after = |rows: &str| format!("import pytest\n\n\n@pytest.mark.parametrize(\"name, want\", [{rows}])\ndef test_frag(name, want):\n    request = make(name)\n    assert request.url == want\n");
     let twice = "def test_frag():\n    request = make(\"a\")\n    assert request.url == \"A\"\n    request = make(\"b\")\n    assert request.url == \"B\"\n";
     fires(f, twice, &after("(\"a\", \"A\")"), &["deleted-test test_frag"]);
+    // The old test ran its cases one after another through one local: each
+    // check reads one of the values it was set to (requests 6c2942b198).
+    quiet(f, twice, &after("(\"a\", \"A\"), (\"b\", \"B\")"));
+    fires(f, twice, &after("(\"a\", \"A\"), (\"c\", \"B\")"), &["deleted-test test_frag"]);
+    let mixed = twice.replace("request = make(\"b\")", "request = make(\"b\") if flag else other");
+    assert!(!found(f, &mixed, &after("(\"a\", \"A\"), (\"b\", \"B\")")).is_empty());
     let apart = "def test_frag():\n    request_a = make(\"a\")\n    assert request_a.url == \"A\"\n    request_b = make(\"b\")\n    assert request_b.url == \"B\"\n";
     quiet(f, apart, &after("(\"a\", \"A\"), (\"b\", \"B\")"));
     fires(f, apart, &after("(\"a\", \"A\")"), &["weakened-assertion test_frag"]);

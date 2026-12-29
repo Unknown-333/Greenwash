@@ -574,8 +574,8 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
         (0..a.len()).filter(|&ai| a[ai].param.is_some()).map(|ai| (ai, table_checks(a[ai]))).collect()
     };
     for &bi in open.iter().filter(|_| !tables.is_empty()) {
-        let with = b[bi].with_locals();
-        let checks: Vec<Forms> = b[bi].assertions.iter().filter(|x| real(x)).map(|x| Forms::old(x, b[bi], &with)).collect();
+        let ol = OldLocals::of(b[bi]);
+        let checks: Vec<Forms> = b[bi].assertions.iter().filter(|x| real(x)).map(|x| Forms::old(x, b[bi], &ol)).collect();
         let into = |skipped_ok: bool| {
             tables.iter().find(|(ai, ys)| merges_into(b[bi], &checks, a[*ai], ys, skipped_ok)).map(|(ai, _)| *ai)
         };
@@ -673,23 +673,64 @@ fn merges_into(b: &TestCase, b_checks: &[Forms], a: &TestCase, a_checks: &[Forms
     used_table
 }
 
-/// A check as written, and with its test's locals written out when that changes it.
+/// A check as written, and with its test's locals written out in the ways that change it.
 struct Forms<'a> {
     raw: &'a Assertion,
     /// False when the check as written cannot be matched (see `Forms::new`).
     raw_ok: bool,
-    inlined: Option<Assertion>,
+    inlined: Vec<Assertion>,
+}
+
+/// What the checks of an old test are written out with, read once per test.
+struct OldLocals {
+    with: Vec<(String, Vec<String>)>,
+    rebound: Vec<(String, Vec<Vec<String>>)>,
+}
+
+impl OldLocals {
+    fn of(t: &TestCase) -> OldLocals {
+        OldLocals { with: t.with_locals(), rebound: t.rebound() }
+    }
+
+    /// Each way to pick one value for every local set more than once that
+    /// `x` names (see `TestCase::rebound`), at most 16.
+    fn choices(&self, x: &Assertion) -> Vec<Vec<(String, Vec<String>)>> {
+        let named = self.rebound.iter().filter(|(n, _)| x.subject.contains(n) || x.expected.contains(n)).take(3);
+        let mut out: Vec<Vec<(String, Vec<String>)>> = vec![Vec::new()];
+        for (n, values) in named {
+            out = out
+                .iter()
+                .flat_map(|pick| values.iter().map(move |v| pick.iter().cloned().chain([(n.clone(), v.clone())]).collect()))
+                .take(16)
+                .collect();
+        }
+        out.retain(|pick| !pick.is_empty());
+        out
+    }
 }
 
 impl<'a> Forms<'a> {
-    /// A check of the old test, with every local written out (`inline_locals`),
-    /// then the targets of its `with` statements (`with_locals`, given as `with`).
-    fn old(x: &'a Assertion, t: &TestCase, with: &[(String, Vec<String>)]) -> Forms<'a> {
-        let write = |v: &[String]| inline_with(with, &t.inline_locals(v), true);
-        let inlined = (!t.locals.is_empty() || !with.is_empty())
-            .then(|| (write(&x.subject), write(&x.expected)))
-            .filter(|(s, e)| *s != x.subject || *e != x.expected)
-            .map(|(subject, expected)| Assertion { subject, expected, ..x.clone() });
+    /// A check of the old test, with every local written out (`inline_locals`)
+    /// and the targets of its `with` statements; and, for each local it sets
+    /// more than once (one case after another), once with each value it is set
+    /// to: the check reads one of them.
+    fn old(x: &'a Assertion, t: &TestCase, ol: &OldLocals) -> Forms<'a> {
+        let write = |v: &[String]| inline_with(&ol.with, &t.inline_locals(v), true);
+        let mut forms: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        if !t.locals.is_empty() || !ol.with.is_empty() {
+            forms.push((write(&x.subject), write(&x.expected)));
+        }
+        for pick in ol.choices(x) {
+            let one = |v: &[String]| write(&resolve(&pick, v, true));
+            forms.push((one(&x.subject), one(&x.expected)));
+        }
+        let mut inlined: Vec<Assertion> = Vec::new();
+        for (subject, expected) in forms {
+            let new = subject != x.subject || expected != x.expected;
+            if new && !inlined.iter().any(|a| a.subject == subject && a.expected == expected) {
+                inlined.push(Assertion { subject, expected, ..x.clone() });
+            }
+        }
         Forms { raw: x, raw_ok: true, inlined }
     }
 
@@ -706,18 +747,18 @@ impl<'a> Forms<'a> {
             .then(|| (resolve(&settled.locals, &y.subject, py), resolve(&settled.locals, &y.expected, py)))
             .filter(|(s, e)| (*s != y.subject || *e != y.expected) && usable(s, e))
             .map(|(subject, expected)| Assertion { subject, expected, ..y.clone() });
-        Forms { raw: y, raw_ok: usable(&y.subject, &y.expected), inlined }
+        Forms { raw: y, raw_ok: usable(&y.subject, &y.expected), inlined: inlined.into_iter().collect() }
     }
 
     /// The forms a match may use.
     fn each(&self) -> impl Iterator<Item = &Assertion> {
-        std::iter::once(self.raw).filter(|_| self.raw_ok).chain(self.inlined.as_ref())
+        std::iter::once(self.raw).filter(|_| self.raw_ok).chain(&self.inlined)
     }
 
     /// Every form, the one written included: to tell that a row was dropped, a
     /// check that has the table's shape as written counts.
     fn all(&self) -> impl Iterator<Item = &Assertion> {
-        std::iter::once(self.raw).chain(self.inlined.as_ref())
+        std::iter::once(self.raw).chain(&self.inlined)
     }
 }
 
@@ -1547,13 +1588,13 @@ impl<'r, 'x> Engine<'r, 'x> {
     /// `ys` are the checks of `at` (see `table_checks`).
     fn folded_behind_guard(bt: &TestCase, at: &TestCase, ys: &[Forms], param: &Param, checks: &[usize]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        let with = bt.with_locals();
+        let ol = OldLocals::of(bt);
         for &i in checks {
             let x = &bt.assertions[i];
             if x.guard.is_some() {
                 continue;
             }
-            let x = Forms::old(x, bt, &with);
+            let x = Forms::old(x, bt, &ol);
             let mut makes = (0..ys.len()).filter(|&j| pattern_match(&x, &ys[j], param, bt, false));
             let Some(first) = makes.next() else { continue };
             if at.assertions[first].guard.is_some() && makes.all(|j| at.assertions[j].guard.is_some()) {
@@ -1704,9 +1745,9 @@ impl<'r, 'x> Engine<'r, 'x> {
         for (k, st) in states.iter().enumerate() {
             let (bt, at) = (b[st.bi], a[st.ai]);
             let (None, Some(param)) = (&bt.param, &at.param) else { continue };
-            let (ys, with) = (table_checks(at), bt.with_locals());
+            let (ys, ol) = (table_checks(at), OldLocals::of(bt));
             let lost = st.left.iter().any(|&i| {
-                let x = Forms::old(&bt.assertions[i], bt, &with);
+                let x = Forms::old(&bt.assertions[i], bt, &ol);
                 !ys.iter().any(|y| pattern_match(&x, y, param, bt, true))
                     && ys.iter().flat_map(Forms::all).any(|y| shape_match(x.raw, y, param, is_py(at)))
             });
@@ -1741,14 +1782,14 @@ impl<'r, 'x> Engine<'r, 'x> {
         for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
             if let Some(param) = &at.param {
-                let (ys, with) = (table_checks(at), bt.with_locals());
+                let (ys, ol) = (table_checks(at), OldLocals::of(bt));
                 let guarded = Self::folded_behind_guard(bt, at, &ys, param, &st.left);
                 self.push_guarded(bt, at, &guarded);
                 // A table check that makes old checks through its rows is used: it
                 // is not the rewritten form of another value (step 4).
                 let mut made = vec![false; ys.len()];
                 st.left.retain(|&i| {
-                    let x = Forms::old(&bt.assertions[i], bt, &with);
+                    let x = Forms::old(&bt.assertions[i], bt, &ol);
                     let mut hit = false;
                     for (j, y) in ys.iter().enumerate() {
                         if pattern_match(&x, y, param, bt, false) {

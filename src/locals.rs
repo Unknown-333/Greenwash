@@ -27,6 +27,25 @@ pub struct Settled {
 }
 
 impl Settled {
+    /// The names the test binds whose value cannot be written out (set more
+    /// than once, a loop target, ...): the only way to say what they hold at a
+    /// check is their name.
+    pub fn unsettled(&self) -> HashSet<String> {
+        self.bound.iter().filter(|n| !self.locals.iter().any(|(k, _)| k == *n)).cloned().collect()
+    }
+
+    /// The locals `toks` still names (see `names_a_local`).
+    pub fn locals_named(&self, toks: &[String]) -> Vec<String> {
+        if !toks.iter().any(|t| self.bound.contains(t)) {
+            return Vec::new();
+        }
+        let own = binding_counts(toks, self.lang);
+        let mut out: Vec<String> = toks.iter().filter(|t| self.bound.contains(*t) && !own.contains_key(t.as_str())).cloned().collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Does `toks` name a column of the test's table?
     pub fn names_a_param(&self, toks: &[String]) -> bool {
         toks.iter().any(|t| self.params.contains(t))
@@ -35,11 +54,7 @@ impl Settled {
     /// Does `toks` still name a local of its test (see `bound`)? A name that
     /// `toks` binds itself (`[d.x for d in got]`, `lambda v: v`) is its own.
     pub fn names_a_local(&self, toks: &[String]) -> bool {
-        if !toks.iter().any(|t| self.bound.contains(t)) {
-            return false;
-        }
-        let own = binding_counts(toks, self.lang);
-        toks.iter().any(|t| self.bound.contains(t) && !own.contains_key(t.as_str()))
+        !self.locals_named(toks).is_empty()
     }
 }
 
@@ -84,6 +99,38 @@ impl TestCase {
         Settled { locals, bound, params: params.to_vec(), lang }
     }
 
+    /// The locals set more than once, each with every value it is set to, in
+    /// order (`r = get(a)` ... `r = get(b)`, the old test that runs its cases
+    /// one after another): a check on the local reads one of them. Only a name
+    /// whose every binding is `name = value` with a plain value (a name, a
+    /// constant, a bracket or a call chain: `make("a").prepare()`), else none
+    /// of its values can be told.
+    pub fn rebound(&self) -> Vec<(String, Vec<Vec<String>>)> {
+        let lang = lang_of(&self.file);
+        if !lang.is_some_and(Lang::is_py) {
+            return Vec::new();
+        }
+        let body = &self.body;
+        let counts = binding_counts(body, lang);
+        let partner = partners(body);
+        let mut out: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+        for (i, t) in body.iter().enumerate() {
+            let plain = body.get(i + 1).is_some_and(|o| o == "=") && binding(body, i, true) == Some(true);
+            if !plain || !counts.get(t.as_str()).is_some_and(|c| *c > 1) || name_position(body, i, true) {
+                continue;
+            }
+            let Some(v) = plain_value(body, i + 2, &partner) else { continue };
+            match out.iter_mut().find(|(n, _)| n == t) {
+                Some((_, vs)) => vs.push(v),
+                None => out.push((t.clone(), vec![v])),
+            }
+        }
+        // Every count of the name is one of these plain bindings (each counts
+        // 1): nothing else sets it, writes through it or shadows it.
+        out.retain(|(n, vs)| counts.get(n.as_str()) == Some(&vs.len()));
+        out
+    }
+
     /// The targets of Python `with ctx as name` and `except E as name`, each
     /// with its `ctx` or `E` as value: `with pytest.raises(E) as excinfo` makes
     /// `excinfo.value` read `pytest.raises(E).value`, the same in every test
@@ -98,6 +145,38 @@ impl TestCase {
             .filter_map(|(i, ctx)| Some((self.body.get(i)?.clone(), self.body.get(ctx)?.to_vec())))
             .collect()
     }
+}
+
+/// The plain value that starts at `body[from]`: a name, a constant or a bracket,
+/// then any `.name`, call or index (`make ( S:a ) . url`, `{ k : v }`), when
+/// what follows ends the statement: the end of the body, `;`, `}`, or a name
+/// that is not an operator word (`a if c else b` and `a or b` go on).
+/// shortcut: statements are told apart by tokens alone; a value that runs into
+/// the next statement without one of these ends is not read (left unsettled).
+fn plain_value(body: &[String], from: usize, partner: &[Option<usize>]) -> Option<Vec<String>> {
+    const GOES_ON: &[&str] = &["if", "else", "and", "or", "not", "in", "is", "for", "as", "instanceof"];
+    let tok = |k: usize| body.get(k).map(String::as_str);
+    let mut j = from;
+    match tok(j)? {
+        "(" | "[" | "{" => j = partner.get(j).copied().flatten()? + 1,
+        t if is_name(t) || crate::suite::const_token(t) => j += 1,
+        _ => return None,
+    }
+    loop {
+        match tok(j) {
+            Some("." | "?." | "::") if tok(j + 1).is_some_and(is_name) => j += 2,
+            Some("(" | "[") => j = partner.get(j).copied().flatten()? + 1,
+            _ => break,
+        }
+    }
+    let ends = match tok(j) {
+        None | Some(";" | "}") => true,
+        Some(t) => is_name(t) && !GOES_ON.contains(&t),
+    };
+    if !ends {
+        return None;
+    }
+    body.get(from..j).map(<[String]>::to_vec)
 }
 
 /// In Python, the position of each `name` of `with ctx as name` or `except E as
@@ -498,6 +577,15 @@ mod tests {
         assert_eq!(found, want);
         assert_eq!(count("with open ( p ) as fh : fh . read ( )", Lang::Py, "fh"), 1);
         assert_eq!(count("with a ( ) as fh : pass with b ( ) as fh : pass", Lang::Py, "fh"), 2);
+    }
+
+    #[test]
+    fn a_plain_value_ends_where_the_statement_does() {
+        let b = toks("r = make ( S:a ) . prepare ( ) assert r == 1 x = a if c else b y = [ 1 , 2 ]");
+        let p = partners(&b);
+        assert_eq!(plain_value(&b, 2, &p).map(|v| v.join(" ")), Some("make ( S:a ) . prepare ( )".into()));
+        assert_eq!(plain_value(&b, 16, &p), None);
+        assert_eq!(plain_value(&b, 23, &p).map(|v| v.join(" ")), Some("[ 1 , 2 ]".into()));
     }
 
     #[test]
