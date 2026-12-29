@@ -164,6 +164,34 @@ fn a_table_local_that_may_not_hold_the_call_is_not_written_out() {
 }
 
 #[test]
+fn a_row_dropped_behind_a_local_the_new_test_sets_again_still_fails() {
+    // The new test sets its local twice, so its check cannot be read through
+    // it; the old check has the table's shape as written, so the case it
+    // ran is gone unless a row is seen to hold it. A warning is not enough.
+    let f = "tests/test_frag.py";
+    let before = "def test_frag():\n    request = make(\"b\")\n    assert request.url == \"B\"\n";
+    let after = |rows: &str| {
+        format!("import pytest\n\n\n@pytest.mark.parametrize(\"name, want\", [{rows}])\ndef test_frag(name, want):\n    request = make(name)\n    request = request.follow()\n    assert request.url == want\n")
+    };
+    fires(f, before, &after("(\"a\", \"A\")"), &["deleted-test test_frag"]);
+    fires(f, before, &after("(\"a\", \"A\"), (\"b\", \"C\")"), &["deleted-test test_frag"]);
+}
+
+#[test]
+fn a_row_moved_from_a_table_into_a_test_of_its_own_is_quiet() {
+    let f = "tests/test_frag.py";
+    let apart = "def test_frag():\n    request_a = make(\"a\")\n    assert request_a.url == \"A\"\n    request_b = make(\"b\")\n    assert request_b.url == \"B\"\n";
+    let after = |own: &str| {
+        format!("import pytest\n\n\n@pytest.mark.parametrize(\"name, want\", [(\"a\", \"A\")])\ndef test_frag(name, want):\n    request = make(name)\n    assert request.url == want\n\n\n{own}")
+    };
+    quiet(f, apart, &after("def test_frag_b():\n    assert make(\"b\").url == \"B\"\n"));
+    // The cheats: the test it moved to is skipped, checks less, or checks another value.
+    assert!(!found(f, apart, &after("@pytest.mark.skip\ndef test_frag_b():\n    assert make(\"b\").url == \"B\"\n")).is_empty());
+    assert!(!found(f, apart, &after("def test_frag_b():\n    assert make(\"b\").url\n")).is_empty());
+    assert!(!found(f, apart, &after("def test_frag_b():\n    assert make(\"c\").url == \"B\"\n")).is_empty());
+}
+
+#[test]
 fn a_js_table_local_that_may_not_hold_the_call_is_not_written_out() {
     let f = "src/make.test.js";
     let before = "test('two', () => {\n  expect(make(2).v).toBe(4);\n});\n\ntest('three', () => {\n  expect(make(3).v).toBe(6);\n});\n";
