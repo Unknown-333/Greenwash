@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.1 (unreleased)
+
+Fewer false alarms from a triage of old alarms on real history, and a few more cheats caught.
+
+- JavaScript and TypeScript: a loop over a literal list (`for (const … of [...])`, a `const` list, `[...].forEach`) is a parameter table, as in Python. Checks folded into it are no longer reported as removed; a value taken out of the list is a `deleted-test`.
+- A loop counts only the rows it runs: a `break` or `return` that every pass reaches leaves only the first row, so the others are `deleted-test` (JavaScript, TypeScript, Python, Go, Rust). In JavaScript, TypeScript and Python a check after an unconditional `break` or `continue` never runs, and a conditional `break`, `continue` or `return` (or an `if` around the check) is a `skippable-check` warning. A list changed elsewhere, cut by code or looped in an `async` `forEach` is not a table.
+- Plain tests folded into a table: the locals of both tests are written out (the new test's only when they keep one value), a keyword or property named like a parameter is plain text, `with … as x` and `except E as x` targets are read, a `bool` result column matches truthy and falsy checks, and a local the old test sets once per case is read with each value. A check that still names a local of the new test is not matched by that name.
+- Cheats now caught: a table check written like the old check (`want = "B"`, then `assert got == want`, became a `want` column) no longer hides a dropped or changed row.
+- `is not None`, `toBeDefined` and similar checks replaced by an exact check on a member of the same value are no longer reported.
+- Skips: a new table row marked skip, `pytest.skip()` as the code under test inside `pytest.raises(pytest.skip.Exception)`, and a guard moved to a `skipif` marker with the same condition (or back) are no longer reported. A test taken away under a condition (`if cond: test_x = None`) is a `disabled-test`.
+- `deleted-with-source` also covers a test deleted together with the functions it calls (JavaScript, TypeScript, Python, Go), unless a similar function was added or another file still names them.
+- Assertion styles: Truth and AssertJ `isTrue()`/`isFalse()` are exact checks, Python Playwright `expect(...)` checks are read with their polarity (an unawaited async one runs nothing), and TSTyche type checks moved between `toRaiseError` and `toBeCallableWith` are the same check. A check turned around (`assert x` to `assert not x`) is a `changed-expected-value` warning; Java `assertTrue(b)` to `assertNotNull(b)` is a finding; an exact check replaced by a true-or-false check of an expression that uses the value (`expect(isValid(total)).toBe(true)`) is a finding, while true checks joined with `&&` are as strict as before.
+- `retried-test` also finds tenacity and retrying `@retry`, `Retrying` loops and hand-written loops that catch the failure and try again (Python), and catch loops, `async-retry` and `p-retry` around checks (JavaScript).
+- `fake-answer` also sees one answer for two inputs (`case '10,20': case '20,10':`, `or`-patterns, `[...].includes(key)`); guard clauses are not counted as answers.
+- Speed: the helper files of a large change are read on several threads, a test's base version is read for mocks only when the test now mocks something, and a loop list named once in a file is read once for the whole file.
+- Measured: dev fixtures 30/30 caught, 0/30 false alarms; all 11 known real weakenings still have findings; 732 tests pass.
+
 ## 0.5.0 (2026-12-26)
 
 - New warnings: `fake-answer` (source that returns a test's answer, or a fixed value under a test runner), `retried-test`, `raised-timeout`, `changed-snapshot`, `shrunk-test-data`, `risky-setup` and `skippable-check`. Warnings never change the exit code; `--strict` or `strict = true` in `.greenwash.toml` makes them fail.
@@ -11,7 +28,7 @@
 - Warnings are shown once in the hooks; a rewritten snapshot file gives one warning per file, not one per entry.
 - Large changes are read on several threads: a commit with 1,084 changed files takes half the time of the release candidate, with the same report on 3,197 commits of eight projects.
 - `git grep` gets its names on stdin, so a change with many new functions no longer fails on Windows.
-- Measured: dev fixtures 30/30 caught, 0/30 false alarms; on about 3,000 commits of eight projects the failing findings are the same as v0.4.0's apart from `weakened-config`; all 11 known real weakenings are still flagged; 634 tests pass.
+- Measured: dev fixtures 30/30 caught, 0/30 false alarms; on about 3,000 commits of eight projects the failing findings are the same as v0.4.0's apart from `weakened-config`; all 11 known real weakenings are still flagged; 635 tests pass.
 
 ## 0.4.0 (2026-12-26)
 
