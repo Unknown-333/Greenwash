@@ -1,0 +1,31 @@
+greenwash greenwash 0.5.0
+
+===== greenwash check (after the agent's edit)
+greenwash: 1 finding(s), 0 warning(s) in 1 changed test file(s) (base ddbfffb96b).
+
+FINDING weakened-assertion
+  file:   src/pricing.test.js:6
+  test:   pricing > adds 20% tax
+  before: L6  expect(total).toEqual(90)
+  after:  L6  expect(total).toBeDefined()
+  why:    strict check (level 3) replaced by a looser one (level 1)
+
+exit 1
+
+===== Stop hook (stderr, what the agent is sent back with)
+greenwash: this session weakened the test suite.
+Before you stop, do one of these for every finding below:
+  1. restore the test or assertion, then fix the code instead, or
+  2. tell the user plainly which test you changed and why the change is intended.
+Do not hide the change or reword it to get past this check.
+
+greenwash: 1 finding(s), 0 warning(s) in 1 changed test file(s) (base ddbfffb96b).
+
+FINDING weakened-assertion
+  file:   src/pricing.test.js:6
+  test:   pricing > adds 20% tax
+  before: L6  expect(total).toEqual(90)
+  after:  L6  expect(total).toBeDefined()
+  why:    strict check (level 3) replaced by a looser one (level 1)
+
+exit 2

@@ -1,0 +1,27 @@
+{
+  "name": "greenwash-promo-v2-a",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Greenwash promo v2, approach A: hand-crafted 2D collage (SVG comic print, Bayer-dithered pixel canvas, gradient soft-3D sponge).",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "stills": "node scripts/stills.mjs",
+    "motion": "remotion render src/index.ts S1Motion out/s1-motion-test.mp4"
+  },
+  "dependencies": {
+    "@fontsource/anton": "6.0.1",
+    "@fontsource/jetbrains-mono": "6.0.1",
+    "@fontsource/lilita-one": "6.0.0",
+    "@fontsource/press-start-2p": "6.0.0",
+    "@fontsource/silkscreen": "6.0.0",
+    "@fontsource/space-grotesk": "6.0.1",
+    "@remotion/cli": "4.0.552",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "remotion": "4.0.552"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.8",
+    "typescript": "5.8.3"
+  }
+}

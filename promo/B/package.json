@@ -1,0 +1,26 @@
+{
+  "name": "greenwash-promo-v2-b",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Greenwash promo v2, approach B: real-depth three.js scenes with custom print/pixel post-processing, rendered with Remotion.",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "still": "remotion still src/index.ts --gl=angle",
+    "render": "remotion render src/index.ts --gl=angle"
+  },
+  "dependencies": {
+    "@fontsource/anton": "*",
+    "@fontsource/jetbrains-mono": "6.0.1",
+    "@remotion/cli": "4.0.552",
+    "opentype.js": "*",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "remotion": "4.0.552",
+    "three": "*"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.8",
+    "@types/three": "*",
+    "typescript": "5.8.3"
+  }
+}

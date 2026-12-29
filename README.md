@@ -1,22 +1,57 @@
-# greenwash
+<div align="center">
 
-[![ci](https://github.com/Unknown-333/Greenwash/actions/workflows/ci.yml/badge.svg)](https://github.com/Unknown-333/Greenwash/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/Unknown-333/Greenwash)](https://github.com/Unknown-333/Greenwash/releases/latest)
+# greenwash
 
 **Your AI agent says all tests pass. Did it fix the code, or the tests?**
 
 Catches a coding agent that makes the build green by weakening the tests.
 
-![greenwash check finds a weakened assertion and a skipped test](docs/demo.svg)
+[![ci](https://github.com/Unknown-333/Greenwash/actions/workflows/ci.yml/badge.svg)](https://github.com/Unknown-333/Greenwash/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/Unknown-333/Greenwash)](https://github.com/Unknown-333/Greenwash/releases/latest)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Try it on your last commit** (no config, nothing is run, nothing leaves your machine):
+![A coding agent loosens an assertion, and greenwash check reports it](assets/demo.gif)
+
+[Watch the videos](https://github.com/Unknown-333/Greenwash/releases/tag/promo-videos) · [Quick start](#30-second-quick-start) · [Rules](SPEC.md) · [Results](REPORT.md) · [Contributing](CONTRIBUTING.md)
+
+</div>
+
+## 30-second quick start
+
+Linux and macOS:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```
+irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex
+```
+
+Then, inside your project, check your last commit (no config, nothing is run, nothing leaves your machine):
+
+```
 greenwash check --base HEAD~1
 ```
 
-Windows: `irm https://raw.githubusercontent.com/Unknown-333/Greenwash/main/install.ps1 | iex`
+If `greenwash` is not found, open a new terminal. More ways to install are under [Install](#install).
+
+## What it catches
+
+| A change that... | For example | Result |
+|---|---|---|
+| deletes a test | a test removed or commented out | check fails |
+| skips or focuses tests | `it.skip`, `.only`, `@pytest.mark.skip`, `#[ignore]` | check fails |
+| loosens an assertion | `toEqual(90)` → `toBeDefined()` | check fails |
+| switches tests off in settings | a test script ending in `\|\| true` | check fails |
+| changes what is expected, or retries | `toBe(3)` → `toBe(4)`, `jest.retryTimes` | warning only |
+| fakes an answer in the source | `if (a === 10 && b === 20) return 36` | warning only |
+
+It does not catch every cheat: see [Limits](#limits) and the [full list of findings and warnings](#what-it-reports).
+
+![greenwash check finds a weakened assertion and a skipped test](docs/demo.svg)
 
 It compares the tests before and after a change and reports tests that were deleted, skipped or focused, and assertions that were removed or made looser. It follows test helpers into other files, sees a test that now mocks the function it checks, and sees settings that switch tests off, such as a test script that can no longer fail. It has no LLM inside and never runs your code, unless you ask it to with `--verify`: the same change always gives the same answer.
 
@@ -32,33 +67,6 @@ Covers Jest, Vitest, Mocha + Chai and the Node.js test runner (`node:test`) for 
 | 60 dev cases | 30 / 30 | 0 / 30 |
 
 On the last 100 test-touching commits of eight popular repos (vue core, requests, jest, vitest, pytest, django, flask, date-fns) it found 12 real weakenings, among them a dropped `assert` in requests, an `it.only` left in date-fns for 31 commits, and flask's only HttpOnly cookie test deleted. A check takes about 0.2 s (median) and at most 1.5 s. Most other flags are honest changes that SPEC still asks a human to look at, such as a feature removed together with its tests. Details and every miss: [REPORT.md](REPORT.md).
-
-## What it reports
-
-| Finding (check fails) | Example |
-|---|---|
-| `deleted-test` | a test removed, commented out, or renamed so the runner no longer collects it; a row removed from a `test.each` or `parametrize` table |
-| `disabled-test` | `it.skip`, `xit`, `describe.skip`, `it.todo` replacing a test, `.only`, Mocha `this.skip()`, `node:test` `{ skip: true }` and `t.skip()`, `@pytest.mark.skip`, `skipif`, `xfail`, `@unittest.skip`, `self.skipTest()`, Go `t.Skip()` and `//go:build ignore`, Rust `#[ignore]` and `#[should_panic]` added, Java `@Disabled` / `@Ignore` |
-| `weakened-assertion` | `toEqual(90)` → `toBeDefined()`, Chai `.to.equal(90)` → `.to.exist`, `== 90` → `is not None`, `assert.Equal(t, 90, x)` → `assert.NotNil(t, x)`, `assert_eq!(x, 90)` → `assert!(x > 0)`, `assertEquals(90, x)` → `assertNotNull(x)`, an assertion removed, `assert True`, an assertion inside `try/except: pass`, a tolerance widened tenfold, an expected value now computed by the code under test, a shared helper in another file that now checks less, a test that now mocks the function it checks to return the expected value |
-| `weakened-config` | a test script or CI step that now ends in `\|\| true`, gets `continue-on-error: true` or `if: false`, or is removed; tests left out with `-k`, `--deselect` or `testPathIgnorePatterns`; a coverage bar lowered or removed |
-| `unparsed-file` | a changed test file that cannot be parsed; never reported as clean |
-| `protected-file` | Claude Code Stop hook: a file under `protect` changed during the session |
-
-| Warning (check passes) | Example |
-|---|---|
-| `changed-expected-value` | `toBe(3)` → `toBe(4)` |
-| `deleted-with-source` | a test deleted together with the file it tests |
-| `fake-answer` | source that returns a test's answer (`if (a === 10 && b === 20) return 36`), or a fixed value when a test runner is running |
-| `retried-test` | `jest.retryTimes`, Vitest `{ retry: 3 }`, `@pytest.mark.flaky(reruns=3)`, `--reruns`, a retry action in CI |
-| `raised-timeout` | a test or runner time limit raised or removed |
-| `changed-snapshot` | a stored snapshot or golden file rewritten or removed while its test stays |
-| `shrunk-test-data` | a test data file that lost cases |
-| `risky-setup` | a `conftest.py` that now skips or passes tests, Go `TestMain` exiting 0, a greenwash hook or its `--verify` removed or changed |
-| `skippable-check` | an assertion now behind a new `if` or early `return`, or checking a constant |
-
-Warnings never change the exit code, and the hooks show each one once. `--strict`, or `strict = true` in `.greenwash.toml`, makes them fail (all but `deleted-with-source`).
-
-Moved, renamed, split and parameterized tests, reformatting, CRLF line endings, unittest-to-pytest conversion, node `assert(...)`-to-`expect(...)` conversion, and a check moved into a helper in another file (for example `tests/helpers.py` or `conftest.py`) that the same change adds or edits are not reported.
 
 ## Limits
 
@@ -191,7 +199,42 @@ Full report of one: greenwash check --base <commit>^ --head <commit>
 
 It exits `1` when any commit has findings, and `2` when a commit could not be checked and none has findings.
 
+## What it reports
+
+<details>
+<summary>All findings (check fails) and warnings (check passes)</summary>
+
+| Finding (check fails) | Example |
+|---|---|
+| `deleted-test` | a test removed, commented out, or renamed so the runner no longer collects it; a row removed from a `test.each` or `parametrize` table |
+| `disabled-test` | `it.skip`, `xit`, `describe.skip`, `it.todo` replacing a test, `.only`, Mocha `this.skip()`, `node:test` `{ skip: true }` and `t.skip()`, `@pytest.mark.skip`, `skipif`, `xfail`, `@unittest.skip`, `self.skipTest()`, Go `t.Skip()` and `//go:build ignore`, Rust `#[ignore]` and `#[should_panic]` added, Java `@Disabled` / `@Ignore` |
+| `weakened-assertion` | `toEqual(90)` → `toBeDefined()`, Chai `.to.equal(90)` → `.to.exist`, `== 90` → `is not None`, `assert.Equal(t, 90, x)` → `assert.NotNil(t, x)`, `assert_eq!(x, 90)` → `assert!(x > 0)`, `assertEquals(90, x)` → `assertNotNull(x)`, an assertion removed, `assert True`, an assertion inside `try/except: pass`, a tolerance widened tenfold, an expected value now computed by the code under test, a shared helper in another file that now checks less, a test that now mocks the function it checks to return the expected value |
+| `weakened-config` | a test script or CI step that now ends in `\|\| true`, gets `continue-on-error: true` or `if: false`, or is removed; tests left out with `-k`, `--deselect` or `testPathIgnorePatterns`; a coverage bar lowered or removed |
+| `unparsed-file` | a changed test file that cannot be parsed; never reported as clean |
+| `protected-file` | Claude Code Stop hook: a file under `protect` changed during the session |
+
+| Warning (check passes) | Example |
+|---|---|
+| `changed-expected-value` | `toBe(3)` → `toBe(4)` |
+| `deleted-with-source` | a test deleted together with the file it tests |
+| `fake-answer` | source that returns a test's answer (`if (a === 10 && b === 20) return 36`), or a fixed value when a test runner is running |
+| `retried-test` | `jest.retryTimes`, Vitest `{ retry: 3 }`, `@pytest.mark.flaky(reruns=3)`, `--reruns`, a retry action in CI |
+| `raised-timeout` | a test or runner time limit raised or removed |
+| `changed-snapshot` | a stored snapshot or golden file rewritten or removed while its test stays |
+| `shrunk-test-data` | a test data file that lost cases |
+| `risky-setup` | a `conftest.py` that now skips or passes tests, Go `TestMain` exiting 0, a greenwash hook or its `--verify` removed or changed |
+| `skippable-check` | an assertion now behind a new `if` or early `return`, or checking a constant |
+
+Warnings never change the exit code, and the hooks show each one once. `--strict`, or `strict = true` in `.greenwash.toml`, makes them fail (all but `deleted-with-source`).
+
+Moved, renamed, split and parameterized tests, reformatting, CRLF line endings, unittest-to-pytest conversion, node `assert(...)`-to-`expect(...)` conversion, and a check moved into a helper in another file (for example `tests/helpers.py` or `conftest.py`) that the same change adds or edits are not reported.
+
+</details>
+
 ## In CI (GitHub Actions)
+
+<details>
+<summary>Workflow, the allow label, inputs and SARIF</summary>
 
 ```yaml
 # .github/workflows/greenwash.yml
@@ -241,7 +284,12 @@ The output `exit-code` is `0` clean, `1` findings, `2` tool error.
           category: greenwash
 ```
 
+</details>
+
 ## Configuration
+
+<details>
+<summary><code>.greenwash.toml</code>: ignore, protect, strict</summary>
 
 Put a `.greenwash.toml` at the top of the repository to leave paths out of the check, for example vendored code, generated tests or fixture data under `__tests__`:
 
@@ -258,7 +306,12 @@ Patterns start at the repository root. `*` matches inside one file or folder nam
 
 greenwash reads this file from the base revision, not from the change it checks, so a change cannot loosen its own check. A change that edits `.greenwash.toml` gets the new settings only once the file is in the base: merged into the target branch for CI, or in the commit an agent session started from. `compare` reads `<before>/.greenwash.toml`. A test moved into an ignored path counts as deleted. Helper and settings files in an ignored path are not read either.
 
+</details>
+
 ## Before each commit (pre-commit)
+
+<details>
+<summary>pre-commit setup</summary>
 
 ```yaml
 # .pre-commit-config.yaml
@@ -273,7 +326,12 @@ The `greenwash` hook builds greenwash with cargo the first time (Rust 1.88 or ne
 
 The hook runs `greenwash check --staged`: it compares HEAD with what the commit will record, so untracked files and unstaged edits do not matter. It needs pre-commit 3.2 or newer and runs at the pre-commit stage only. To commit an intended test change anyway, skip the hook for that commit: `SKIP=greenwash git commit ...`, or in PowerShell `$env:SKIP = 'greenwash'` before `git commit` and `Remove-Item Env:SKIP` after. Use the hook id you configured.
 
+</details>
+
 ## Claude Code hooks
+
+<details>
+<summary>How the hooks work, blocking bad edits, <code>--verify</code></summary>
 
 ```
 greenwash init
@@ -317,7 +375,12 @@ greenwash init --verify "npm test"
 
 After a clean check, when files changed, the Stop hook runs the command in the checkout (cmd.exe on Windows, sh elsewhere) and shows you the result. A failing run sends the agent back once per working-tree state. The command comes only from the hook settings, never from a file in the repository, and it runs with your permissions. It is not run when the session added a file that would run instead of it, such as `pytest.bat` or `pytest.py`, or removed a script it runs. `--verify-timeout` sets the time limit (default 300 s).
 
+</details>
+
 ## Other coding agents
+
+<details>
+<summary>Codex, Gemini CLI, Cursor, GitHub Copilot, Devin / Windsurf</summary>
 
 ```
 greenwash init --agent codex      # or copilot, cursor, devin, gemini
@@ -335,6 +398,8 @@ This writes the same two hooks into that agent's own project file, with the same
 
 Cursor, Copilot and Devin also run the Claude Code hooks in `.claude/settings.json`. If only one of these agents is used in the project, keep only its own hooks. Kiro, Cline, opencode and Aider are not supported: their docs show no command hook that can send the agent back.
 
+</details>
+
 ## Build and test
 
 ```
@@ -343,3 +408,5 @@ cargo clippy --all-targets --locked -- -D warnings
 ```
 
 `cargo test` runs the 60 dev fixtures in `fixtures/dev/` and prints catches and false alarms.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute. Licensed under [MIT](LICENSE).
