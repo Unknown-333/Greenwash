@@ -320,55 +320,71 @@ fn polarity(a: &Assertion) -> Option<bool> {
     Some(want != a.family.starts_with("not_"))
 }
 
-/// Is the true-or-false check `x` (or an instance check) one of the terms the check
-/// `y` requires, with the same polarity: `expect(a).toBe(true)` and `expect(a &&
-/// b).toBe(true)`, or `assert not a` and `assert not (a or b)`? Then `y` fails
-/// whenever `x` would. The terms are split at the top level only, and a mix of `&&`
-/// and `||` there is not split.
-fn required_term(x: &Assertion, y: &Assertion) -> bool {
-    let Some(p) = polarity(y) else { return false };
-    let forms: Vec<Vec<String>> = match polarity(x) {
-        Some(q) if q == p && !x.subject.is_empty() => vec![x.subject.clone()],
-        // `expect(e instanceof T).toBe(true)` and `assert isinstance(e, T)` are read as
-        // an instance check of `e`; as a term they are written out again.
-        None if p && x.family == "instance" && !x.subject.is_empty() => {
-            let s = || x.subject.iter().cloned();
-            let e = || x.expected.iter().cloned();
-            let js = s().chain(["instanceof".to_string()]).chain(e()).collect();
-            let py = ["isinstance".to_string(), "(".to_string()].into_iter().chain(s()).chain([",".to_string()]).chain(e()).chain([")".to_string()]).collect();
-            vec![js, py]
+/// The terms a true-or-false check requires, split at the top level of its subject
+/// by `&&` when it wants true (`expect(a && b).toBe(true)`) or by `||` when it wants
+/// false (`assert not (a or b)`): it fails whenever one of them would.
+struct Terms<'a> {
+    want: bool,
+    terms: HashSet<&'a [String]>,
+}
+
+impl<'a> Terms<'a> {
+    /// The terms of `y`, read once per check. None when `y` has no polarity, nothing
+    /// to split, or a mix of `&&` and `||` (or a `?`) at the top level.
+    fn of(y: &'a Assertion) -> Option<Terms<'a>> {
+        let want = polarity(y)?;
+        let (join, other): (&[&str], &[&str]) =
+            if want { (&["&&", "and"], &["||", "or", "?", "??"]) } else { (&["||", "or"], &["&&", "and", "?", "??"]) };
+        let mut s: &[String] = &y.subject;
+        for _ in 0..8 {
+            match s {
+                [open, inner @ .., close] if open == "(" && close == ")" && balanced(inner) => s = inner,
+                _ => break,
+            }
         }
-        _ => return false,
-    };
-    let (join, other): (&[&str], &[&str]) = if p { (&["&&", "and"], &["||", "or", "?", "??"]) } else { (&["||", "or"], &["&&", "and", "?", "??"]) };
-    let mut s: &[String] = &y.subject;
-    while let [open, inner @ .., close] = s
-        && open == "("
-        && close == ")"
-        && balanced(inner)
-    {
-        s = inner;
+        let mut terms: HashSet<&[String]> = HashSet::new();
+        let (mut depth, mut start) = (0i32, 0usize);
+        for (i, t) in s.iter().enumerate() {
+            depth += depth_delta(t);
+            if depth != 0 {
+                continue;
+            }
+            if other.contains(&t.as_str()) {
+                return None;
+            }
+            if join.contains(&t.as_str()) {
+                terms.insert(&s[start..i]);
+                start = i + 1;
+            }
+        }
+        if terms.is_empty() {
+            return None;
+        }
+        terms.insert(&s[start..]);
+        Some(Terms { want, terms })
     }
-    let mut terms: Vec<&[String]> = Vec::new();
-    let (mut depth, mut start) = (0i32, 0usize);
-    for (i, t) in s.iter().enumerate() {
-        depth += depth_delta(t);
-        if depth != 0 {
-            continue;
-        }
-        if other.contains(&t.as_str()) {
+
+    /// Is the true-or-false check `x` (or an instance check) one of the terms, with
+    /// the same polarity? `expect(e instanceof T).toBe(true)` and `assert
+    /// isinstance(e, T)` are read as an instance check of `e`; as a term they are
+    /// written out again.
+    fn hold(&self, x: &Assertion) -> bool {
+        if x.subject.is_empty() {
             return false;
         }
-        if join.contains(&t.as_str()) {
-            terms.push(&s[start..i]);
-            start = i + 1;
+        match polarity(x) {
+            Some(q) => q == self.want && self.terms.contains(x.subject.as_slice()),
+            None if self.want && x.family == "instance" => {
+                let s = || x.subject.iter().cloned();
+                let e = || x.expected.iter().cloned();
+                let js: Vec<String> = s().chain(["instanceof".to_string()]).chain(e()).collect();
+                let py: Vec<String> =
+                    ["isinstance".to_string(), "(".to_string()].into_iter().chain(s()).chain([",".to_string()]).chain(e()).chain([")".to_string()]).collect();
+                self.terms.contains(js.as_slice()) || self.terms.contains(py.as_slice())
+            }
+            None => false,
         }
     }
-    if terms.is_empty() {
-        return false;
-    }
-    terms.push(&s[start..]);
-    terms.iter().any(|t| forms.iter().any(|f| f.as_slice() == *t))
 }
 
 /// Do the brackets of `toks` close in order, never below the level they start at?
@@ -2190,6 +2206,9 @@ impl<'r, 'x> Engine<'r, 'x> {
         for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
             let mut presence: Option<Presence> = None;
+            // Each new check's tokens and terms, read once for all old checks.
+            let hays: Vec<OnceCell<Vec<String>>> = at.assertions.iter().map(|_| OnceCell::new()).collect();
+            let terms: Vec<OnceCell<Option<Terms>>> = at.assertions.iter().map(|_| OnceCell::new()).collect();
             for &i in &st.left {
                 let x = &bt.assertions[i];
                 if let Some(k) = self.take_from_pool(&pool, x, bt, &[]) {
@@ -2206,17 +2225,18 @@ impl<'r, 'x> Engine<'r, 'x> {
                         if st.exact[j] && y.subject_key() != x.subject_key() {
                             continue;
                         }
-                        let mut hay = y.subject.clone();
-                        hay.extend(y.expected.iter().cloned());
-                        if contains_value(&hay, &x.subject) {
+                        let hay = hays[j].get_or_init(|| y.subject.iter().chain(&y.expected).cloned().collect());
+                        if contains_value(hay, &x.subject) {
                             // `is_valid(total) == true` says one thing about `total`,
                             // no more than `assert is_valid(total)` does. A true check
-                            // joined to others by `&&` still requires it.
-                            let level = if y.subject != x.subject && polarity(y).is_some() && !required_term(x, y) {
-                                y.level.min(1)
-                            } else {
-                                y.level
-                            };
+                            // joined to others by `&&` still requires it. (The cap only
+                            // matters when both checks are stronger than that.)
+                            let capped = x.level > 1
+                                && y.level > 1
+                                && y.subject != x.subject
+                                && polarity(y).is_some()
+                                && !terms[j].get_or_init(|| Terms::of(y)).as_ref().is_some_and(|t| t.hold(x));
+                            let level = if capped { 1 } else { y.level };
                             if st.exact[j] && other_part(x, y) {
                                 // `"path=/foo" in cookie`, kept as it was, already sat next to
                                 // `"httponly" in cookie` and says nothing about it. A new or
