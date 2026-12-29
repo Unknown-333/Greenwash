@@ -755,8 +755,8 @@ impl<'a> Forms<'a> {
         std::iter::once(self.raw).filter(|_| self.raw_ok).chain(&self.inlined)
     }
 
-    /// Every form, the one written included: to tell that a row was dropped, a
-    /// check that has the table's shape as written counts.
+    /// Every form, the one written included: an old check of the table's shape
+    /// in any of its forms had its row dropped.
     fn all(&self) -> impl Iterator<Item = &Assertion> {
         std::iter::once(self.raw).chain(&self.inlined)
     }
@@ -1749,7 +1749,7 @@ impl<'r, 'x> Engine<'r, 'x> {
             let lost = st.left.iter().any(|&i| {
                 let x = Forms::old(&bt.assertions[i], bt, &ol);
                 !ys.iter().any(|y| pattern_match(&x, y, param, bt, true))
-                    && ys.iter().flat_map(Forms::all).any(|y| shape_match(x.raw, y, param, is_py(at)))
+                    && ys.iter().flat_map(Forms::each).any(|y| x.all().any(|x| shape_match(x, y, param, is_py(at))))
             });
             if lost {
                 dropped.push(k);
