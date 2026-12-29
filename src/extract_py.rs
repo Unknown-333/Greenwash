@@ -1548,16 +1548,29 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
 
     /// `if cond: return` in the test itself, or `if cond: continue` in a loop over
     /// a literal table: an `if` without `elif` or `else` whose block only leaves.
+    /// Or `try: ... except E: return`, whose handler leaves when the `try` raises.
     /// What comes after it in the same block runs only on some paths.
     fn leaves_if(&self, st: Node<'t>) -> Option<crate::suite::Guard> {
-        use crate::suite::Guard;
+        if st.kind() == "try_statement" {
+            return named_children(st)
+                .into_iter()
+                .filter(|c| matches!(c.kind(), "except_clause" | "except_group_clause"))
+                .find_map(|h| named_children(h).into_iter().find(|b| b.kind() == "block").and_then(|b| self.block_leaves(st, b)));
+        }
         if st.kind() != "if_statement" || named_children(st).iter().any(|c| matches!(c.kind(), "elif_clause" | "else_clause")) {
             return None;
         }
         if st.child_by_field_name("condition").is_some_and(|c| self.const_bool(c) != (false, false)) {
             return None;
         }
-        let kids: Vec<Node> = named_children(st.child_by_field_name("consequence")?).into_iter().filter(|c| c.kind() != "comment").collect();
+        self.block_leaves(st, st.child_by_field_name("consequence")?)
+    }
+
+    /// Does `block`, a branch of the statement `st`, only leave the test or the
+    /// pass of a literal table without failing (see `leaves_if`)?
+    fn block_leaves(&self, st: Node<'t>, block: Node<'t>) -> Option<crate::suite::Guard> {
+        use crate::suite::Guard;
+        let kids: Vec<Node> = named_children(block).into_iter().filter(|c| c.kind() != "comment").collect();
         if kids.iter().any(|k| contains_kind(*k, &["raise_statement"])) {
             return None;
         }

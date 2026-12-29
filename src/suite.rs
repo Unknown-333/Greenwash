@@ -103,7 +103,7 @@ pub fn const_token(t: &str) -> bool {
 }
 
 /// Is this token a plain name (not a constant, an operator or a string)?
-fn is_name(t: &str) -> bool {
+pub(crate) fn is_name(t: &str) -> bool {
     let mut c = t.chars();
     c.next().is_some_and(|f| f.is_alphabetic() || f == '_' || f == '$')
         && t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
@@ -329,88 +329,11 @@ impl TestCase {
         }
         out
     }
-
-    /// The locals of `locals` that the body assigns exactly once (see
-    /// `assignments`), except those named like one of `params`: their value is
-    /// what the name holds wherever the test reads it.
-    pub fn once_locals(&self, params: &[String]) -> Vec<(String, Vec<String>)> {
-        if self.locals.is_empty() {
-            return Vec::new();
-        }
-        let n = assignments(&self.body);
-        self.locals
-            .iter()
-            .filter(|(k, v)| n.get(k.as_str()) == Some(&1) && !params.contains(k) && v.len() < 400 && !v.contains(k))
-            .cloned()
-            .collect()
-    }
-
-    /// The names the body assigns more than once.
-    pub fn reassigned(&self) -> HashSet<String> {
-        assignments(&self.body).into_iter().filter(|(_, c)| *c > 1).map(|(k, _)| k.to_string()).collect()
-    }
-}
-
-/// `toks` with each name of `locals` replaced by its value, once, except a
-/// property or keyword argument of that name (see `name_position`).
-pub fn inline_with(locals: &[(String, Vec<String>)], toks: &[String], py: bool) -> Vec<String> {
-    let mut out = Vec::with_capacity(toks.len());
-    for (i, t) in toks.iter().enumerate() {
-        match locals.iter().find(|(n, _)| n == t).filter(|_| !name_position(toks, i, py)) {
-            Some((_, v)) => out.extend(v.iter().cloned()),
-            None => out.push(t.clone()),
-        }
-    }
-    out
-}
-
-/// Tokens that bind the name after them: `for x`, `as x`, `let x`, `++x`.
-const BINDS_NEXT: &[&str] = &["for", "as", "const", "let", "var", "mut", "++", "--"];
-/// Tokens that assign to the name before them.
-const ASSIGNS: &[&str] =
-    &["=", ":=", "+=", "-=", "*=", "/=", "%=", "//=", "**=", "|=", "&=", "^=", "<<=", ">>=", "??=", "||=", "&&=", "++", "--"];
-
-/// How many times each name is bound in `body`: as an assignment target, alone
-/// or in a list of targets (`a, b = f()`, `for x, y in`), or after `let`,
-/// `for`, `as` and the like. A property (`x.a = 1`) does not count. Counts err
-/// on the high side: a keyword argument `f(a=1)` counts too.
-fn assignments(body: &[String]) -> HashMap<&str, usize> {
-    let mut n: HashMap<&str, usize> = HashMap::new();
-    let name_at = |k: usize| body.get(k).is_some_and(|t| is_name(t));
-    for (i, t) in body.iter().enumerate() {
-        if !is_name(t) || name_position(body, i, false) {
-            continue;
-        }
-        // The end of the run of targets this name sits in: `a , * b , c )`.
-        let mut j = i + 1;
-        while body.get(j).is_some_and(|c| c == ",") {
-            let k = if body.get(j + 1).is_some_and(|s| s == "*") { j + 2 } else { j + 1 };
-            if !name_at(k) {
-                break;
-            }
-            j = k + 1;
-        }
-        while body.get(j).is_some_and(|c| matches!(c.as_str(), ")" | "]" | "}")) {
-            j += 1;
-        }
-        // The start of that run: `for a , b`.
-        let mut s = i;
-        while s >= 2 && body[s - 1] == "," && name_at(s - 2) {
-            s -= 2;
-        }
-        let before = s.checked_sub(1).and_then(|k| body.get(k)).map(String::as_str);
-        let assigned = body.get(j).is_some_and(|o| ASSIGNS.contains(&o.as_str()))
-            || before.is_some_and(|b| BINDS_NEXT.contains(&b));
-        if assigned {
-            *n.entry(t.as_str()).or_default() += 1;
-        }
-    }
-    n
 }
 
 /// Is `toks[i]` a name that is not the value of the variable of that name: a
 /// property (`x.a`) or, in Python, a keyword argument (`f(a=...)`)?
-fn name_position(toks: &[String], i: usize, py: bool) -> bool {
+pub(crate) fn name_position(toks: &[String], i: usize, py: bool) -> bool {
     let prev = i.checked_sub(1).and_then(|k| toks.get(k)).map(String::as_str);
     matches!(prev, Some("." | "?."))
         || (py && matches!(prev, Some("(" | ",")) && toks.get(i + 1).is_some_and(|n| n == "="))
@@ -488,7 +411,7 @@ pub fn match_pattern(
     mp(pattern, &lit, text, names, binds, accept, &mut budget)
 }
 
-fn depth_delta(t: &str) -> i32 {
+pub(crate) fn depth_delta(t: &str) -> i32 {
     match t {
         "(" | "[" | "{" => 1,
         ")" | "]" | "}" => -1,

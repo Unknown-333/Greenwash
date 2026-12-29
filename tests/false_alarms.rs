@@ -88,6 +88,88 @@ fn a_table_test_that_checks_a_local_holding_the_call_is_quiet() {
     fires(f, before, &after("(2, 4), (3, 6)", "    got = double(x)\n    got = want\n    assert got == want\n"), &both);
 }
 
+#[test]
+fn a_table_local_that_may_not_hold_the_call_is_not_written_out() {
+    let f = "tests/test_pair.py";
+    let before = "def test_pair_two():\n    assert pair(2) == [2, 2]\n\n\ndef test_pair_three():\n    assert pair(3) == [3, 3]\n";
+    let after = |head: &str, body: &str| {
+        format!("import pytest\n\n\n@pytest.mark.parametrize(\"x, want\", [(2, [2, 2]), (3, [3, 3])])\ndef test_pair({head}):\n{body}")
+    };
+    quiet(f, before, &after("x, want", "    got = pair(x)\n    assert got == want\n"));
+    let both = ["deleted-test test_pair_three", "deleted-test test_pair_two"];
+    // Shadowed by a parameter, written through, written through an alias.
+    for body in [
+        "    got = pair(x)\n\n    def check(got):\n        assert got == want\n\n    check(want)\n",
+        "    got = pair(x)\n    got[:] = want\n    assert got == want\n",
+        "    got = pair(x)\n    got.clear()\n    got.extend(want)\n    assert got == want\n",
+        "    got = pair(x)\n    alias = got\n    alias[:] = want\n    assert got == want\n",
+    ] {
+        fires(f, before, &after("x, want", body), &both);
+    }
+    // A handler that leaves the test puts the check behind the `try`, as `if ...: return` does.
+    let tried = |handler: &str| after("x, want", &format!("    try:\n        got = pair(x)\n    except ValueError:\n        {handler}\n    assert got == want\n"));
+    let r = run(f, before, &tried("return"));
+    let warned: Vec<&str> = r.warnings.iter().map(|i| i.rule.id()).collect();
+    assert!(r.findings.is_empty() && warned == ["skippable-check", "skippable-check"], "{r:#?}");
+    quiet(f, before, &tried("raise"));
+    // A fixture that only some rows replace; a tuple loop target.
+    fires(f, before, &after("x, want, got", "    if x == 99:\n        got = pair(x)\n    assert got == want\n"), &both);
+    fires(f, before, &after("x, want", "    got = pair(x)\n    for (got, _) in [(want, 0)]:\n        assert got == want\n"), &both);
+
+    // A local of the same name in both tests is not the same value: the row
+    // must hold what the old test passed in, not only what it expected.
+    let f = "tests/test_double.py";
+    let before = "def test_double_two():\n    got = double(2)\n    assert got == 4\n\n\ndef test_double_three():\n    got = double(3)\n    assert got == 6\n";
+    let after = |rows: &str| format!("import pytest\n\n\n@pytest.mark.parametrize(\"x, want\", [{rows}])\ndef test_double(x, want):\n    got = double(x)\n    assert got == want\n");
+    quiet(f, before, &after("(2, 4), (3, 6)"));
+    assert!(!found(f, before, &after("(5, 4), (7, 6)")).is_empty());
+    // A `with` target is the value of its context: the same context, a row of it.
+    let f = "tests/test_read.py";
+    let before = "def test_a():\n    with open_file(\"a\") as fh:\n        assert fh.read() == \"A\"\n\n\ndef test_b():\n    with open_file(\"b\") as fh:\n        assert fh.read() == \"B\"\n";
+    let after = |ctx: &str| {
+        format!("import pytest\n\n\n@pytest.mark.parametrize(\"name, want\", [(\"a\", \"A\"), (\"b\", \"B\")])\ndef test_read(name, want):\n    with {ctx} as fh:\n        assert fh.read() == want\n")
+    };
+    quiet(f, before, &after("open_file(name)"));
+    assert!(!found(f, before, &after("open_other(name)")).is_empty());
+    let before = "import pytest\n\n\ndef test_bad_one():\n    with pytest.raises(ValueError) as excinfo:\n        parse(1)\n    assert \"bad 1\" in str(excinfo.value)\n\n\ndef test_bad_two():\n    with pytest.raises(ValueError) as excinfo:\n        parse(2)\n    assert \"bad 2\" in str(excinfo.value)\n";
+    let after = "import pytest\n\n\n@pytest.mark.parametrize(\"x, msg\", [(1, \"bad 1\"), (2, \"bad 2\")])\ndef test_bad(x, msg):\n    with pytest.raises(ValueError) as excinfo:\n        parse(x)\n    assert msg in str(excinfo.value)\n";
+    quiet("tests/test_bad.py", before, after);
+    // A fixture both tests take is the same value.
+    let before = "def test_a(client):\n    assert client.get(\"/a\") == 200\n\n\ndef test_b(client):\n    assert client.get(\"/b\") == 404\n";
+    let after = "import pytest\n\n\n@pytest.mark.parametrize(\"url, want\", [(\"/a\", 200), (\"/b\", 404)])\ndef test_get(client, url, want):\n    resp = client.get(url)\n    assert resp == want\n";
+    quiet("tests/test_get.py", before, after);
+
+    let f = "tests/test_make.py";
+    let before = "def test_make_two():\n    assert make(2).v == 4\n\n\ndef test_make_three():\n    assert make(3).v == 6\n";
+    let after = |body: &str| format!("import pytest\n\n\n@pytest.mark.parametrize(\"x, want\", [(2, 4), (3, 6)])\ndef test_make(x, want):\n{body}");
+    quiet(f, before, &after("    got = make(x)\n    assert got.v == want\n"));
+    let both = ["deleted-test test_make_three", "deleted-test test_make_two"];
+    fires(f, before, &after("    got = make(x)\n    got.v = want\n    assert got.v == want\n"), &both);
+    fires(f, before, &after("    got = make(x)\n    setattr(got, \"v\", want)\n    assert got.v == want\n"), &both);
+}
+
+#[test]
+fn a_js_table_local_that_may_not_hold_the_call_is_not_written_out() {
+    let f = "src/make.test.js";
+    let before = "test('two', () => {\n  expect(make(2).v).toBe(4);\n});\n\ntest('three', () => {\n  expect(make(3).v).toBe(6);\n});\n";
+    let after = |body: &str| format!("test.each([[2, 4], [3, 6]])('%s', (x, want) => {{\n  const got = make(x);\n{body}}});\n");
+    quiet(f, before, &after("  expect(got.v).toBe(want);\n"));
+    let both = ["deleted-test three", "deleted-test two"];
+    fires(f, before, &after("  [{ v: want }].forEach((got) => {\n    expect(got.v).toBe(want);\n  });\n"), &both);
+    fires(f, before, &after("  [{ v: want }].forEach(function (got) {\n    expect(got.v).toBe(want);\n  });\n"), &both);
+    fires(f, before, &after("  got.v = want;\n  expect(got.v).toBe(want);\n"), &both);
+    fires(f, before, &after("  Object.assign(got, { v: want });\n  expect(got.v).toBe(want);\n"), &both);
+}
+
+#[test]
+fn a_rust_table_local_shadowed_by_a_closure_is_not_written_out() {
+    let f = "tests/tax.rs";
+    let before = "#[test]\nfn tax() {\n    assert_eq!(tax(0), 0);\n    assert_eq!(tax(10), 1);\n}\n";
+    let after = |body: &str| format!("#[test]\nfn tax() {{\n    for (input, want) in [(0, 0), (10, 1)] {{\n        let got = tax(input);\n{body}    }}\n}}\n");
+    quiet(f, before, &after("        assert_eq!(got, want);\n"));
+    fires(f, before, &after("        let check = |got: i32| assert_eq!(got, want);\n        check(want);\n"), &["weakened-assertion tax"]);
+}
+
 const GO_HEAD: &str = "package pkg\n\nimport \"testing\"\n\n";
 
 #[test]
@@ -102,6 +184,21 @@ fn a_go_table_that_checks_a_local_holding_the_call_is_quiet() {
     fires(f, &before, &after("\t\t{0, 0},\n\t\t{10, 2},", ""), &lost);
     fires(f, &before, &after("\t\t{0, 0},", ""), &lost);
     assert!(!found(f, &before, &after("\t\t{0, 0},\n\t\t{10, 1},", "\t\tres = c.want\n")).is_empty());
+    // Written through a pointer.
+    assert!(!found(f, &before, &after("\t\t{0, 0},\n\t\t{10, 1},", "\t\tp := &res\n\t\t*p = c.want\n")).is_empty());
+}
+
+#[test]
+fn a_go_table_local_shadowed_by_a_closure_is_not_written_out() {
+    let f = "pkg/tax_test.go";
+    let before = format!("{GO_HEAD}func TestTax(t *testing.T) {{\n\tif Tax(0) != 0 {{\n\t\tt.Error(\"zero\")\n\t}}\n\tif Tax(10) != 1 {{\n\t\tt.Error(\"ten\")\n\t}}\n}}\n");
+    let after = |body: &str| {
+        format!("{GO_HEAD}func TestTax(t *testing.T) {{\n\tcases := []struct{{ in, want int }}{{\n\t\t{{0, 0}},\n\t\t{{10, 1}},\n\t}}\n\tfor _, c := range cases {{\n{body}\t}}\n}}\n")
+    };
+    let check = "if res != c.want {\n\t\t\tt.Errorf(\"Tax(%d) = %d\", c.in, res)\n\t\t}";
+    quiet(f, &before, &after(&format!("\t\tt.Run(\"x\", func(t *testing.T) {{\n\t\tres := Tax(c.in)\n\t\t{check}\n\t\t}})\n")));
+    let shadowed = format!("\t\tres := Tax(c.in)\n\t\tfunc(res int) {{\n\t\t{check}\n\t\t}}(c.want)\n");
+    assert!(!found(f, &before, &after(&shadowed)).is_empty());
 }
 
 // (c) A bool result column matches a truthy or falsy check of the same polarity.
@@ -169,4 +266,63 @@ fn a_defined_check_made_by_an_exact_check_on_a_member_is_quiet() {
     fires(f, before, &after("expect(result.length).toBe(1);"), &weak);
     fires(f, before, &after("expect(result?.name).toBe('x');"), &weak);
     fires(f, before, &after("expect(result.name).toBe(undefined);"), &weak);
+}
+
+#[test]
+fn a_presence_check_is_not_made_by_a_member_of_another_value() {
+    let f = "tests/test_models.py";
+    let t = |head: &str, body: &str| format!("def test_p({head}):\n{body}");
+    let weak = ["weakened-assertion test_p"];
+    // The same name, bound to another value: a `with` target, a table parameter.
+    fires(f, &t("r", "    assert r\n"), &t("r", "    with other() as r:\n        assert r.code == \"A1\"\n"), &weak);
+    fires(f, &t("", "    with make() as r:\n        assert r\n"), &t("", "    with other() as r:\n        assert r.code == \"A1\"\n"), &weak);
+    let table = "import pytest\n\n\n@pytest.mark.parametrize(\"r\", [make()])\ndef test_p(r):\n    assert r.code == \"A1\"\n";
+    fires(f, &t("r", "    assert r\n"), table, &weak);
+    // Not one value: `a + b.code` reads a member of `b`.
+    fires(f, &t("a, b", "    assert a + b\n"), &t("a, b", "    assert a + b.code == \"A1\"\n"), &weak);
+    // Compared with a bool (`is_empty() == True` says the opposite), with a name
+    // set twice, or with what the test itself wrote there.
+    let made = t("", "    r = make()\n    assert r\n");
+    fires(f, &made, &t("", "    r = make()\n    assert r.is_empty() == True\n"), &weak);
+    fires(f, &made, &t("", "    r = make()\n    want = \"A1\"\n    want = \"\"\n    assert r.code == want\n"), &weak);
+    fires(f, &made, &t("", "    r = make()\n    r.code = \"A1\"\n    assert r.code == \"A1\"\n"), &weak);
+    // Not-None and isinstance are presence checks too.
+    quiet(f, &t("", "    r = make()\n    assert r is not None\n"), &t("", "    r = make()\n    assert r.code == \"A1\"\n"));
+    quiet(f, &t("", "    r = make()\n    assert isinstance(r, Order)\n"), &t("", "    r = make()\n    assert r.code == \"A1\"\n"));
+}
+
+#[test]
+fn a_js_presence_check_is_made_only_by_a_member_compared_with_a_literal() {
+    let f = "src/parse.test.js";
+    let t = |check: &str| format!("test('parses', () => {{\n  const result = parse('x');\n  {check}\n}});\n");
+    let truthy = t("expect(result).toBeTruthy();");
+    quiet(f, &truthy, &t("expect(result.name).toBe('x');"));
+    quiet(f, &truthy, &t("expect(result.tags).toEqual(['a', 'b']);"));
+    let weak = ["weakened-assertion parses"];
+    // `(0).name` is `undefined`, and so may `other.name` be.
+    fires(f, &truthy, &t("expect(result.name).toBe(other.name);"), &weak);
+    fires(f, &truthy, &t("expect(result.isEmpty()).toBe(true);"), &weak);
+    fires(f, &truthy, &t("[{ name: 'x' }].forEach((result) => expect(result.name).toBe('x'));"), &weak);
+    // Visible and in the document say more than there.
+    fires(f, &t("expect(result).toBeVisible();"), &t("expect(result.id).toBe('x');"), &weak);
+    fires(f, &t("expect(result).toBeInTheDocument();"), &t("expect(result.id).toBe('x');"), &weak);
+}
+
+#[test]
+fn a_go_or_rust_presence_check_made_by_a_member_that_fails_without_it_is_quiet() {
+    let f = "pkg/find_test.go";
+    let go = |check: &str| {
+        format!("package pkg\n\nimport (\n\t\"testing\"\n\n\t\"github.com/stretchr/testify/assert\"\n)\n\nfunc TestFind(t *testing.T) {{\n\tr := Find()\n\t{check}\n}}\n")
+    };
+    quiet(f, &go("assert.NotNil(t, r)"), &go("assert.Equal(t, \"A1\", r.Code)"));
+    quiet(f, &go("assert.Error(t, r)"), &go("assert.Equal(t, \"boom\", r.Error())"));
+    // A nil map reads as zero values, which `other` may hold too.
+    fires(f, &go("assert.NotNil(t, r)"), &go("assert.Equal(t, other[\"k\"], r[\"k\"])"), &["weakened-assertion TestFind"]);
+
+    let f = "tests/find.rs";
+    let rs = |check: &str| format!("#[test]\nfn find() {{\n    let r = lookup();\n    {check}\n}}\n");
+    quiet(f, &rs("assert!(r.is_some());"), &rs("assert_eq!(r.unwrap().code, \"A1\");"));
+    quiet(f, &rs("assert!(!r.is_empty());"), &rs("assert_eq!(r[0], 3);"));
+    // `get` works on an empty vector: the check passes on one.
+    fires(f, &rs("assert!(!r.is_empty());"), &rs("assert_eq!(r.get(0).copied().unwrap_or(3), 3);"), &["weakened-assertion find"]);
 }
