@@ -542,3 +542,16 @@ fn an_exact_check_replaced_by_a_true_or_false_one_fires() {
     // A renamed value keeps the warning any rewritten check gets.
     warns(JS, &jest("expect(cart.isOpen()).toBe(true);"), &jest("expect(basket.isOpen()).toBe(true);"), &["changed-expected-value total"]);
 }
+
+#[test]
+fn true_checks_joined_with_and_are_as_strict() {
+    // date-fns 395cab5e6a: two `toBe(true)` checks became one on `a && b`.
+    let two = "expect(e instanceof RangeError).toBe(true);\n  expect(e.message.startsWith('Use d')).toBe(true);";
+    quiet(JS, &jest(two), &jest("expect(\n    e instanceof RangeError &&\n      e.message.startsWith('Use d'),\n  ).toBe(true);"));
+    quiet(JS, &jest(two), &jest("expect((e instanceof RangeError && e.message.startsWith('Use d'))).toBe(true);"));
+    // `||`, a mix of both, or the other polarity accepts more.
+    let both = ["weakened-assertion total", "weakened-assertion total"];
+    fires(JS, &jest(two), &jest("expect(e instanceof RangeError || e.message.startsWith('Use d')).toBe(true);"), &both);
+    fires(JS, &jest(two), &jest("expect(e instanceof RangeError && e.message.startsWith('Use d') || ok).toBe(true);"), &both);
+    fires(JS, &jest("expect(total).toBe(90);"), &jest("expect(isValid(total) && total > 0).toBe(true);"), &["weakened-assertion total"]);
+}

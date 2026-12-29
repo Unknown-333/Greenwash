@@ -10,8 +10,8 @@ use crate::locals::{Settled, inline_with, resolve};
 use crate::model::{ChangeSet, Item, Report, Rule};
 use crate::presence::{Presence, is_presence};
 use crate::suite::{
-    Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, name_position,
-    shape_tokens, table_has_with_locals,
+    Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, depth_delta, glob_match, match_pattern,
+    name_position, shape_tokens, table_has_with_locals,
 };
 use crate::{extract_go, extract_js, extract_py, extract_rust, fakes, flaky, helpers, mocks, settings, snapshots};
 
@@ -318,6 +318,66 @@ fn polarity(a: &Assertion) -> Option<bool> {
         _ => return None,
     };
     Some(want != a.family.starts_with("not_"))
+}
+
+/// Is the true-or-false check `x` (or an instance check) one of the terms the check
+/// `y` requires, with the same polarity: `expect(a).toBe(true)` and `expect(a &&
+/// b).toBe(true)`, or `assert not a` and `assert not (a or b)`? Then `y` fails
+/// whenever `x` would. The terms are split at the top level only, and a mix of `&&`
+/// and `||` there is not split.
+fn required_term(x: &Assertion, y: &Assertion) -> bool {
+    let Some(p) = polarity(y) else { return false };
+    let forms: Vec<Vec<String>> = match polarity(x) {
+        Some(q) if q == p && !x.subject.is_empty() => vec![x.subject.clone()],
+        // `expect(e instanceof T).toBe(true)` and `assert isinstance(e, T)` are read as
+        // an instance check of `e`; as a term they are written out again.
+        None if p && x.family == "instance" && !x.subject.is_empty() => {
+            let s = || x.subject.iter().cloned();
+            let e = || x.expected.iter().cloned();
+            let js = s().chain(["instanceof".to_string()]).chain(e()).collect();
+            let py = ["isinstance".to_string(), "(".to_string()].into_iter().chain(s()).chain([",".to_string()]).chain(e()).chain([")".to_string()]).collect();
+            vec![js, py]
+        }
+        _ => return false,
+    };
+    let (join, other): (&[&str], &[&str]) = if p { (&["&&", "and"], &["||", "or", "?", "??"]) } else { (&["||", "or"], &["&&", "and", "?", "??"]) };
+    let mut s: &[String] = &y.subject;
+    while let [open, inner @ .., close] = s
+        && open == "("
+        && close == ")"
+        && balanced(inner)
+    {
+        s = inner;
+    }
+    let mut terms: Vec<&[String]> = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    for (i, t) in s.iter().enumerate() {
+        depth += depth_delta(t);
+        if depth != 0 {
+            continue;
+        }
+        if other.contains(&t.as_str()) {
+            return false;
+        }
+        if join.contains(&t.as_str()) {
+            terms.push(&s[start..i]);
+            start = i + 1;
+        }
+    }
+    if terms.is_empty() {
+        return false;
+    }
+    terms.push(&s[start..]);
+    terms.iter().any(|t| forms.iter().any(|f| f.as_slice() == *t))
+}
+
+/// Do the brackets of `toks` close in order, never below the level they start at?
+fn balanced(toks: &[String]) -> bool {
+    let mut depth = 0i32;
+    toks.iter().all(|t| {
+        depth += depth_delta(t);
+        depth >= 0
+    }) && depth == 0
 }
 
 /// Do `x` and `y` want the opposite of one value: `x` and `not x`, `== v` and
@@ -2150,8 +2210,13 @@ impl<'r, 'x> Engine<'r, 'x> {
                         hay.extend(y.expected.iter().cloned());
                         if contains_value(&hay, &x.subject) {
                             // `is_valid(total) == true` says one thing about `total`,
-                            // no more than `assert is_valid(total)` does.
-                            let level = if y.subject != x.subject && polarity(y).is_some() { y.level.min(1) } else { y.level };
+                            // no more than `assert is_valid(total)` does. A true check
+                            // joined to others by `&&` still requires it.
+                            let level = if y.subject != x.subject && polarity(y).is_some() && !required_term(x, y) {
+                                y.level.min(1)
+                            } else {
+                                y.level
+                            };
                             if st.exact[j] && other_part(x, y) {
                                 // `"path=/foo" in cookie`, kept as it was, already sat next to
                                 // `"httponly" in cookie` and says nothing about it. A new or
