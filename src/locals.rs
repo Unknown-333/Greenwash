@@ -84,11 +84,12 @@ impl TestCase {
         Settled { locals, bound, params: params.to_vec(), lang }
     }
 
-    /// The targets of Python `with ctx as name`, each with its `ctx` as value:
-    /// `with pytest.raises(E) as excinfo` makes `excinfo.value` read
-    /// `pytest.raises(E).value`, the same in every test that writes it so.
+    /// The targets of Python `with ctx as name` and `except E as name`, each
+    /// with its `ctx` or `E` as value: `with pytest.raises(E) as excinfo` makes
+    /// `excinfo.value` read `pytest.raises(E).value`, the same in every test
+    /// that writes it so.
     pub fn with_locals(&self) -> Vec<(String, Vec<String>)> {
-        if !lang_of(&self.file).is_some_and(Lang::is_py) || !self.body.iter().any(|t| t == "with") {
+        if !lang_of(&self.file).is_some_and(Lang::is_py) || !self.body.iter().any(|t| t == "with" || t == "except") {
             return Vec::new();
         }
         let partner = partners(&self.body);
@@ -99,11 +100,12 @@ impl TestCase {
     }
 }
 
-/// In Python, the position of each `name` of `with ctx as name` and the range of
-/// its `ctx`, found by walking back from `as` over brackets to `with` or to the
-/// `,` that ends the context before it (`with a as x, b as y`).
+/// In Python, the position of each `name` of `with ctx as name` or `except E as
+/// name` and the range of its `ctx` or `E`, found by walking back from `as` over
+/// brackets to `with` or `except`, or to the `,` that ends the context before it
+/// (`with a as x, b as y`).
 fn with_targets(body: &[String], partner: &[Option<usize>]) -> Vec<(usize, std::ops::Range<usize>)> {
-    const STOPS: &[&str] = &[":", "=", "(", "[", "{", "except", "import", "from", "assert", "return", "lambda", "for", "if"];
+    const STOPS: &[&str] = &[":", "=", "(", "[", "{", "import", "from", "assert", "return", "lambda", "for", "if"];
     let mut out = Vec::new();
     for (j, t) in body.iter().enumerate() {
         if t != "as" || !body.get(j + 1).is_some_and(|n| is_local_name(n)) {
@@ -118,8 +120,9 @@ fn with_targets(body: &[String], partner: &[Option<usize>]) -> Vec<(usize, std::
                     Some(open) => k = open,
                     None => break,
                 },
-                Some("with") => {
-                    let from = start.unwrap_or(k + 1);
+                Some(w @ ("with" | "except")) => {
+                    // `except A, B as e` is not Python 3; `except (A, B) as e` is one bracket.
+                    let from = if w == "with" { start.unwrap_or(k + 1) } else { k + 1 };
                     if from < j {
                         out.push((j + 1, from..j));
                     }
@@ -491,7 +494,8 @@ mod tests {
             .into_iter()
             .map(|(i, r)| (b[i].clone(), b[r].join(" ")))
             .collect();
-        assert_eq!(found, [("e".into(), "pytest . raises ( E )".into()), ("fh".into(), "open ( p )".into())]);
+        let want = [("e", "pytest . raises ( E )"), ("fh", "open ( p )"), ("err", "E")].map(|(n, v)| (n.to_string(), v.to_string()));
+        assert_eq!(found, want);
         assert_eq!(count("with open ( p ) as fh : fh . read ( )", Lang::Py, "fh"), 1);
         assert_eq!(count("with a ( ) as fh : pass with b ( ) as fh : pass", Lang::Py, "fh"), 2);
     }

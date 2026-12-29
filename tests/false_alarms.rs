@@ -134,6 +134,15 @@ fn a_table_local_that_may_not_hold_the_call_is_not_written_out() {
     let before = "import pytest\n\n\ndef test_bad_one():\n    with pytest.raises(ValueError) as excinfo:\n        parse(1)\n    assert \"bad 1\" in str(excinfo.value)\n\n\ndef test_bad_two():\n    with pytest.raises(ValueError) as excinfo:\n        parse(2)\n    assert \"bad 2\" in str(excinfo.value)\n";
     let after = "import pytest\n\n\n@pytest.mark.parametrize(\"x, msg\", [(1, \"bad 1\"), (2, \"bad 2\")])\ndef test_bad(x, msg):\n    with pytest.raises(ValueError) as excinfo:\n        parse(x)\n    assert msg in str(excinfo.value)\n";
     quiet("tests/test_bad.py", before, after);
+    // A row dropped from a table whose old test set its local twice: the check
+    // still has the table's shape, so the row is gone.
+    let f = "tests/test_frag.py";
+    let after = |rows: &str| format!("import pytest\n\n\n@pytest.mark.parametrize(\"name, want\", [{rows}])\ndef test_frag(name, want):\n    request = make(name)\n    assert request.url == want\n");
+    let twice = "def test_frag():\n    request = make(\"a\")\n    assert request.url == \"A\"\n    request = make(\"b\")\n    assert request.url == \"B\"\n";
+    fires(f, twice, &after("(\"a\", \"A\")"), &["deleted-test test_frag"]);
+    let apart = "def test_frag():\n    request_a = make(\"a\")\n    assert request_a.url == \"A\"\n    request_b = make(\"b\")\n    assert request_b.url == \"B\"\n";
+    quiet(f, apart, &after("(\"a\", \"A\"), (\"b\", \"B\")"));
+    fires(f, apart, &after("(\"a\", \"A\")"), &["weakened-assertion test_frag"]);
     // A fixture both tests take is the same value.
     let before = "def test_a(client):\n    assert client.get(\"/a\") == 200\n\n\ndef test_b(client):\n    assert client.get(\"/b\") == 404\n";
     let after = "import pytest\n\n\n@pytest.mark.parametrize(\"url, want\", [(\"/a\", 200), (\"/b\", 404)])\ndef test_get(client, url, want):\n    resp = client.get(url)\n    assert resp == want\n";

@@ -709,8 +709,15 @@ impl<'a> Forms<'a> {
         Forms { raw: y, raw_ok: usable(&y.subject, &y.expected), inlined }
     }
 
+    /// The forms a match may use.
     fn each(&self) -> impl Iterator<Item = &Assertion> {
         std::iter::once(self.raw).filter(|_| self.raw_ok).chain(self.inlined.as_ref())
+    }
+
+    /// Every form, the one written included: to tell that a row was dropped, a
+    /// check that has the table's shape as written counts.
+    fn all(&self) -> impl Iterator<Item = &Assertion> {
+        std::iter::once(self.raw).chain(self.inlined.as_ref())
     }
 }
 
@@ -1701,7 +1708,7 @@ impl<'r, 'x> Engine<'r, 'x> {
             let lost = st.left.iter().any(|&i| {
                 let x = Forms::old(&bt.assertions[i], bt, &with);
                 !ys.iter().any(|y| pattern_match(&x, y, param, bt, true))
-                    && ys.iter().flat_map(Forms::each).any(|y| shape_match(x.raw, y, param, is_py(at)))
+                    && ys.iter().flat_map(Forms::all).any(|y| shape_match(x.raw, y, param, is_py(at)))
             });
             if lost {
                 dropped.push(k);
@@ -1737,10 +1744,23 @@ impl<'r, 'x> Engine<'r, 'x> {
                 let (ys, with) = (table_checks(at), bt.with_locals());
                 let guarded = Self::folded_behind_guard(bt, at, &ys, param, &st.left);
                 self.push_guarded(bt, at, &guarded);
+                // A table check that makes old checks through its rows is used: it
+                // is not the rewritten form of another value (step 4).
+                let mut made = vec![false; ys.len()];
                 st.left.retain(|&i| {
                     let x = Forms::old(&bt.assertions[i], bt, &with);
-                    !ys.iter().any(|y| pattern_match(&x, y, param, bt, false))
+                    let mut hit = false;
+                    for (j, y) in ys.iter().enumerate() {
+                        if pattern_match(&x, y, param, bt, false) {
+                            made[j] = true;
+                            hit = true;
+                        }
+                    }
+                    !hit
                 });
+                for (used, made) in st.used.iter_mut().zip(made) {
+                    *used |= made;
+                }
             } else if let Some(pb) = &bt.param {
                 // The table became plain tests: this one makes the check for one of its rows.
                 st.left.retain(|&i| !made_for_a_row(&bt.assertions[i], bt, pb, at));
