@@ -8,18 +8,19 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::lang::{self, Lang, decode, file_name, is_test_file, lang_of, named_children, snippet, text};
+use crate::lang::{self, Lang, decode, file_name, first_line, is_test_file, lang_of, named_children, snippet, text};
 use crate::model::{ChangeSet, FileChange, Item, Report, Rule};
 use crate::settings::not_tests;
 
 const TEST_BASES: &[&str] = &["test", "it", "xit", "xtest", "fit", "ftest", "specify", "xspecify"];
 const GROUP_BASES: &[&str] = &["describe", "suite", "context", "xdescribe", "fdescribe", "xcontext", "xsuite"];
-/// Words on a line that can set a retry or a time limit, matched without case.
-const JS_WORDS: &[&str] = &["retr", "timeout"];
-const PY_WORDS: &[&str] = &["flaky", "rerun", "retries", "timeout", "max_runs"];
+/// Words on a line that can set a retry or a time limit, or start a loop that reruns
+/// checks until they pass, matched without case.
+const JS_WORDS: &[&str] = &["retr", "timeout", "catch", "break", "while"];
+const PY_WORDS: &[&str] = &["flaky", "rerun", "retries", "retry", "timeout", "max_runs", "AssertionError", "Exception", "except:", "break", "while"];
 const CONFTEST_WORDS: &[&str] = &[
     "collect_ignore", "skip", "xfail", "outcome", "exitstatus", "items", "flaky", "exit", "pytest_ignore_collect", "pytest_pyfunc_call", "runtest_call",
-    "force_result",
+    "force_result", "retry", "AssertionError", "Exception", "except:", "break", "while",
 ];
 /// Joins the names of the groups and the test a setting applies to.
 const SEP: char = '\u{1f}';
@@ -197,6 +198,13 @@ struct Setting {
     default: Option<f64>,
     line: usize,
     text: String,
+    /// The first and last line of a loop or call that reruns checks: a check reported as
+    /// swallowed in them is the same change, already a finding.
+    lines: Option<(usize, usize)>,
+}
+
+fn lines_of(n: Node) -> (usize, usize) {
+    (lang::line(n), n.end_position().row + 1)
 }
 
 #[derive(Default)]
@@ -288,8 +296,14 @@ impl<'t> JsWalk<'_, 't> {
 
     fn add(&mut self, retry: bool, scope: usize, value: f64, default: Option<f64>, at: Node) {
         let scope = self.names.get(scope).map(|(n, _)| n.clone()).unwrap_or_default();
-        let s = Setting { scope, value, default, line: lang::line(at), text: snippet(at, self.src) };
+        let s = Setting { scope, value, default, line: lang::line(at), text: snippet(at, self.src), lines: None };
         if retry { self.out.retries.push(s) } else { self.out.timeouts.push(s) }
+    }
+
+    /// A loop or a retry helper at `scope` that reruns the checks in `at` until they pass.
+    fn rerun(&mut self, scope: usize, value: f64, at: Node) {
+        let scope = self.names.get(scope).map(|(n, _)| n.clone()).unwrap_or_default();
+        self.out.retries.push(Setting { scope, value, default: None, line: lang::line(at), text: first_line(at, self.src), lines: Some(lines_of(at)) });
     }
 
     /// `{ retry: 3, timeout: 10_000 }` and the like, set at `scope`.
@@ -369,6 +383,21 @@ impl<'t> JsWalk<'_, 't> {
             return None;
         }
         if !is_test_base(base) {
+            // `await retry(async () => { expect(..) }, { retries: 3 })`, async-retry, p-retry or
+            // a helper of the tests: only when the function it reruns holds the checks.
+            let name = if props.is_empty() { base } else { last };
+            if (has_word(name, "retry") || has_word(name, "retries")) && args.iter().any(|a| matches!(a.kind(), "arrow_function" | "function_expression" | "function") && js_checks(*a, src)) {
+                let count = args.iter().find_map(|a| js_number(*a, src, consts)).or_else(|| {
+                    let pairs = args.iter().filter(|a| a.kind() == "object").flat_map(|o| named_children(*o));
+                    pairs.filter(|p| p.kind() == "pair").find_map(|p| {
+                        let key = text(p.child_by_field_name("key")?, src).trim_matches(['"', '\'', '`']);
+                        RETRY_KEYS.contains(&key).then(|| js_number(p.child_by_field_name("value")?, src, consts)).flatten()
+                    })
+                });
+                // async-retry and p-retry retry 10 times by default.
+                let library = src.contains("async-retry") || src.contains("p-retry");
+                self.rerun(scope, count.unwrap_or(if library { 10.0 } else { f64::INFINITY }), n);
+            }
             return None;
         }
         let name = test_name(n, src)?;
@@ -397,6 +426,95 @@ impl<'t> JsWalk<'_, 't> {
     }
 }
 
+/// Option keys of retry helpers that hold how many times they rerun.
+const RETRY_KEYS: &[&str] = &["retries", "retry", "times", "attempts", "maxAttempts", "maxRetries", "tries"];
+const JS_FUNCTIONS: &[&str] =
+    &["function_declaration", "function_expression", "function", "arrow_function", "method_definition", "generator_function", "generator_function_declaration", "class_declaration", "class"];
+const JS_LOOPS: &[&str] = &["for_statement", "for_in_statement", "while_statement", "do_statement"];
+
+/// Does `n` hold a check: a call of `expect(..)` or `assert(..)`, or chai's `chai.expect(..)`?
+fn js_checks(n: Node, src: &str) -> bool {
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        if x.kind() == "call_expression"
+            && let Some(f) = x.child_by_field_name("function")
+        {
+            let (base, props, _) = callee(f, src);
+            if ["expect", "assert"].iter().any(|c| base == *c || props.first() == Some(c)) {
+                return true;
+            }
+        }
+        stack.extend(named_children(x));
+    }
+    false
+}
+
+/// The nodes of the kinds `want` under `n`, outside the nodes of the kinds `skip`.
+fn find<'t>(n: Node<'t>, want: &[&str], skip: &[&str]) -> Vec<Node<'t>> {
+    let mut out = Vec::new();
+    let mut stack = named_children(n);
+    while let Some(x) = stack.pop() {
+        if skip.contains(&x.kind()) {
+            continue;
+        }
+        if want.contains(&x.kind()) {
+            out.push(x);
+        }
+        stack.extend(named_children(x));
+    }
+    out
+}
+
+/// How many times a JavaScript loop that reruns checks until they pass reruns them:
+/// a `try` around the checks whose `catch` goes on with the loop (it throws, if at all,
+/// only on the last attempt), and a `break` or `return` that ends the loop once they pass.
+fn js_retry_loop(lp: Node, src: &str, consts: &HashMap<String, f64>) -> Option<f64> {
+    let body = lp.child_by_field_name("body")?;
+    let nested: Vec<&str> = JS_FUNCTIONS.iter().chain(JS_LOOPS).copied().collect();
+    let retried = find(body, &["try_statement"], &nested).into_iter().any(|t| {
+        let keeps_going = t
+            .child_by_field_name("handler")
+            .and_then(|h| h.child_by_field_name("body"))
+            .is_some_and(|h| !named_children(h).iter().any(|s| matches!(s.kind(), "throw_statement" | "return_statement" | "break_statement")));
+        keeps_going && t.child_by_field_name("body").is_some_and(|b| js_checks(b, src))
+    });
+    let mut outside: Vec<&str> = nested.clone();
+    outside.push("catch_clause");
+    if !retried || find(body, &["break_statement", "return_statement"], &outside).is_empty() {
+        return None;
+    }
+    let unknown = f64::INFINITY;
+    Some(match lp.kind() {
+        // `for (let attempt = 0; attempt < 5; attempt++)`: 5 runs, so 4 reruns.
+        "for_statement" => {
+            let Some(c) = lp.child_by_field_name("condition") else { return Some(unknown) };
+            let c = if c.kind() == "expression_statement" { named_children(c).into_iter().next().unwrap_or(c) } else { c };
+            let op = c.child_by_field_name("operator").map(|o| text(o, src)).unwrap_or_default();
+            let (Some(var), Some(end)) = (c.child_by_field_name("left"), c.child_by_field_name("right").and_then(|r| js_number(r, src, consts))) else {
+                return Some(unknown);
+            };
+            let start = lp.child_by_field_name("initializer").map_or(Some(0.0), |i| {
+                find(i, &["variable_declarator", "assignment_expression"], &[])
+                    .into_iter()
+                    .find(|d| d.child_by_field_name("name").or_else(|| d.child_by_field_name("left")).is_some_and(|n| text(n, src) == text(var, src)))
+                    .and_then(|d| d.child_by_field_name("value").or_else(|| d.child_by_field_name("right")))
+                    .and_then(|v| js_number(v, src, consts))
+            });
+            match (op, start) {
+                ("<", Some(s)) => end - s - 1.0,
+                ("<=", Some(s)) => end - s,
+                _ => unknown,
+            }
+        }
+        // `for (const delay of [100, 200, 400])`.
+        "for_in_statement" => match lp.child_by_field_name("right") {
+            Some(r) if r.kind() == "array" => named_children(r).iter().filter(|c| c.kind() != "comment").count() as f64 - 1.0,
+            _ => unknown,
+        },
+        _ => unknown,
+    })
+}
+
 fn js_limits(src: &str, root: Node) -> Limits {
     let mut consts = HashMap::new();
     let mut objects = HashMap::new();
@@ -422,6 +540,11 @@ fn js_limits(src: &str, root: Node) -> Limits {
     let mut stack = vec![(root, 0usize)];
     while let Some((n, scope)) = stack.pop() {
         let inner = if n.kind() == "call_expression" { w.call(n, scope).unwrap_or(scope) } else { scope };
+        if JS_LOOPS.contains(&n.kind())
+            && let Some(v) = js_retry_loop(n, src, &consts)
+        {
+            w.rerun(scope, v, n);
+        }
         let mut c = n.walk();
         let kids: Vec<Node> = n.named_children(&mut c).collect();
         stack.extend(kids.into_iter().rev().map(|k| (k, inner)));
@@ -459,7 +582,189 @@ struct PyWalk<'a, 't> {
     consts: HashMap<String, f64>,
     /// Marks the file binds to a name at its top level: `retry = pytest.mark.flaky(reruns=5)`.
     aliases: HashMap<String, Node<'t>>,
+    imports: RetryImports,
     out: Limits,
+}
+
+/// What a Python file imports from tenacity or retrying, the libraries that rerun a function.
+#[derive(Default)]
+struct RetryImports {
+    /// Each local name of `retry`, `Retrying` or `AsyncRetrying`, with the name it stands for.
+    names: HashMap<String, String>,
+    /// The local names of the modules themselves: `import tenacity as t`.
+    modules: HashSet<String>,
+}
+
+impl RetryImports {
+    fn read(root: Node, src: &str) -> Self {
+        let from_library = |m: &str| m == "tenacity" || m == "retrying" || m.starts_with("tenacity.");
+        let mut out = Self::default();
+        // Imports anywhere in the file: a test may import tenacity in its own body.
+        for st in find(root, &["import_statement", "import_from_statement"], &[]) {
+            if st.kind() == "import_statement" {
+                for m in named_children(st) {
+                    let (name, alias) = match m.kind() {
+                        "aliased_import" => (m.child_by_field_name("name"), m.child_by_field_name("alias")),
+                        _ => (Some(m), Some(m)),
+                    };
+                    if let (Some(name), Some(alias)) = (name, alias)
+                        && from_library(text(name, src))
+                    {
+                        out.modules.insert(text(alias, src).to_string());
+                    }
+                }
+                continue;
+            }
+            let Some(module) = st.child_by_field_name("module_name").filter(|m| from_library(&nospace(text(*m, src)))) else { continue };
+            for n in named_children(st).into_iter().filter(|n| n.id() != module.id()) {
+                let (name, alias) = match n.kind() {
+                    "aliased_import" => (n.child_by_field_name("name"), n.child_by_field_name("alias")),
+                    "wildcard_import" => {
+                        for name in ["retry", "Retrying", "AsyncRetrying"] {
+                            out.names.insert(name.to_string(), name.to_string());
+                        }
+                        continue;
+                    }
+                    _ => (Some(n), Some(n)),
+                };
+                if let (Some(name), Some(alias)) = (name, alias) {
+                    out.names.insert(text(alias, src).to_string(), text(name, src).to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Is `f`, a decorator or a called name, the library's `retry` (or one of `what`)?
+    fn is(&self, f: Node, src: &str, what: &[&str]) -> bool {
+        match f.kind() {
+            "identifier" => self.names.get(text(f, src)).is_some_and(|n| what.contains(&n.as_str())),
+            "attribute" => {
+                f.child_by_field_name("object").is_some_and(|o| self.modules.contains(&nospace(text(o, src))))
+                    && f.child_by_field_name("attribute").is_some_and(|a| what.contains(&text(a, src)))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Does `n` hold a check: an `assert`, or a call such as `self.assertEqual(..)` or `assert_that(..)`?
+fn py_checks(n: Node, src: &str) -> bool {
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        if x.kind() == "assert_statement" {
+            return true;
+        }
+        if x.kind() == "call"
+            && let Some(f) = x.child_by_field_name("function")
+            && text(f, src).rsplit('.').next().is_some_and(|name| name.trim().to_ascii_lowercase().starts_with("assert"))
+        {
+            return true;
+        }
+        stack.extend(named_children(x));
+    }
+    false
+}
+
+/// How many times tenacity's or retrying's `retry` or `Retrying` reruns: `stop=stop_after_attempt(3)`
+/// gives 2, and with no stop it retries until the function passes. `None` when it reruns
+/// only on other errors, as `retry=retry_if_exception_type(ConnectionError)` does.
+fn library_reruns(call: Option<Node>, src: &str, consts: &HashMap<String, f64>) -> Option<f64> {
+    let Some(call) = call else { return Some(f64::INFINITY) };
+    let (_, kw) = py_args(call, src);
+    let last_name = |c: Node| c.child_by_field_name("function").and_then(|f| text(f, src).rsplit('.').next()).map(str::trim);
+    if let Some(r) = kw.get("retry").filter(|r| r.kind() == "call" && last_name(**r) == Some("retry_if_exception_type")) {
+        let caught = r.child_by_field_name("arguments").map(|a| text(a, src)).unwrap_or_default();
+        let words: Vec<&str> = caught.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+        if !words.is_empty() && !words.iter().any(|w| matches!(*w, "AssertionError" | "Exception" | "BaseException")) {
+            return None;
+        }
+    }
+    let runs = kw.get("stop_max_attempt_number").and_then(|n| py_number(*n, src, consts, 0)).or_else(|| {
+        let stop = kw.get("stop")?;
+        let attempts = find(*stop, &["call"], &[]).into_iter().chain([*stop]).find(|c| c.kind() == "call" && last_name(*c) == Some("stop_after_attempt"))?;
+        py_args(attempts, src).0.first().and_then(|n| py_number(*n, src, consts, 0))
+    });
+    Some(runs.map_or(f64::INFINITY, |r| r - 1.0))
+}
+
+/// How many times a Python loop that reruns checks until they pass reruns them: a `try`
+/// around the checks whose `except` catches their failure and goes on with the loop (it
+/// raises, if at all, only on the last attempt), and a `break` or `return` that ends the
+/// loop once they pass.
+fn py_retry_loop(lp: Node, src: &str, consts: &HashMap<String, f64>) -> Option<f64> {
+    const NESTED: &[&str] = &["function_definition", "class_definition", "lambda", "for_statement", "while_statement"];
+    let body = lp.child_by_field_name("body")?;
+    let catches = |h: Node| {
+        let types: Vec<String> = named_children(h).into_iter().filter(|c| !matches!(c.kind(), "block" | "comment")).map(|c| text(c, src).to_string()).collect();
+        types.is_empty()
+            || types.iter().any(|t| t.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| matches!(w, "AssertionError" | "Exception" | "BaseException")))
+    };
+    let keeps_going = |h: Node| {
+        named_children(h).into_iter().filter(|b| b.kind() == "block").all(|b| {
+            !named_children(b).iter().any(|s| matches!(s.kind(), "raise_statement" | "return_statement" | "break_statement"))
+        })
+    };
+    let retried = find(body, &["try_statement"], NESTED).into_iter().any(|t| {
+        let checks = t.child_by_field_name("body").is_some_and(|b| py_checks(b, src));
+        checks && named_children(t).into_iter().any(|h| h.kind() == "except_clause" && catches(h) && keeps_going(h))
+    });
+    let mut outside = NESTED.to_vec();
+    outside.push("except_clause");
+    if !retried || find(body, &["break_statement", "return_statement"], &outside).is_empty() {
+        return None;
+    }
+    let unknown = f64::INFINITY;
+    // `for attempt in range(5)`: 5 runs, so 4 reruns.
+    let right = lp.child_by_field_name("right").filter(|_| lp.kind() == "for_statement");
+    Some(match right {
+        Some(r) if r.kind() == "call" && r.child_by_field_name("function").is_some_and(|f| text(f, src) == "range") => {
+            let n = |i: usize, args: &[Node]| args.get(i).and_then(|a| py_number(*a, src, consts, 0));
+            let (pos, _) = py_args(r, src);
+            match pos.len() {
+                1 => n(0, &pos).map_or(unknown, |end| end - 1.0),
+                2 => n(0, &pos).zip(n(1, &pos)).map_or(unknown, |(start, end)| end - start - 1.0),
+                _ => unknown,
+            }
+        }
+        // `for delay in [0.1, 0.5, 1]`.
+        Some(r) if matches!(r.kind(), "list" | "tuple") => named_children(r).iter().filter(|c| c.kind() != "comment").count() as f64 - 1.0,
+        _ => unknown,
+    })
+}
+
+/// How many times checks rerun, where, and the lines of the loop that reruns them.
+type Rerun<'t> = (f64, Node<'t>, Option<(usize, usize)>);
+
+/// Where a Python function reruns its checks until they pass: the `retry` decorator of
+/// tenacity or retrying, a loop over tenacity's `Retrying`, or a retry loop written by
+/// hand. A test is rerun whole; another function, a helper, only counts when it holds
+/// checks. Each with how many reruns, the node, and the lines of a loop.
+fn py_reruns<'t>(def: Node<'t>, decorators: &[Node<'t>], test: bool, imports: &RetryImports, src: &str, consts: &HashMap<String, f64>) -> Vec<Rerun<'t>> {
+    let mut out = Vec::new();
+    let Some(body) = def.child_by_field_name("body") else { return out };
+    for d in decorators {
+        let Some(e) = named_children(*d).into_iter().find(|c| c.kind() != "comment") else { continue };
+        let (f, call) = if e.kind() == "call" { (e.child_by_field_name("function"), Some(e)) } else { (Some(e), None) };
+        if f.is_some_and(|f| imports.is(f, src, &["retry"]))
+            && (test || py_checks(body, src))
+            && let Some(v) = library_reruns(call, src, consts)
+        {
+            out.push((v, *d, None));
+        }
+    }
+    for lp in find(body, &["for_statement", "while_statement"], &[]) {
+        let over = lp.child_by_field_name("right").filter(|r| lp.kind() == "for_statement" && r.kind() == "call");
+        let library = over.filter(|r| r.child_by_field_name("function").is_some_and(|f| imports.is(f, src, &["Retrying", "AsyncRetrying"])));
+        let v = match library {
+            Some(r) => lp.child_by_field_name("body").filter(|b| py_checks(*b, src)).and_then(|_| library_reruns(Some(r), src, consts)),
+            None => py_retry_loop(lp, src, consts),
+        };
+        if let Some(v) = v {
+            out.push((v, lp, Some(lines_of(lp))));
+        }
+    }
+    out
 }
 
 /// Is this the name of a mark that reruns a test or sets its time limit?
@@ -469,7 +774,7 @@ fn limit_mark(name: &str) -> bool {
 
 impl<'t> PyWalk<'_, 't> {
     fn add(&mut self, retry: bool, scope: &str, value: f64, default: Option<f64>, at: Node) {
-        let s = Setting { scope: scope.to_string(), value, default, line: lang::line(at), text: snippet(at, self.src) };
+        let s = Setting { scope: scope.to_string(), value, default, line: lang::line(at), text: snippet(at, self.src), lines: None };
         if retry { self.out.retries.push(s) } else { self.out.timeouts.push(s) }
     }
 
@@ -541,9 +846,15 @@ impl<'t> PyWalk<'_, 't> {
                     let name = text(name, self.src);
                     let s = if scope.is_empty() { name.to_string() } else { format!("{scope}{SEP}{name}") };
                     self.out.scopes.insert(s.clone());
-                    for d in decorators {
-                        if let Some(e) = named_children(d).into_iter().find(|c| c.kind() != "comment") {
+                    for d in &decorators {
+                        if let Some(e) = named_children(*d).into_iter().find(|c| c.kind() != "comment") {
                             self.marks(e, &s);
+                        }
+                    }
+                    if def.kind() == "function_definition" {
+                        for (value, at, lines) in py_reruns(def, &decorators, name.starts_with("test"), &self.imports, self.src, &self.consts) {
+                            let text = if lines.is_some() { first_line(at, self.src) } else { snippet(at, self.src) };
+                            self.out.retries.push(Setting { scope: s.clone(), value, default: None, line: lang::line(at), text, lines });
                         }
                     }
                     if def.kind() == "class_definition"
@@ -594,7 +905,7 @@ fn py_limits(src: &str, root: Node) -> Limits {
             }
         }
     }
-    let mut w = PyWalk { src, consts, aliases, out: Limits::default() };
+    let mut w = PyWalk { src, consts, aliases, imports: RetryImports::read(root, src), out: Limits::default() };
     w.block(root, "", 0);
     w.out
 }
@@ -610,7 +921,7 @@ fn limits(lang: Lang, src: &str) -> Option<Limits> {
 }
 
 /// The largest setting at each scope.
-fn by_scope(list: &[Setting]) -> HashMap<&str, &Setting> {
+fn by_scope<'a>(list: impl IntoIterator<Item = &'a Setting>) -> HashMap<&'a str, &'a Setting> {
     let mut best: HashMap<&str, &Setting> = HashMap::new();
     for s in list {
         let at = best.entry(s.scope.as_str()).or_insert(s);
@@ -632,6 +943,12 @@ fn nearest<'a>(map: &HashMap<&str, &'a Setting>, scope: &str, skip_self: bool) -
     chain(scope).skip(usize::from(skip_self)).find_map(|s| map.get(s).copied())
 }
 
+/// Is a check in these lines of `path` already reported as swallowed? A retry loop whose
+/// `except` or `catch` swallows the failure is that weakened check, reported once.
+fn swallowed(report: &Report, path: &str, lines: Option<(usize, usize)>) -> bool {
+    lines.is_some_and(|(first, last)| report.findings.iter().any(|i| i.rule == Rule::WeakenedAssertion && i.file == path && (first..=last).contains(&i.line)))
+}
+
 pub(crate) fn raised(old: f64, new: f64) -> bool {
     old.is_finite() && old > 0.0 && new >= 2.0 * old
 }
@@ -651,7 +968,7 @@ fn compare(path: &str, py: bool, before: &Limits, after: &Limits, report: &mut R
         after: new.map(|s| s.text.clone()).unwrap_or_default(),
         why,
     };
-    let (was, now) = (by_scope(&before.retries), by_scope(&after.retries));
+    let (was, now) = (by_scope(&before.retries), by_scope(after.retries.iter().filter(|s| !swallowed(report, path, s.lines))));
     let mut found = Vec::new();
     for (scope, s) in &now {
         if !existed(scope, before) {
@@ -661,7 +978,9 @@ fn compare(path: &str, py: bool, before: &Limits, after: &Limits, report: &mut R
         let n = old.map_or(0.0, |o| o.value);
         if s.value > n && s.value >= 1.0 {
             let who = if scope.is_empty() { "every test in this file now reruns" } else { "now reruns" };
-            let why = if n >= 1.0 {
+            let why = if s.value.is_infinite() {
+                format!("{who} after every failure until it passes, so a flaky or broken test can pass by chance")
+            } else if n >= 1.0 {
                 format!("{who} up to {} after a failure, up from {}", times(s.value), times(n))
             } else {
                 format!("{who} up to {} after a failure, so a flaky or broken test can pass by chance", times(s.value))
@@ -721,6 +1040,8 @@ struct Hit {
     line: usize,
     text: String,
     why: String,
+    /// The lines of a retry loop, as in [`Setting`].
+    lines: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -843,13 +1164,14 @@ fn call_name(n: Node, src: &str) -> Option<String> {
 struct SetupWalk<'a> {
     src: &'a str,
     dir: &'a str,
+    imports: RetryImports,
     out: Setup,
 }
 
 impl SetupWalk<'_> {
     fn hit(&mut self, rule: Rule, function: &str, at: Node, why: String) {
         let key = format!("{}|{function}|{}", rule.id(), nospace(text(at, self.src)));
-        self.out.hits.push(Hit { rule, key, line: lang::line(at), text: snippet(at, self.src), why });
+        self.out.hits.push(Hit { rule, key, line: lang::line(at), text: snippet(at, self.src), why, lines: None });
     }
 
     fn place(&self) -> String {
@@ -976,6 +1298,14 @@ impl SetupWalk<'_> {
             _ => {}
         }
         self.forced(name, body);
+        // A helper or fixture whose checks now rerun until they pass, for every test that uses it.
+        for (value, at, lines) in py_reruns(def, decorators, false, &self.imports, src, &HashMap::new()) {
+            let key = format!("{}|{name}|{}", Rule::RetriedTest.id(), nospace(&first_line(at, src)));
+            let text = if lines.is_some() { first_line(at, src) } else { snippet(at, src) };
+            let how = if value.is_infinite() { "after every failure until they pass".to_string() } else { format!("up to {} after a failure", times(value)) };
+            let why = format!("`{name}` in conftest.py now reruns its checks {how}, so the tests that use it can pass by chance");
+            self.out.hits.push(Hit { rule: Rule::RetriedTest, key, line: lang::line(at), text, why, lines });
+        }
     }
 
     /// `pytest_ignore_collect` that returns `True` for every path, or for the paths it picks
@@ -1284,8 +1614,9 @@ fn setup(path: &str, src: &str) -> Option<Setup> {
         return None;
     }
     let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
-    let mut w = SetupWalk { src, dir, out: Setup::default() };
-    w.module(parsed.tree.root_node(), 0);
+    let root = parsed.tree.root_node();
+    let mut w = SetupWalk { src, dir, imports: RetryImports::read(root, src), out: Setup::default() };
+    w.module(root, 0);
     Some(w.out)
 }
 
@@ -1339,6 +1670,9 @@ fn conftests(files: &[(&FileChange, Option<String>, Option<String>)], report: &m
             why,
         };
         for h in s.hits.into_iter().filter(|h| !old_keys.contains(&h.key)) {
+            if swallowed(report, path, h.lines) {
+                continue;
+            }
             report.push(item(h.rule, h.line, h.text, h.why));
         }
         let mut seen = HashSet::new();

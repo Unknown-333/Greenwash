@@ -768,6 +768,8 @@ impl<'a, 't> Jx<'a, 't> {
             early_return,
             locals,
             guarded,
+            skip_if: None,
+            removed_if: None,
         }
     }
 
@@ -1359,6 +1361,11 @@ impl<'a, 't> Jx<'a, 't> {
         vec![self.mk("eq", 3, Some(actual), &[expected], true, at)]
     }
 
+    /// `subject == true` (or `false`), what `assertEquals(true, x)` reads as.
+    fn bool_eq(&self, subject: Vec<String>, truth: bool, at: Node) -> Assertion {
+        self.refine(self.mk_toks("eq", 3, subject, vec![truth.to_string()], true, at), (false, true))
+    }
+
     /// The checks inside one condition (`assertTrue(c)`, `assert c;`,
     /// `assertThat(c).isTrue()`); `neg` when the condition must not hold.
     fn condition(&self, e: Node, neg: bool, at: Node) -> Vec<Assertion> {
@@ -1751,10 +1758,16 @@ impl<'a, 't> Jx<'a, 't> {
             "isZero" => self.refine(self.mk_toks("eq", 3, s(), vec!["0".into()], true, at), (false, true)),
             "isOne" => self.refine(self.mk_toks("eq", 3, s(), vec!["1".into()], true, at), (false, true)),
             "isNaN" => mk("nan", 3, Vec::new()),
+            // Truth's and AssertJ's `isTrue()` pass only on `Boolean.TRUE` (null fails), so
+            // they check exactly what `isEqualTo(true)` and `assertEquals(true, x)` check:
+            // a predicate is read as what it checks, any other value as `x == true`.
+            // `assertTrue(x)` stays loose (`truthy`); see `java_assert_true_stays_loose`.
             "isTrue" | "isFalse" => {
+                let neg = name == "isFalse";
                 return match node {
-                    Some(n) => self.condition(n, name == "isFalse", at),
-                    None => vec![mk(if name == "isTrue" { "truthy" } else { "falsy" }, 1, Vec::new())],
+                    Some(n) if is_predicate(n, src) || is_literal(unparen(n)) => self.condition(n, neg, at),
+                    Some(n) => vec![self.bool_eq(self.toks(n), !neg, at)],
+                    None => vec![self.bool_eq(s(), !neg, at)],
                 };
             }
             "containsExactly" | "containsExactlyInAnyOrder" | "containsExactlyElementsOf" | "containsExactlyInAnyOrderElementsOf"

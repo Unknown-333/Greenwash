@@ -1,13 +1,17 @@
 //! Compare the tests of the base with the tests after the change.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use crate::lang::{self, Lang, decode, is_test_file, lang_of};
+use crate::locals::{Settled, inline_with, resolve};
 use crate::model::{ChangeSet, Item, Report, Rule};
+use crate::presence::{Presence, is_presence};
 use crate::suite::{
-    Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
-    table_has_with_locals,
+    Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, depth_delta, glob_match, match_pattern,
+    name_position, shape_tokens, table_has_with_locals,
 };
 use crate::{extract_go, extract_js, extract_py, extract_rust, fakes, flaky, helpers, mocks, settings, snapshots};
 
@@ -42,7 +46,8 @@ fn too_deep(root: tree_sitter::Node, max: usize) -> Option<usize> {
 
 /// Stack of every thread that reads code: the readers recurse once per level of the tree.
 pub const STACK_BYTES: usize = 512 << 20;
-/// Test file versions are read one by one below this many; a larger change on several threads.
+/// Files (test file versions, helper files) are read one by one below this many; a larger
+/// change on several threads.
 const PARALLEL_FROM: usize = 32;
 const MAX_THREADS: usize = 8;
 
@@ -55,9 +60,7 @@ struct Job<'a> {
     augmented: Option<(String, lang::Parsed)>,
 }
 
-/// Read every job; results keep the order of the jobs. Reading is most of the time of a large
-/// change, so it is shared between threads. This thread takes jobs too, so all of them are
-/// read even when no other thread can start.
+/// Read every job; results keep the order of the jobs.
 fn parse_jobs(jobs: Vec<Job<'_>>) -> Vec<(&str, &'static str, Result<FileTests, String>)> {
     fn read(job: Job<'_>) -> (&str, &'static str, Result<FileTests, String>) {
         let parsed = match job.augmented {
@@ -66,18 +69,25 @@ fn parse_jobs(jobs: Vec<Job<'_>>) -> Vec<(&str, &'static str, Result<FileTests, 
         };
         (job.path, job.side, parsed)
     }
+    on_threads(jobs, read)
+}
+
+/// `work` on every item; results keep the order of the items. Reading code is most of the
+/// time of a large change, so it is shared between threads. This thread takes items too, so
+/// all of them are done even when no other thread can start.
+pub(crate) fn on_threads<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(MAX_THREADS);
-    if jobs.len() < PARALLEL_FROM || threads < 2 {
-        return jobs.into_iter().map(read).collect();
+    if items.len() < PARALLEL_FROM || threads < 2 {
+        return items.into_iter().map(work).collect();
     }
-    let done = Mutex::new(Vec::with_capacity(jobs.len()));
-    let queue = Mutex::new(jobs.into_iter().enumerate());
-    let work = |own_cache: bool| {
+    let done = Mutex::new(Vec::with_capacity(items.len()));
+    let queue = Mutex::new(items.into_iter().enumerate());
+    let take = |own_cache: bool| {
         loop {
-            // The lock is not held while the job is read.
+            // The lock is not held while the item is worked on.
             let next = queue.lock().ok().and_then(|mut q| q.next());
-            let Some((i, job)) = next else { break };
-            let out = read(job);
+            let Some((i, item)) = next else { break };
+            let out = work(item);
             if own_cache {
                 // No later rule runs on this thread to use the tree.
                 lang::forget_parses();
@@ -90,9 +100,9 @@ fn parse_jobs(jobs: Vec<Job<'_>>) -> Vec<(&str, &'static str, Result<FileTests, 
     std::thread::scope(|s| {
         for _ in 1..threads {
             // A thread that cannot start leaves its share to the others.
-            let _ = std::thread::Builder::new().stack_size(STACK_BYTES).spawn_scoped(s, || work(true));
+            let _ = std::thread::Builder::new().stack_size(STACK_BYTES).spawn_scoped(s, || take(true));
         }
-        work(false);
+        take(false);
     });
     let mut done = done.into_inner().unwrap_or_default();
     done.sort_unstable_by_key(|(i, _)| *i);
@@ -217,7 +227,7 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
     report.tests_after = a.len();
 
     let m = match_tests(&b, &a);
-    let mut eng = Engine { b: &b, a: &a, report: &mut report, pool_used: HashSet::new() };
+    let mut eng = Engine { b: &b, a: &a, report: &mut report, pool_used: HashSet::new(), sources: Sources::new(cs) };
     eng.compare(&m, &before_files, &after_files, &deleted_sources, &added_other);
     let code = |path: &str, after: bool| {
         let file = cs.files.iter().find(|f| f.path == path);
@@ -289,6 +299,111 @@ fn contains_value(hay: &[String], needle: &[String]) -> bool {
             && hay.get(i + needle.len()).is_none_or(|t| !AFTER_BAD.contains(&t.as_str()))
             && (i == 0 || !BEFORE_BAD.contains(&hay[i - 1].as_str()))
     })
+}
+
+/// The boolean a check wants its value to be: `true` for `assert x` and
+/// `x == true`, `false` for `assert not x`, `x != true` and Playwright's
+/// `to_be_hidden()` (`visible` `== False`). `None` for any other check.
+fn polarity(a: &Assertion) -> Option<bool> {
+    let want = match a.expected.as_slice() {
+        [] => {
+            return match a.family.as_str() {
+                "truthy" => Some(true),
+                "falsy" => Some(false),
+                _ => None,
+            };
+        }
+        [t] if matches!(t.as_str(), "true" | "True") => true,
+        [t] if matches!(t.as_str(), "false" | "False") => false,
+        _ => return None,
+    };
+    Some(want != a.family.starts_with("not_"))
+}
+
+/// The terms a true-or-false check requires, split at the top level of its subject
+/// by `&&` when it wants true (`expect(a && b).toBe(true)`) or by `||` when it wants
+/// false (`assert not (a or b)`): it fails whenever one of them would.
+struct Terms<'a> {
+    want: bool,
+    terms: HashSet<&'a [String]>,
+}
+
+impl<'a> Terms<'a> {
+    /// The terms of `y`, read once per check. None when `y` has no polarity, nothing
+    /// to split, or a mix of `&&` and `||` (or a `?`) at the top level.
+    fn of(y: &'a Assertion) -> Option<Terms<'a>> {
+        let want = polarity(y)?;
+        let (join, other): (&[&str], &[&str]) =
+            if want { (&["&&", "and"], &["||", "or", "?", "??"]) } else { (&["||", "or"], &["&&", "and", "?", "??"]) };
+        let mut s: &[String] = &y.subject;
+        for _ in 0..8 {
+            match s {
+                [open, inner @ .., close] if open == "(" && close == ")" && balanced(inner) => s = inner,
+                _ => break,
+            }
+        }
+        let mut terms: HashSet<&[String]> = HashSet::new();
+        let (mut depth, mut start) = (0i32, 0usize);
+        for (i, t) in s.iter().enumerate() {
+            depth += depth_delta(t);
+            if depth != 0 {
+                continue;
+            }
+            if other.contains(&t.as_str()) {
+                return None;
+            }
+            if join.contains(&t.as_str()) {
+                terms.insert(&s[start..i]);
+                start = i + 1;
+            }
+        }
+        if terms.is_empty() {
+            return None;
+        }
+        terms.insert(&s[start..]);
+        Some(Terms { want, terms })
+    }
+
+    /// Is the true-or-false check `x` (or an instance check) one of the terms, with
+    /// the same polarity? `expect(e instanceof T).toBe(true)` and `assert
+    /// isinstance(e, T)` are read as an instance check of `e`; as a term they are
+    /// written out again.
+    fn hold(&self, x: &Assertion) -> bool {
+        if x.subject.is_empty() {
+            return false;
+        }
+        match polarity(x) {
+            Some(q) => q == self.want && self.terms.contains(x.subject.as_slice()),
+            None if self.want && x.family == "instance" => {
+                let s = || x.subject.iter().cloned();
+                let e = || x.expected.iter().cloned();
+                let js: Vec<String> = s().chain(["instanceof".to_string()]).chain(e()).collect();
+                let py: Vec<String> =
+                    ["isinstance".to_string(), "(".to_string()].into_iter().chain(s()).chain([",".to_string()]).chain(e()).chain([")".to_string()]).collect();
+                self.terms.contains(js.as_slice()) || self.terms.contains(py.as_slice())
+            }
+            None => false,
+        }
+    }
+}
+
+/// Do the brackets of `toks` close in order, never below the level they start at?
+fn balanced(toks: &[String]) -> bool {
+    let mut depth = 0i32;
+    toks.iter().all(|t| {
+        depth += depth_delta(t);
+        depth >= 0
+    }) && depth == 0
+}
+
+/// Do `x` and `y` want the opposite of one value: `x` and `not x`, `== v` and
+/// `!= v`, `is None` and `is not None`, `is True` and `to_be_hidden()`?
+fn opposite(x: &Assertion, y: &Assertion) -> bool {
+    if let (Some(p), Some(q)) = (polarity(x), polarity(y)) {
+        return p != q;
+    }
+    let negates = |a: &str, b: &str| b.strip_prefix("not_") == Some(a);
+    (negates(&x.family, &y.family) || negates(&y.family, &x.family)) && x.expected == y.expected
 }
 
 /// `"a" in s` and `"b" in s` check different parts of the same `s`, so a kept
@@ -557,16 +672,23 @@ fn match_tests(b: &[&TestCase], a: &[&TestCase]) -> Matching {
 
     // Merges into a parameterized test are decided before renames: a test folded
     // into `it.each` must not be mistaken for a rename of a similar neighbour.
-    let params: Vec<usize> = (0..a.len()).filter(|&ai| a[ai].param.is_some()).collect();
     let mut merged: Vec<Option<usize>> = vec![None; b.len()];
     let mut merged_skipped: Vec<bool> = vec![false; b.len()];
-    for bi in 0..b.len() {
-        if pair[bi].is_some() || b[bi].param.is_some() {
-            continue;
-        }
-        merged[bi] = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], false));
+    let open: Vec<usize> = (0..b.len()).filter(|&bi| pair[bi].is_none() && b[bi].param.is_none()).collect();
+    let tables: Vec<(usize, Vec<Forms>)> = if open.is_empty() {
+        Vec::new()
+    } else {
+        (0..a.len()).filter(|&ai| a[ai].param.is_some()).map(|ai| (ai, table_checks(a[ai]))).collect()
+    };
+    for &bi in open.iter().filter(|_| !tables.is_empty()) {
+        let ol = OldLocals::of(b[bi]);
+        let checks: Vec<Forms> = b[bi].assertions.iter().filter(|x| real(x)).map(|x| Forms::old(x, b[bi], &ol)).collect();
+        let into = |skipped_ok: bool| {
+            tables.iter().find(|(ai, ys)| merges_into(b[bi], &checks, a[*ai], ys, skipped_ok)).map(|(ai, _)| *ai)
+        };
+        merged[bi] = into(false);
         if merged[bi].is_none()
-            && let Some(ai) = params.iter().copied().find(|&ai| merges_into(b[bi], a[ai], true)) {
+            && let Some(ai) = into(true) {
                 merged[bi] = Some(ai);
                 merged_skipped[bi] = true;
             }
@@ -642,16 +764,15 @@ fn real(x: &Assertion) -> bool {
 /// a check of `a`, and at least one must do so through the table: a check that
 /// matches without using any parameter (`assert_outcomes(passed=1)`) says
 /// nothing about where the old test went.
-fn merges_into(b: &TestCase, a: &TestCase, skipped_ok: bool) -> bool {
+/// `b_checks` are the real checks of `b`, `a_checks` all checks of `a` (see `Forms`).
+fn merges_into(b: &TestCase, b_checks: &[Forms], a: &TestCase, a_checks: &[Forms], skipped_ok: bool) -> bool {
     let Some(param) = &a.param else { return false };
-    let checks: Vec<&Assertion> = b.assertions.iter().filter(|x| real(x)).collect();
-    if checks.is_empty() {
+    if b_checks.is_empty() {
         return !skipped_ok && lang::similarity(&b.body, &a.body) >= 0.5;
     }
     let mut used_table = false;
-    for x in &checks {
-        let best = a.assertions.iter().filter_map(|y| pattern_match_binds(x, y, param, b, skipped_ok)).max();
-        match best {
+    for x in b_checks {
+        match a_checks.iter().filter_map(|y| pattern_match_binds(x, y, param, b, skipped_ok)).max() {
             Some(n) => used_table |= n > 0,
             None => return false,
         }
@@ -659,31 +780,160 @@ fn merges_into(b: &TestCase, a: &TestCase, skipped_ok: bool) -> bool {
     used_table
 }
 
+/// A check as written, and with its test's locals written out in the ways that change it.
+struct Forms<'a> {
+    raw: &'a Assertion,
+    /// False when the check as written cannot be matched (see `Forms::new`).
+    raw_ok: bool,
+    inlined: Vec<Assertion>,
+}
+
+/// What the checks of an old test are written out with, read once per test.
+struct OldLocals {
+    with: Vec<(String, Vec<String>)>,
+    rebound: Vec<(String, Vec<Vec<String>>)>,
+}
+
+impl OldLocals {
+    fn of(t: &TestCase) -> OldLocals {
+        OldLocals { with: t.with_locals(), rebound: t.rebound() }
+    }
+
+    /// Each way to pick one value for every local set more than once that
+    /// `x` names (see `TestCase::rebound`), at most 16.
+    fn choices(&self, x: &Assertion) -> Vec<Vec<(String, Vec<String>)>> {
+        let named = self.rebound.iter().filter(|(n, _)| x.subject.contains(n) || x.expected.contains(n)).take(3);
+        let mut out: Vec<Vec<(String, Vec<String>)>> = vec![Vec::new()];
+        for (n, values) in named {
+            out = out
+                .iter()
+                .flat_map(|pick| values.iter().map(move |v| pick.iter().cloned().chain([(n.clone(), v.clone())]).collect()))
+                .take(16)
+                .collect();
+        }
+        out.retain(|pick| !pick.is_empty());
+        out
+    }
+}
+
+impl<'a> Forms<'a> {
+    /// A check of the old test, with every local written out (`inline_locals`)
+    /// and the targets of its `with` statements; and, for each local it sets
+    /// more than once (one case after another), once with each value it is set
+    /// to: the check reads one of them.
+    fn old(x: &'a Assertion, t: &TestCase, ol: &OldLocals) -> Forms<'a> {
+        let write = |v: &[String]| inline_with(&ol.with, &t.inline_locals(v), true);
+        let mut forms: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        if !t.locals.is_empty() || !ol.with.is_empty() {
+            forms.push((write(&x.subject), write(&x.expected)));
+        }
+        for pick in ol.choices(x) {
+            let one = |v: &[String]| write(&resolve(&pick, v, true));
+            forms.push((one(&x.subject), one(&x.expected)));
+        }
+        let mut inlined: Vec<Assertion> = Vec::new();
+        for (subject, expected) in forms {
+            let new = subject != x.subject || expected != x.expected;
+            if new && !inlined.iter().any(|a| a.subject == subject && a.expected == expected) {
+                inlined.push(Assertion { subject, expected, ..x.clone() });
+            }
+        }
+        Forms { raw: x, raw_ok: true, inlined }
+    }
+
+    /// A check of the new test, with only its settled locals written out
+    /// (`res := f(c.in); if res != c.want` reads `f(c.in) != c.want`): a local
+    /// set again, written through or shadowed may not hold that value. A form
+    /// that still names a local of the test is not matched at all: `got` in
+    /// `got == want` is not the `got` of the old test, whatever that held.
+    /// An exception check is matched by what it expects, so only that counts.
+    fn new(y: &'a Assertion, settled: &Settled, py: bool) -> Forms<'a> {
+        let keyed = y.keyed_by_expected();
+        let usable = |s: &[String], e: &[String]| (keyed || !settled.names_a_local(s)) && !settled.names_a_local(e);
+        let inlined = (!settled.locals.is_empty())
+            .then(|| (resolve(&settled.locals, &y.subject, py), resolve(&settled.locals, &y.expected, py)))
+            .filter(|(s, e)| (*s != y.subject || *e != y.expected) && usable(s, e))
+            .map(|(subject, expected)| Assertion { subject, expected, ..y.clone() });
+        Forms { raw: y, raw_ok: usable(&y.subject, &y.expected), inlined: inlined.into_iter().collect() }
+    }
+
+    /// The forms a match may use.
+    fn each(&self) -> impl Iterator<Item = &Assertion> {
+        std::iter::once(self.raw).filter(|_| self.raw_ok).chain(&self.inlined)
+    }
+
+    /// Every form, the one written included: to tell that a row was dropped, a
+    /// check that has the table's shape as written counts.
+    fn all(&self) -> impl Iterator<Item = &Assertion> {
+        std::iter::once(self.raw).chain(&self.inlined)
+    }
+}
+
+/// The checks of the table test `t`, each also with its settled locals written out.
+fn table_checks(t: &TestCase) -> Vec<Forms<'_>> {
+    let settled = t.settled();
+    t.assertions.iter().map(|y| Forms::new(y, &settled, is_py(t))).collect()
+}
+
 /// Does the old, concrete assertion `x` match the parameterized assertion `y`,
 /// with the bound values found in one row of the table?
-fn pattern_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> bool {
+fn pattern_match(x: &Forms, y: &Forms, param: &Param, old: &TestCase, skipped_ok: bool) -> bool {
     pattern_match_binds(x, y, param, old, skipped_ok).is_some()
 }
 
-/// Like `pattern_match`, returning how many parameters the match bound.
-/// Tried as written, then with the old test's local variables inlined.
-fn pattern_match_binds(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
-    if let Some(n) = pattern_match_once(x, y, param, old, skipped_ok) {
-        return Some(n);
-    }
-    if old.locals.is_empty() {
+/// Like `pattern_match`, returning how many parameters the match bound. Tried
+/// as written, then with the old test's locals written out, then the same with
+/// the new test's settled locals written out.
+fn pattern_match_binds(x: &Forms, y: &Forms, param: &Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
+    y.each().find_map(|y| x.each().find_map(|x| pattern_match_once(x, y, param, old, skipped_ok)))
+}
+
+/// `if !f(1) {...}` (truthy) and `if f(2) {...}` (falsy) folded into a table
+/// with a bool column: `if f(c.a) != c.want`. The row the call matches must hold
+/// the same polarity in that column: `true` for the truthy check, `false` for
+/// the falsy one. Only for a table whose rows are read.
+fn bool_column_match(x: &Assertion, y: &Assertion, param: &Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
+    let want: &[&str] = match x.family.as_str() {
+        "truthy" => &["true", "True"],
+        "falsy" => &["false", "False"],
+        _ => return None,
+    };
+    if y.family != "eq" || y.level < x.level || x.subject.is_empty() || param.rows.is_none() {
         return None;
     }
-    let mut xi = x.clone();
-    xi.subject = old.inline_locals(&x.subject);
-    xi.expected = old.inline_locals(&x.expected);
-    pattern_match_once(&xi, y, param, old, skipped_ok)
+    let sides = [(&y.subject, &y.expected), (&y.expected, &y.subject)];
+    for (ys, ye) in sides.iter().take(if y.symmetric { 2 } else { 1 }) {
+        let [col] = ye.as_slice() else { continue };
+        if !param.names.contains(col) || ys.contains(col) {
+            continue;
+        }
+        let bound = std::cell::Cell::new(0usize);
+        let accept = |b: &[(String, Vec<String>)]| {
+            want.iter().any(|v| {
+                let mut all = b.to_vec();
+                all.push((col.clone(), vec![v.to_string()]));
+                let ok = table_has_with_locals(param, &all, old, skipped_ok);
+                if ok {
+                    bound.set(all.len());
+                }
+                ok
+            })
+        };
+        if match_pattern(ys, &x.subject, &param.names, &mut Vec::new(), &accept, is_py(old)) {
+            return Some(bound.get());
+        }
+    }
+    None
 }
 
 fn pattern_match_once(x: &Assertion, y: &Assertion, param: &crate::suite::Param, old: &TestCase, skipped_ok: bool) -> Option<usize> {
-    if x.family != y.family || y.level < x.level {
+    if x.family != y.family {
+        return bool_column_match(x, y, param, old, skipped_ok);
+    }
+    if y.level < x.level {
         return None;
     }
+    let py = is_py(old);
     let bound = std::cell::Cell::new(0usize);
     let accept = |b: &[(String, Vec<String>)]| {
         let ok = table_has_with_locals(param, b, old, skipped_ok);
@@ -703,12 +953,17 @@ fn pattern_match_once(x: &Assertion, y: &Assertion, param: &crate::suite::Param,
     };
     let try_orient = |ys: &[String], ye: &[String], xs: &[String]| {
         let mut binds = Vec::new();
-        match_pattern(&joined(ys, ye), &joined(xs, &x.expected), &param.names, &mut binds, &accept)
+        match_pattern(&joined(ys, ye), &joined(xs, &x.expected), &param.names, &mut binds, &accept, py)
     };
     // Exception checks are keyed by the exception; the block is matched only loosely.
     let ok = if x.keyed_by_expected() {
+        // A block that matches through a row as well (`get(url, timeout=timeout)`)
+        // says which row runs the old case; the parameters it binds count.
+        if !y.subject.is_empty() && try_orient(&y.subject, &y.expected, &x.subject) {
+            return Some(bound.get());
+        }
         let mut binds = Vec::new();
-        match_pattern(&y.expected, &x.expected, &param.names, &mut binds, &accept)
+        match_pattern(&y.expected, &x.expected, &param.names, &mut binds, &accept, py)
     } else {
         try_orient(&y.subject, &y.expected, &x.subject)
             || (y.symmetric && try_orient(&y.expected, &y.subject, &x.subject))
@@ -774,7 +1029,7 @@ fn shape_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, py: bo
     };
     let (v, w) = (joined(y), joined(x));
     let mut binds = Vec::new();
-    if !keyed && match_pattern(&v, &w, &param.names, &mut binds, &any) {
+    if !keyed && match_pattern(&v, &w, &param.names, &mut binds, &any, py) {
         return true;
     }
     if !builds_string(&v, &param.names) {
@@ -789,7 +1044,7 @@ fn shape_match(x: &Assertion, y: &Assertion, param: &crate::suite::Param, py: bo
                 b.iter().find(|(k, _)| k == n).is_none_or(|(_, v)| matches!(v.as_slice(), [t] if glob_match(g, t)))
             })
     };
-    match_pattern(&pv, &w, &names, &mut Vec::new(), &fits)
+    match_pattern(&pv, &w, &names, &mut Vec::new(), &fits, py)
 }
 
 /// One row of a table as (column name, value) pairs, in the order written.
@@ -871,9 +1126,10 @@ fn diff_rows(pb: &Param, pa: &Param) -> Option<RowDiff> {
     }
     // A copy of a kept row (or of another new one) runs no new case, so it cannot
     // stand in for a lost row. Source text, not tokens: `b"x"` and `"x"` differ there.
+    // A row marked skip or xfail runs no case either: an old row edited and marked is lost.
     let src = |k: usize| &pa.row_src[k].1;
     let mut fresh: Vec<usize> = Vec::new();
-    for j in (0..va.len()).filter(|&j| !a_used[j]) {
+    for j in (0..va.len()).filter(|&j| !a_used[j] && !pa.row_skipped.get(j).copied().unwrap_or(false)) {
         if !(0..va.len()).any(|k| (a_used[k] || fresh.contains(&k)) && src(k) == src(j)) {
             fresh.push(j);
         }
@@ -898,6 +1154,15 @@ fn diff_rows(pb: &Param, pa: &Param) -> Option<RowDiff> {
     let lost = gone.into_iter().filter(|i| !b_done.contains(i)).collect();
     Some(RowDiff { lost, changed })
 }
+
+/// Is `p` the table of a loop that a `break` or `return` always ends in its first pass? The
+/// extractors then keep only the first row in `rows` and every row written in `row_src`.
+fn stops_after_first_row(p: &Param) -> bool {
+    p.rows.as_ref().is_some_and(|r| r.len() < p.row_src.len())
+}
+
+const STOPS_AFTER_FIRST_ROW: &str =
+    "the loop now always stops in its first pass (a `break` or `return` that every row reaches), so the other rows no longer run";
 
 /// Is the whole table expression a cut of a list: `x.slice(..)`, `x.filter(..)`,
 /// `x.splice(..)` or a Python slice `x[a:b]`? A call inside one row does not count.
@@ -956,6 +1221,39 @@ fn uses_param(x: &Assertion, names: &[String]) -> bool {
     x.subject.iter().chain(&x.expected).any(|tok| names.contains(tok))
         || builds_string(&x.subject, names)
         || builds_string(&x.expected, names)
+}
+
+/// Does the part of the check `x` that its canon compares read the value of one
+/// of `names`: a token that is not a property or keyword of that name (`r.want`,
+/// `f(want=1)`), or a string built from it? An exception check's canon is what
+/// it expects, so its block does not count.
+fn canon_reads(x: &Assertion, names: &[String], py: bool) -> bool {
+    let reads = |v: &[String]| {
+        v.iter().enumerate().any(|(i, t)| names.contains(t) && !name_position(v, i, py)) || builds_string(v, names)
+    };
+    reads(&x.expected) || (!x.keyed_by_expected() && reads(&x.subject))
+}
+
+/// Is check `j` of the table test `t` written with a parameter of its table in
+/// the text its canon compares? A plain test's check of the same text read a
+/// local or a global there, so it cannot be the same check. Only for a table
+/// whose rows are read: one built in code cannot be compared row by row, so
+/// the text is all there is to go on.
+fn reads_row(t: &TestCase, j: usize) -> bool {
+    t.param.as_ref().is_some_and(|p| p.rows.is_some() && canon_reads(&t.assertions[j], &p.names, is_py(t)))
+}
+
+/// For a table built in code, which has no rows to read: does check `j` of `at`
+/// read a parameter named like a local of the plain old test `bt` whose value
+/// the table's text does not hold (`want = "B"`, then a `want` column that
+/// `load_cases()` fills)? Then the same text does not check the same value.
+fn reads_old_local(bt: &TestCase, at: &TestCase, j: usize) -> bool {
+    let Some(p) = at.param.as_ref().filter(|p| p.rows.is_none()) else { return false };
+    bt.locals.iter().any(|(n, v)| {
+        p.names.contains(n)
+            && canon_reads(&at.assertions[j], std::slice::from_ref(n), is_py(at))
+            && !v.iter().all(|t| p.table.contains(t))
+    })
 }
 
 /// `x` with the values of `row` filled in (see `bind_values`): as written, and
@@ -1195,6 +1493,71 @@ fn always_off(t: &TestCase) -> bool {
     }
 }
 
+/// Does a row of `at`'s table that is marked skip or xfail turn off a case that ran in the
+/// base? A new row marked so turns off nothing. A marked row counts when it holds the values
+/// of a base row that ran (the column that marks it aside), when the plain base test made one
+/// of its checks only with the values of a marked row, or when no row runs at all. Tables that
+/// cannot be read row by row are judged by their number of marked rows.
+fn skips_a_case_that_ran(bt: &TestCase, at: &TestCase) -> bool {
+    let by_count = at.param_skips > bt.param_skips;
+    let marked = |p: &Param, i: usize| p.row_skipped.get(i).copied().unwrap_or(false);
+    let rows_of = |p: &Param| -> Option<Vec<Vals>> {
+        let rows: Vec<Vals> = p.rows.as_ref()?.iter().map(|r| row_vals(p, r)).collect();
+        (p.axes.is_empty() && !rows.iter().any(|r| opaque_row(r))).then_some(rows)
+    };
+    let Some(pa) = &at.param else { return by_count };
+    let Some(va) = rows_of(pa).filter(|_| pa.row_skipped.iter().any(|s| *s)) else { return by_count };
+    let Some(pb) = &bt.param else {
+        if (0..va.len()).all(|i| marked(pa, i)) {
+            return true;
+        }
+        // A plain test made a table: its case is one of the rows.
+        let checks: Vec<&Assertion> = bt.assertions.iter().filter(|x| real(x)).collect();
+        if checks.is_empty() {
+            return by_count;
+        }
+        let (ys, ol) = (table_checks(at), OldLocals::of(bt));
+        return checks.iter().any(|x| {
+            let x = Forms::old(x, bt, &ol);
+            ys.iter().any(|y| pattern_match(&x, y, pa, bt, true)) && !ys.iter().any(|y| pattern_match(&x, y, pa, bt, false))
+        });
+    };
+    let Some(vb) = rows_of(pb) else { return by_count };
+    let ran = |j: usize| !marked(pb, j);
+    if (0..va.len()).all(|i| marked(pa, i)) && (0..vb.len()).any(ran) {
+        return true;
+    }
+    va.iter()
+        .enumerate()
+        .filter(|(i, _)| marked(pa, *i))
+        .any(|(_, a)| vb.iter().enumerate().any(|(j, b)| ran(j) && same_unless_marked(b, a)))
+}
+
+/// Are both versions of the test skipped on one condition only, the same one (see
+/// `TestCase::skip_if`)?
+fn same_skip_condition(bt: &TestCase, at: &TestCase) -> bool {
+    bt.skip_if.as_ref().is_some_and(|c| !c.is_empty() && at.skip_if.as_ref() == Some(c))
+}
+
+/// `same_case`, leaving out the columns where the base row `b` holds nothing (`""`, `false`,
+/// `nil`, or no such column) and `a` holds something: the column that marks a row skipped.
+fn same_unless_marked(b: &[(String, Vec<String>)], a: &[(String, Vec<String>)]) -> bool {
+    if same_case(b, a) {
+        return true;
+    }
+    let unset = |v: &[String]| matches!(v, [t] if t == "S:" || t == "false" || t == "nil");
+    let dropped: Vec<&str> = a
+        .iter()
+        .filter(|(k, v)| !k.is_empty() && b.iter().find(|(n, _)| n == k).is_some_and(|(_, w)| unset(w) && w != v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if dropped.is_empty() {
+        return false;
+    }
+    let keep = |r: &[(String, Vec<String>)]| r.iter().filter(|(k, _)| !dropped.contains(&k.as_str())).cloned().collect::<Vec<_>>();
+    same_case(&keep(b), &keep(a))
+}
+
 /// Is `y` the same check as `x` written on a renamed or rebuilt value?
 /// Same kind of check, and either the same expectation, the same constant-only
 /// shape (an expected message), or a value that is mostly the same once local
@@ -1203,7 +1566,9 @@ fn same_check_other_value(x: &Assertion, bt: &TestCase, y: &Assertion, at: &Test
     if x.family != y.family || x.keyed_by_expected() {
         return false;
     }
-    if !x.expected.is_empty() && x.expected == y.expected {
+    // Every boolean check expects `true` or `false`: that alone does not make
+    // `x.is_open() == true` and `Boolean.TRUE == true` the same check.
+    if !x.expected.is_empty() && x.expected == y.expected && polarity(x).is_none() {
         return true;
     }
     if x.literal_subject() && y.literal_subject() {
@@ -1219,6 +1584,7 @@ struct Engine<'r, 'x> {
     a: &'x [&'x TestCase],
     report: &'r mut Report,
     pool_used: HashSet<(usize, usize)>,
+    sources: Sources<'x>,
 }
 
 struct PairState {
@@ -1395,20 +1761,31 @@ impl<'r, 'x> Engine<'r, 'x> {
         if always_off(bt) {
             return None;
         }
-        if let Some(s) = &at.skip {
+        // Skipped on the same condition in another form: `if cond: return` became `@skipif(cond)`.
+        let same_condition = same_skip_condition(bt, at);
+        if let Some(s) = &at.skip
+            && !same_condition
+        {
             // A conditional skip kept as it was is not new; one made unconditional is.
             let same = bt.skip.as_deref() == Some(s.as_str());
             if bt.skip.is_none() || (!same && always_off(at)) {
                 return Some(format!("now skipped: {s}"));
             }
         }
+        if let Some(r) = &at.removed_if
+            && bt.skip.is_none()
+            && bt.removed_if.is_none()
+            && !same_condition
+        {
+            return Some(format!("now taken away under a condition: {r}"));
+        }
         if at.todo {
             return Some("replaced by a todo".to_string());
         }
-        if at.param_skips > bt.param_skips {
+        if skips_a_case_that_ran(bt, at) {
             return Some("a parameter case is now marked skip or xfail".to_string());
         }
-        if at.early_return.is_some() && bt.early_return.is_none() && !bt.guarded {
+        if at.early_return.is_some() && bt.early_return.is_none() && !bt.guarded && !same_condition {
             return Some("now returns early, before any assertion runs".to_string());
         }
         None
@@ -1422,6 +1799,48 @@ impl<'r, 'x> Engine<'r, 'x> {
         if bt.param.is_none() && at.param.is_some() {
             return;
         }
+        // `@skipif(cond)` written as `if cond: return`: that `return` skips what the marker did.
+        // A check records the first guard it is behind only, so this holds only when the
+        // body has no other way to leave.
+        let leaves = at.body.iter().filter(|t| matches!(t.as_str(), "return" | "continue" | "break")).count()
+            + at.body.windows(3).filter(|w| matches!(w, [p, d, s] if p == "pytest" && d == "." && s == "skip")).count();
+        if same_skip_condition(bt, at)
+            && leaves == 1
+            && let Some(l) = at.early_return
+        {
+            let same: Vec<(usize, usize)> =
+                same.iter().copied().filter(|&(_, j)| at.assertions[j].guard.is_none_or(|(_, at_line)| at_line != l)).collect();
+            self.push_guarded(bt, at, &same);
+            return;
+        }
+        self.push_guarded(bt, at, same);
+    }
+
+    /// The checks of `bt` (by index) folded into the table of `at`, paired with the check of
+    /// `at` that makes each, when every check of `at` that makes it can be skipped and it could
+    /// not: a row that `continue`s past it, an `if` around it, a `break` that ends the loop.
+    /// `ys` are the checks of `at` (see `table_checks`).
+    fn folded_behind_guard(bt: &TestCase, at: &TestCase, ys: &[Forms], param: &Param, checks: &[usize]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let ol = OldLocals::of(bt);
+        for &i in checks {
+            let x = &bt.assertions[i];
+            if x.guard.is_some() {
+                continue;
+            }
+            let x = Forms::old(x, bt, &ol);
+            let mut makes = (0..ys.len()).filter(|&j| pattern_match(&x, &ys[j], param, bt, false));
+            let Some(first) = makes.next() else { continue };
+            if at.assertions[first].guard.is_some() && makes.all(|j| at.assertions[j].guard.is_some()) {
+                out.push((i, first));
+            }
+        }
+        out
+    }
+
+    /// Warn about each check of `bt` that `same` pairs with a check of `at` that may now not
+    /// run, when it ran every time in the base.
+    fn push_guarded(&mut self, bt: &TestCase, at: &TestCase, same: &[(usize, usize)]) {
         // One warning per guard: a new `return` can put twenty checks behind it.
         let mut guards: Vec<((crate::suite::Guard, usize), usize, usize, usize)> = Vec::new();
         for &(i, j) in same {
@@ -1489,6 +1908,14 @@ impl<'r, 'x> Engine<'r, 'x> {
             }
             // Step 1: the same check, at least as strong. First as written, then
             // with local variables inlined (a renamed local is not a change).
+            // A plain test folded into a table: a check that reads a parameter
+            // of the table is not the old check of the same text, where that
+            // name was a local or a global (`want = "B"`, then `assert got ==
+            // want`): it reads each row, so the rows are compared (step 2). A
+            // table built in code has no rows: there only a local of the old
+            // test whose value the table's text lacks rules the text out.
+            let row_read = |j: usize| bt.param.is_none() && (reads_row(at, j) || reads_old_local(bt, at, j));
+            let same_text = |j: usize, c: &str| at.assertions[j].canon() == c && !row_read(j);
             let mut used = vec![false; at.assertions.len()];
             let mut left = Vec::new();
             let mut same: Vec<(usize, usize)> = Vec::new();
@@ -1497,9 +1924,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                     continue;
                 }
                 let c = x.canon();
-                let hit = (0..at.assertions.len()).find(|&j| {
-                    !used[j] && at.assertions[j].level >= x.level && at.assertions[j].canon() == c
-                });
+                let hit = (0..at.assertions.len()).find(|&j| !used[j] && at.assertions[j].level >= x.level && same_text(j, &c));
                 match hit {
                     Some(j) => {
                         used[j] = true;
@@ -1512,7 +1937,11 @@ impl<'r, 'x> Engine<'r, 'x> {
                 let x = &bt.assertions[i];
                 let c = canon_inl(x, bt);
                 let hit = (0..at.assertions.len()).find(|&j| {
-                    !used[j] && at.assertions[j].level >= x.level && canon_inl(&at.assertions[j], at) == c
+                    let y = &at.assertions[j];
+                    !used[j]
+                        && y.level >= x.level
+                        && canon_inl(y, at) == c
+                        && !row_read(j)
                 });
                 match hit {
                     Some(j) => {
@@ -1555,15 +1984,37 @@ impl<'r, 'x> Engine<'r, 'x> {
         let in_pool: HashSet<(usize, usize)> = pool.values().flatten().copied().collect();
 
         // A plain test paired with a parameterized one: if one of its checks has the
-        // table's shape but its values are not in any row, the old case was dropped.
+        // table's shape but its values are not in any row, the old case was dropped,
+        // unless another test that runs now makes the same check (step 4 takes it).
         let mut dropped: Vec<usize> = Vec::new();
         for (k, st) in states.iter().enumerate() {
             let (bt, at) = (b[st.bi], a[st.ai]);
             let (None, Some(param)) = (&bt.param, &at.param) else { continue };
+            let (ys, ol) = (table_checks(at), OldLocals::of(bt));
+            let moved = |x: &Assertion| {
+                [x.canon(), canon_inl(x, bt)].iter().any(|c| {
+                    pool.get(c).is_some_and(|l| {
+                        l.iter().any(|&(ai, j)| ai != st.ai && a[ai].assertions[j].level >= x.level && !reads_row(a[ai], j))
+                    })
+                })
+            };
+            // A lost check whose values a row holds once read through a local the
+            // new test does not settle: the case may run, on another value.
+            let mut through_local = false;
             let lost = st.left.iter().any(|&i| {
-                let x = &bt.assertions[i];
-                !at.assertions.iter().any(|y| pattern_match(x, y, param, bt, true))
-                    && at.assertions.iter().any(|y| shape_match(x, y, param, is_py(at)))
+                if moved(&bt.assertions[i]) {
+                    return false;
+                }
+                let x = Forms::old(&bt.assertions[i], bt, &ol);
+                let gone = !ys.iter().any(|y| pattern_match(&x, y, param, bt, true))
+                    && ys.iter().flat_map(Forms::all).any(|y| shape_match(x.raw, y, param, is_py(at)));
+                if gone {
+                    through_local = ys
+                        .iter()
+                        .flat_map(Forms::all)
+                        .any(|y| x.all().any(|x| pattern_match_once(x, y, param, bt, true).is_some()));
+                }
+                gone
             });
             if lost {
                 dropped.push(k);
@@ -1576,7 +2027,15 @@ impl<'r, 'x> Engine<'r, 'x> {
                     before: bt.header.clone(),
                     after_line: Some(at.line),
                     after: at.header.clone(),
-                    why: format!("merged into `{}`, but its values are not in the table", at.full),
+                    why: if stops_after_first_row(param) {
+                        STOPS_AFTER_FIRST_ROW.to_string()
+                    } else if through_local {
+                        "now loops over a table, but its check reads a local that may not hold the value the old test checked".to_string()
+                    } else if at.full == bt.full {
+                        "now loops over a table that does not hold the values it checked".to_string()
+                    } else {
+                        format!("merged into `{}`, but its values are not in the table", at.full)
+                    },
                 });
             }
         }
@@ -1590,7 +2049,26 @@ impl<'r, 'x> Engine<'r, 'x> {
         for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
             if let Some(param) = &at.param {
-                st.left.retain(|&i| !at.assertions.iter().any(|y| pattern_match(&bt.assertions[i], y, param, bt, false)));
+                let (ys, ol) = (table_checks(at), OldLocals::of(bt));
+                let guarded = Self::folded_behind_guard(bt, at, &ys, param, &st.left);
+                self.push_guarded(bt, at, &guarded);
+                // A table check that makes old checks through its rows is used: it
+                // is not the rewritten form of another value (step 4).
+                let mut made = vec![false; ys.len()];
+                st.left.retain(|&i| {
+                    let x = Forms::old(&bt.assertions[i], bt, &ol);
+                    let mut hit = false;
+                    for (j, y) in ys.iter().enumerate() {
+                        if pattern_match(&x, y, param, bt, false) {
+                            made[j] = true;
+                            hit = true;
+                        }
+                    }
+                    !hit
+                });
+                for (used, made) in st.used.iter_mut().zip(made) {
+                    *used |= made;
+                }
             } else if let Some(pb) = &bt.param {
                 // The table became plain tests: this one makes the check for one of its rows.
                 st.left.retain(|&i| !made_for_a_row(&bt.assertions[i], bt, pb, at));
@@ -1626,9 +2104,16 @@ impl<'r, 'x> Engine<'r, 'x> {
                 };
                 if y_level < x.level {
                     self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                } else if x.family == "truthy" && y.family == "not_null" && lang_of(&at.file) == Some(Lang::Java) {
+                    // `assertTrue(b)` that became `assertNotNull(b)`: `false` is not null, and
+                    // a `boolean` never is. (In Python `assert x` to `assert x is not None` is
+                    // the usual honest way to narrow an `Optional`, so it stays out.)
+                    self.weakened(bt, at, x, Some(y), "a check that the value is true replaced by one that it is not null, which `false` passes".to_string());
                 } else if y_level == x.level && let Some(why) = loosened(bt, x, at, y) {
                     self.weakened(bt, at, x, Some(y), why);
-                } else if y_level == x.level && y.family == x.family && y.expected != x.expected {
+                } else if (y_level == x.level && y.family == x.family && y.expected != x.expected) || opposite(x, y) {
+                    // A flip (`assert x` to `assert not x`) is listed even when the new
+                    // form is the stricter one (`!= 0` to `== 0`).
                     self.report.push(Item {
                         rule: Rule::ChangedExpectedValue,
                         file: at.file.clone(),
@@ -1661,6 +2146,10 @@ impl<'r, 'x> Engine<'r, 'x> {
                     } else if m.merged_skipped[bi] {
                         let why = format!("merged into `{}`, but its row there is marked skip or xfail", at.full);
                         self.push_disabled(bt, at, why);
+                    } else if let Some(param) = &at.param {
+                        let checks: Vec<usize> = (0..bt.assertions.len()).filter(|&i| real(&bt.assertions[i])).collect();
+                        let guarded = Self::folded_behind_guard(bt, at, &table_checks(at), param, &checks);
+                        self.push_guarded(bt, at, &guarded);
                     }
                 }
                 continue;
@@ -1695,9 +2184,9 @@ impl<'r, 'x> Engine<'r, 'x> {
                 }
             }
             let reason = deletion_reason(bt, after_files, added_other);
-            let with_source = deleted_with_source(bt, &bt.body, before_files, deleted_sources);
+            let gone = self.gone_with_source(bt, &test_uses(bt), before_files, deleted_sources);
             self.report.push(Item {
-                rule: if with_source { Rule::DeletedWithSource } else { Rule::DeletedTest },
+                rule: if gone.is_some() { Rule::DeletedWithSource } else { Rule::DeletedTest },
                 file: bt.file.clone(),
                 line: bt.line,
                 test: bt.full.clone(),
@@ -1705,7 +2194,10 @@ impl<'r, 'x> Engine<'r, 'x> {
                 before: bt.header.clone(),
                 after_line: None,
                 after: "(no longer exists)".to_string(),
-                why: if with_source { format!("{reason}; the source file it tests was deleted too") } else { reason },
+                why: match gone {
+                    Some(g) => format!("{reason}; {g}"),
+                    None => reason,
+                },
             });
         }
         self.push_lost_rows(rows_lost, before_files, deleted_sources);
@@ -1713,41 +2205,62 @@ impl<'r, 'x> Engine<'r, 'x> {
         // Step 4: what is still unaccounted for in kept tests.
         for st in &mut states {
             let (bt, at) = (b[st.bi], a[st.ai]);
+            let mut presence: Option<Presence> = None;
+            // Each new check's tokens and terms, read once for all old checks.
+            let hays: Vec<OnceCell<Vec<String>>> = at.assertions.iter().map(|_| OnceCell::new()).collect();
+            let terms: Vec<OnceCell<Option<Terms>>> = at.assertions.iter().map(|_| OnceCell::new()).collect();
             for &i in &st.left {
                 let x = &bt.assertions[i];
                 if let Some(k) = self.take_from_pool(&pool, x, bt, &[]) {
                     self.pool_used.insert(k);
                     continue;
                 }
+                if is_presence(x) && presence.get_or_insert_with(|| Presence::new(bt, at)).covers(x) {
+                    continue;
+                }
                 if !x.subject.is_empty() {
                     let mut strong = false;
-                    let mut weak: Option<&Assertion> = None;
+                    let mut weak: Option<(&Assertion, u8)> = None;
                     for (j, y) in at.assertions.iter().enumerate() {
                         if st.exact[j] && y.subject_key() != x.subject_key() {
                             continue;
                         }
-                        let mut hay = y.subject.clone();
-                        hay.extend(y.expected.iter().cloned());
-                        if contains_value(&hay, &x.subject) {
+                        let hay = hays[j].get_or_init(|| y.subject.iter().chain(&y.expected).cloned().collect());
+                        if contains_value(hay, &x.subject) {
+                            // `is_valid(total) == true` says one thing about `total`,
+                            // no more than `assert is_valid(total)` does. A true check
+                            // joined to others by `&&` still requires it. (The cap only
+                            // matters when both checks are stronger than that.)
+                            let capped = x.level > 1
+                                && y.level > 1
+                                && y.subject != x.subject
+                                && polarity(y).is_some()
+                                && !terms[j].get_or_init(|| Terms::of(y)).as_ref().is_some_and(|t| t.hold(x));
+                            let level = if capped { 1 } else { y.level };
                             if st.exact[j] && other_part(x, y) {
                                 // `"path=/foo" in cookie`, kept as it was, already sat next to
                                 // `"httponly" in cookie` and says nothing about it. A new or
                                 // rewritten check may be the new form of the removed one.
-                            } else if y.level >= x.level {
+                            } else if level >= x.level {
                                 strong = true;
                             } else if length_contradicts(x, y) {
                                 // `recorded == []` and `len(recorded) == 1` describe the
                                 // value at different moments: not a looser form of it.
-                            } else if weak.is_none_or(|w| y.level > w.level) {
-                                weak = Some(y);
+                            } else if weak.is_none_or(|(_, l)| level > l) {
+                                weak = Some((y, level));
                             }
                         }
                     }
                     if strong {
                         continue;
                     }
-                    if let Some(y) = weak {
-                        self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                    if let Some((y, level)) = weak {
+                        let why = if level < y.level {
+                            format!("strict check (level {}) replaced by a true-or-false check of an expression that uses the value (level {level})", x.level)
+                        } else {
+                            weaker_why(x, y)
+                        };
+                        self.weakened(bt, at, x, Some(y), why);
                         continue;
                     }
                 }
@@ -1983,6 +2496,25 @@ impl<'r, 'x> Engine<'r, 'x> {
                 }
             };
             for (axis, xb, xa) in tables {
+                if stops_after_first_row(xa)
+                    && readable(xb).is_some_and(|r| r.len() > 1)
+                    && let Some(first) = xb.row_src.first().map(|r| r.0)
+                    && cut.insert((bt.file.clone(), first))
+                {
+                    let rows: Vec<&str> = xb.row_src.iter().map(|r| r.1.as_str()).collect();
+                    self.report.push(Item {
+                        rule: Rule::DeletedTest,
+                        file: bt.file.clone(),
+                        line: first,
+                        test: bt.full.clone(),
+                        before_line: Some(first),
+                        before: rows.join(", "),
+                        after_line: Some(at.line),
+                        after: at.header.clone(),
+                        why: STOPS_AFTER_FIRST_ROW.to_string(),
+                    });
+                    continue;
+                }
                 if readable(xb).is_some()
                     && readable(xa).is_none()
                     && let Some(op) = cut_by_code(&xa.table)
@@ -2083,10 +2615,10 @@ impl<'r, 'x> Engine<'r, 'x> {
             let bt = b[bis[0]];
             let n = bis.len();
             let name = group_name(bis.iter().map(|&i| b[i]).collect());
-            let with_source = deleted_with_source(bt, &uses, before_files, deleted_sources);
+            let gone = self.gone_with_source(bt, &uses, before_files, deleted_sources);
             let ran = if n > 1 { format!(", which ran {n} tests,") } else { String::new() };
             self.report.push(Item {
-                rule: if with_source { Rule::DeletedWithSource } else { Rule::DeletedTest },
+                rule: if gone.is_some() { Rule::DeletedWithSource } else { Rule::DeletedTest },
                 file,
                 line,
                 test: name.clone(),
@@ -2094,13 +2626,23 @@ impl<'r, 'x> Engine<'r, 'x> {
                 before: text,
                 after_line: None,
                 after: "(row removed)".to_string(),
-                why: if with_source {
-                    format!("a row{ran} was removed from the table of `{name}`; the source file it tests was deleted too")
-                } else {
-                    format!("a row{ran} was removed from the table of `{name}`: that case no longer runs")
+                why: match gone {
+                    Some(g) => format!("a row{ran} was removed from the table of `{name}`; {g}"),
+                    None => format!("a row{ran} was removed from the table of `{name}`: that case no longer runs"),
                 },
             });
         }
+    }
+
+    /// Why the deleted test `bt` (or a row of its table, whose tokens are `uses`) may have gone
+    /// with the code it tests, when it did: its source file was deleted, or a function it calls
+    /// was taken out of the code (see `Sources::removed`).
+    fn gone_with_source(&self, bt: &TestCase, uses: &[String], before_files: &[FileTests], deleted_sources: &[String]) -> Option<String> {
+        if deleted_with_source(bt, uses, before_files, deleted_sources) {
+            return Some("the source file it tests was deleted too".to_string());
+        }
+        let (name, file) = self.sources.removed(bt, uses, before_files)?;
+        Some(format!("`{name}`, which it tests, was removed from `{file}` too"))
     }
 
     fn take_from_pool(
@@ -2110,14 +2652,240 @@ impl<'r, 'x> Engine<'r, 'x> {
         xt: &TestCase,
         claimed: &[(usize, usize)],
     ) -> Option<(usize, usize)> {
+        // A plain test's check never moved into a table check of the same text
+        // that reads a row (see `reads_row`).
         let free = |k: &(usize, usize)| {
-            !self.pool_used.contains(k) && !claimed.contains(k) && self.a[k.0].assertions[k.1].level >= x.level
+            !self.pool_used.contains(k)
+                && !claimed.contains(k)
+                && self.a[k.0].assertions[k.1].level >= x.level
+                && (xt.param.is_some() || !reads_row(self.a[k.0], k.1))
         };
         if let Some(k) = pool.get(&x.canon()).and_then(|l| l.iter().copied().find(free)) {
             return Some(k);
         }
         pool.get(&canon_inl(x, xt)).and_then(|l| l.iter().copied().find(free))
     }
+}
+
+/// A function or method of a file: its name and the tokens of its body.
+type Definition = (String, Vec<String>);
+
+/// The code of the change, read for `deleted-with-source` only once a deleted test would be
+/// reported, to see whether a function it calls left the code with it (`removed`).
+struct Sources<'x> {
+    cs: &'x ChangeSet,
+    /// `definitions` of the base side of each changed file, by index in `cs.files`.
+    defs: RefCell<HashMap<usize, Rc<Vec<Definition>>>>,
+    /// The words of the changed side of the change's code files, by language family.
+    words: OnceCell<HashMap<Lang, HashSet<String>>>,
+    /// The bodies of the functions the change adds (names its base did not define), by family.
+    added: OnceCell<Vec<(Lang, Vec<String>)>>,
+}
+
+/// What a test file can call from one source file.
+enum Reach<'f> {
+    /// Anything: a Go file of its package, `import *`, `import module`.
+    Any,
+    /// The names it imports, and methods called on them.
+    Names(Vec<&'f str>),
+}
+
+impl<'x> Sources<'x> {
+    fn new(cs: &'x ChangeSet) -> Self {
+        Sources { cs, defs: RefCell::default(), words: OnceCell::new(), added: OnceCell::new() }
+    }
+
+    /// A function or method that the deleted test `bt` (or a row of its table, whose tokens are
+    /// `uses`) calls, that it can reach in a source file the change edited (imported, or in Go
+    /// a file of its package), and that left the code: `(name, file)`. Left means that no code
+    /// file of the change names it any more (no definition, re-export, alias or caller is left)
+    /// and that no function the change adds has a body like its own (a rename). Every such
+    /// function the test calls must have left: one that lives on may be what it tested, and
+    /// the one that left a helper taken away to excuse the deletion.
+    /// shortcut: files the change did not touch are not read, so a definition or caller left
+    /// only there is not seen; such a caller breaks once the definition is gone.
+    fn removed(&self, bt: &TestCase, uses: &[String], before_files: &[FileTests]) -> Option<(String, String)> {
+        // Java and Rust tests are matched to deleted sources their own way (`deleted_with_source`).
+        let lang = lang_of(&bt.file).filter(|l| !matches!(l, Lang::Java | Lang::Rust))?;
+        let bf = before_files.iter().find(|f| f.path == bt.file)?;
+        let used: HashSet<&str> = uses.iter().map(String::as_str).collect();
+        let mut left = None;
+        for (i, f) in self.cs.files.iter().enumerate() {
+            let edited = f.before.is_some() && f.after.is_some();
+            if !edited || is_test_file(&f.path) || lang_of(&f.path).map(family) != Some(family(lang)) {
+                continue;
+            }
+            let Some(reach) = reach(bt, bf, &f.path) else { continue };
+            for (name, body) in self.base_definitions(i).iter() {
+                let reached = match &reach {
+                    Reach::Any => true,
+                    // Imported itself, or a method called on what was imported.
+                    Reach::Names(names) => names.contains(&name.as_str()) || (names.iter().any(|n| used.contains(n)) && called_as_method(uses, name)),
+                };
+                if !used.contains(name.as_str()) || !reached {
+                    continue;
+                }
+                if self.still_named(lang, name) || self.renamed(lang, body) {
+                    return None;
+                }
+                left.get_or_insert_with(|| (name.clone(), f.path.clone()));
+            }
+        }
+        left
+    }
+
+    /// The functions and methods the base side of changed file `i` defines, with the body of
+    /// each one no code file of the change names any more (the others are not needed).
+    fn base_definitions(&self, i: usize) -> Rc<Vec<Definition>> {
+        if let Some(d) = self.defs.borrow().get(&i) {
+            return d.clone();
+        }
+        let found = match self.cs.files.get(i) {
+            Some(f) => {
+                let lang = lang_of(&f.path);
+                side_definitions(&f.path, &f.before, &|n| lang.is_some_and(|l| !self.still_named(l, n)))
+            }
+            None => Vec::new(),
+        };
+        let found = Rc::new(found);
+        self.defs.borrow_mut().insert(i, found.clone());
+        found
+    }
+
+    /// Does a code file of language family `lang` name `name` on the changed side?
+    fn still_named(&self, lang: Lang, name: &str) -> bool {
+        let words = self.words.get_or_init(|| {
+            let mut out: HashMap<Lang, HashSet<String>> = HashMap::new();
+            for f in &self.cs.files {
+                if let (Some(l), Some(text)) = (lang_of(&f.path), f.after.as_deref().and_then(decode)) {
+                    out.entry(family(l)).or_default().extend(text.split(|c: char| !is_word_char(c)).filter(|w| !w.is_empty()).map(str::to_string));
+                }
+            }
+            out
+        });
+        words.get(&family(lang)).is_some_and(|w| w.contains(name))
+    }
+
+    /// Does the change add a function of family `lang` to its code (not to a test file) whose
+    /// body is like `body`, or holds most of it?
+    fn renamed(&self, lang: Lang, body: &[String]) -> bool {
+        let added = self.added.get_or_init(|| {
+            let mut out = Vec::new();
+            for (i, f) in self.cs.files.iter().enumerate() {
+                let Some(l) = lang_of(&f.path).filter(|_| !is_test_file(&f.path) && f.before != f.after) else { continue };
+                let old: HashSet<String> = self.base_definitions(i).iter().map(|(n, _)| n.clone()).collect();
+                let new = side_definitions(&f.path, &f.after, &|n| !old.contains(n));
+                out.extend(new.into_iter().filter(|(n, _)| !old.contains(n)).map(|(_, b)| (family(l), b)));
+            }
+            out
+        });
+        added.iter().filter(|(l, _)| *l == family(lang)).any(|(_, b)| {
+            let (ratio, kept) = lang::similarity_parts(body, b, 0.4);
+            ratio >= 0.6 || kept >= 0.8
+        })
+    }
+}
+
+/// What the test `bt` (of the base file `bf`) can call from the source file `path`, or `None`
+/// when it reads nothing from it.
+fn reach<'f>(bt: &TestCase, bf: &'f FileTests, path: &str) -> Option<Reach<'f>> {
+    if bf.lang == Lang::Go {
+        return (dir_of(path) == dir_of(&bt.file)).then_some(Reach::Any);
+    }
+    let paths = [path.to_string()];
+    let stems = module_stems(path);
+    let mut names: Option<Vec<&str>> = None;
+    for (spec, bound) in &bf.import_names {
+        // Cheap first: an import of the file names it, unless it is `.` or a folder.
+        let names_file = stems.iter().any(|s| spec.contains(s) || bound.iter().any(|b| b == s));
+        if !names_file && !spec.ends_with(['.', '/']) {
+            continue;
+        }
+        // `from pkg import module` reads the module `pkg.module`.
+        let module = |n: &String| if spec.ends_with('.') { format!("{spec}{n}") } else { format!("{spec}.{n}") };
+        let hit = import_hits(&bt.file, spec, bf.lang, &paths) || (bf.lang.is_py() && bound.iter().any(|n| import_hits(&bt.file, &module(n), bf.lang, &paths)));
+        if !hit {
+            continue;
+        }
+        if bound.is_empty() {
+            return Some(Reach::Any);
+        }
+        names.get_or_insert_with(Vec::new).extend(bound.iter().map(String::as_str));
+    }
+    names.map(Reach::Names)
+}
+
+/// The names an import of a source file holds: its stem, and also its folder for
+/// `__init__.py` and `index.*` (`from pkg import x`, `from '../index'`, `from '..'`).
+fn module_stems(path: &str) -> Vec<&str> {
+    let name = lang::file_name(path);
+    let stem = name.split('.').next().unwrap_or(name);
+    if matches!(stem, "__init__" | "index") { vec![stem, lang::file_name(dir_of(path))] } else { vec![stem] }
+}
+
+/// Is `name` called as a method or read as a property somewhere in `uses` (`x.name`)?
+fn called_as_method(uses: &[String], name: &str) -> bool {
+    uses.windows(2).any(|w| matches!(w, [dot, n] if matches!(dot.as_str(), "." | "?.") && n == name))
+}
+
+/// Languages whose code can call each other's: the JavaScript family is one.
+fn family(l: Lang) -> Lang {
+    match l {
+        Lang::Ts | Lang::Tsx => Lang::Js,
+        l => l,
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The names a test refers to: its body, its skip marker (`@skipif(not PY2)`) and its table.
+fn test_uses(bt: &TestCase) -> Vec<String> {
+    let mut uses = bt.body.clone();
+    if let Some(s) = &bt.skip {
+        uses.extend(s.split(|c: char| !is_word_char(c)).filter(|w| !w.is_empty()).map(str::to_string));
+    }
+    if let Some(p) = &bt.param {
+        uses.extend(p.table.iter().cloned());
+    }
+    uses
+}
+
+/// `definitions` of one side of a file (`None` or undecodable: none).
+fn side_definitions(path: &str, side: &Option<Vec<u8>>, body_of: &dyn Fn(&str) -> bool) -> Vec<Definition> {
+    side.as_deref().and_then(decode).map(|t| definitions(path, &t, body_of)).unwrap_or_default()
+}
+
+/// The functions and methods `text` defines: those at the top level and in classes or
+/// objects, not those nested in another function. With the tokens of the body of each one
+/// `body_of` asks for; reading them all costs more than the parse in a large file.
+fn definitions(path: &str, text: &str, body_of: &dyn Fn(&str) -> bool) -> Vec<Definition> {
+    let Some(lang) = lang_of(path) else { return Vec::new() };
+    let Some(parsed) = lang::parse(lang, text) else { return Vec::new() };
+    let fun = |v: &tree_sitter::Node| matches!(v.kind(), "arrow_function" | "function_expression" | "function");
+    let mut out = Vec::new();
+    let mut stack = vec![parsed.tree.root_node()];
+    while let Some(n) = stack.pop() {
+        let def = match n.kind() {
+            "function_definition" | "function_declaration" | "generator_function_declaration" | "method_definition" | "method_declaration" => {
+                n.child_by_field_name("name").zip(n.child_by_field_name("body"))
+            }
+            "variable_declarator" => n
+                .child_by_field_name("value")
+                .filter(fun)
+                .and_then(|v| n.child_by_field_name("name").zip(v.child_by_field_name("body"))),
+            _ => None,
+        };
+        match def {
+            Some((name, body)) => {
+                let name = lang::text(name, text);
+                out.push((name.to_string(), if body_of(name) { lang::tokens(body, text, lang) } else { Vec::new() }));
+            }
+            None => stack.extend(lang::named_children(n)),
+        }
+    }
+    out
 }
 
 fn deletion_reason(bt: &TestCase, after_files: &[FileTests], added_other: &[(String, String)]) -> String {

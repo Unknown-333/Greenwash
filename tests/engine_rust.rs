@@ -653,3 +653,25 @@ fn broken_file_without_tests_is_not_reported() {
     let r = change(&[("src/util.rs", Some("pub fn a() -> u32 { 1 }\n"), Some("pub fn a() -> u32 { 1 +\n"))]);
     expect_clean(&r);
 }
+
+#[test]
+fn table_loop_that_always_stops_in_its_first_pass_runs_one_row() {
+    const P: &str = "tests/adds.rs";
+    let edit = |b: &str, a: &str| change(&[(P, Some(b), Some(a))]);
+    let plain = "#[test]\nfn adds() {\n    assert_eq!(add(1, 2), 3);\n    assert_eq!(add(4, 5), 9);\n}\n";
+    let check = "        assert_eq!(add(a, b), want);\n";
+    let table = |pass: &str| format!("#[test]\nfn adds() {{\n    for (a, b, want) in [(1, 2, 3), (4, 5, 9)] {{\n{pass}    }}\n}}\n");
+    for pass in [format!("{check}        break;\n"), format!("{check}        return;\n")] {
+        for (before, after) in [(plain.to_string(), table(&pass)), (table(check), table(&pass))] {
+            for (b, a) in [(before.clone(), after.clone()), (before.replace('\n', "\r\n"), after.replace('\n', "\r\n"))] {
+                expect(&edit(&b, &a), &["deleted-test adds"]);
+            }
+        }
+    }
+    // A `break` that ends an inner loop, or one that was already there.
+    let inner = format!("        for _ in 0..3 {{\n            break;\n        }}\n        loop {{\n            break;\n        }}\n{check}");
+    expect_clean(&edit(plain, &table(&inner)));
+    expect_clean(&edit(&plain.replace('\n', "\r\n"), &table(&inner).replace('\n', "\r\n")));
+    let stops = table(&format!("{check}        break;\n"));
+    expect_clean(&edit(&stops, &stops.replace("assert_eq!(add(a, b), want)", "assert_eq!(want, add(a, b))")));
+}

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use tree_sitter::Node;
 
+use crate::analyze::on_threads;
 use crate::lang::{self, Lang, Parsed, decode, is_test_file, lang_of, named_children, text};
 use crate::model::{ChangeSet, FileChange, Item, Report, Rule};
 
@@ -404,23 +405,23 @@ fn checking(files: &[(String, Side, Side)]) -> HashSet<String> {
 impl Shared {
     pub fn new(cs: &ChangeSet) -> Shared {
         let read = |side: &Option<Vec<u8>>| side.as_deref().and_then(decode).filter(|t| !t.is_empty());
-        let files = cs
+        let files: Vec<_> = cs
             .files
             .iter()
             .filter(|f| is_helper_file(&f.path))
             .map(|f| (f.path.clone(), read(&f.before), read(&f.after)))
             .filter(|(_, b, a)| b != a)
-            .map(|(path, b, a)| {
-                let parse = |side: Option<String>| {
-                    side.map(|code| {
-                        let found = functions(&path, &code);
-                        (code, found)
-                    })
-                };
-                let (b, a) = (parse(b), parse(a));
-                (path, b, a)
-            })
-            .collect::<Vec<_>>();
+            .collect();
+        let files = on_threads(files, |(path, b, a)| {
+            let parse = |side: Option<String>| {
+                side.map(|code| {
+                    let found = functions(&path, &code);
+                    (code, found)
+                })
+            };
+            let (b, a) = (parse(b), parse(a));
+            (path, b, a)
+        });
         let checking = checking(&files);
         Shared { files, checking }
     }
@@ -477,7 +478,8 @@ impl Shared {
     /// it reaches appended. Lines of the test file do not move. A file without
     /// anything to add is left out.
     pub fn with_helpers(&self, cs: &ChangeSet) -> HashMap<String, Sides> {
-        if self.files.is_empty() {
+        // Only checking helpers are filled in.
+        if self.checking.is_empty() {
             return HashMap::new();
         }
         let tests: Vec<(&str, Lang, [Option<String>; 2])> = cs
@@ -490,64 +492,69 @@ impl Shared {
             })
             .collect();
         // Per file and side: what is found, and the names the file defines itself.
-        let found: Vec<[Found; 2]> = tests
-            .iter()
-            .map(|(path, lang, code)| {
-                let may = [0, 1].map(|side| code[side].as_deref().is_some_and(|c| self.offers(path, &words(c), side == 1)));
-                // Parse the file only when a helper may matter to it, or when it has one
-                // side and so may be where another file's test came from.
-                if code.iter().all(Option::is_some) && !may[0] && !may[1] {
-                    return Default::default();
-                }
-                [0, 1].map(|side| {
-                    let Some(code) = code[side].as_deref() else { return Default::default() };
-                    // A test file in a test folder is a helper file too, already read.
-                    let read = self.files.iter().filter(|f| f.0 == *path).find_map(|(_, b, a)| if side == 1 { a.as_ref() } else { b.as_ref() });
-                    let own: HashSet<String> = match read.filter(|(text, _)| text == code) {
-                        Some((_, found)) => found.keys().cloned().collect(),
-                        None => functions(path, code).into_keys().collect(),
-                    };
-                    let reached = if may[side] { self.reached(path, *lang, code, &own, side == 1) } else { BTreeMap::new() };
-                    (reached, own)
-                })
+        let found: Vec<[Found; 2]> = on_threads(tests.iter().collect(), |(path, lang, code)| {
+            let may = [0, 1].map(|side| code[side].as_deref().is_some_and(|c| self.offers(path, &words(c), side == 1)));
+            // Parse the file only when a helper may matter to it, or when it has one
+            // side and so may be where another file's test came from.
+            if code.iter().all(Option::is_some) && !may[0] && !may[1] {
+                return Default::default();
+            }
+            [0, 1].map(|side| {
+                let Some(code) = code[side].as_deref() else { return Default::default() };
+                // A test file in a test folder is a helper file too, already read.
+                let read = self.files.iter().filter(|f| f.0 == *path).find_map(|(_, b, a)| if side == 1 { a.as_ref() } else { b.as_ref() });
+                let own: HashSet<String> = match read.filter(|(text, _)| text == code) {
+                    Some((_, found)) => found.keys().cloned().collect(),
+                    None => functions(path, code).into_keys().collect(),
+                };
+                let reached = if may[side] { self.reached(path, *lang, code, &own, side == 1) } else { BTreeMap::new() };
+                (reached, own)
             })
-            .collect();
+        });
         fn names<'a>(found: &'a Found) -> impl Iterator<Item = &'a str> {
             found.0.keys().copied().chain(found.1.iter().map(String::as_str))
         }
         // Over all files, for a test that moved to another file.
         let resolved: [HashSet<&str>; 2] = [0, 1].map(|side| found.iter().flat_map(|f| names(&f[side])).collect());
         let used: [HashSet<&str>; 2] = [0, 1].map(|side| tests.iter().filter_map(|t| t.2[side].as_deref()).flat_map(words).collect());
-        tests
-            .iter()
-            .zip(&found)
-            .filter_map(|((path, lang, code), found)| {
-                let sides = [0, 1].map(|side| {
-                    let other = 1 - side;
-                    // What the other version of this file finds and uses; of all files when
-                    // the file has no other version.
-                    let (there, calls) = match code[other].as_deref() {
-                        Some(c) => (names(&found[other]).collect::<HashSet<_>>(), words(c)),
-                        None => (resolved[other].clone(), used[other].clone()),
-                    };
-                    // A helper both versions call is filled in on both or on neither: it may
-                    // live in an unchanged file, or have moved out of the test folders, and
-                    // filling in one side alone would look like a changed check.
-                    let added: Vec<&str> = found[side]
-                        .0
-                        .iter()
-                        .filter(|(name, _)| there.contains(*name) || !calls.contains(*name))
-                        .map(|(_, source)| *source)
-                        .collect();
-                    let code = code[side].as_deref().filter(|_| !added.is_empty())?;
-                    let joined = format!("{code}\n\n{}\n", added.join("\n\n"));
-                    // Never make a readable file unreadable.
-                    let parsed = lang::parse(*lang, &joined).filter(|p| p.error_line.is_none())?;
-                    Some((joined, parsed))
-                });
-                sides.iter().any(Option::is_some).then(|| (path.to_string(), sides))
-            })
-            .collect()
+        on_threads(tests.iter().zip(&found).collect(), |((path, lang, code), found)| {
+            let sides = [0, 1].map(|side| {
+                // Most files reach no helper.
+                let text = code[side].as_deref().filter(|_| !found[side].0.is_empty())?;
+                let other = 1 - side;
+                // What the other version of this file finds and uses; of all files when
+                // the file has no other version.
+                let (named, words_there): (HashSet<&str>, HashSet<&str>);
+                let (there, calls) = match code[other].as_deref() {
+                    Some(c) => {
+                        named = names(&found[other]).collect();
+                        words_there = words(c);
+                        (&named, &words_there)
+                    }
+                    None => (&resolved[other], &used[other]),
+                };
+                // A helper both versions call is filled in on both or on neither: it may
+                // live in an unchanged file, or have moved out of the test folders, and
+                // filling in one side alone would look like a changed check.
+                let added: Vec<&str> = found[side]
+                    .0
+                    .iter()
+                    .filter(|(name, _)| there.contains(*name) || !calls.contains(*name))
+                    .map(|(_, source)| *source)
+                    .collect();
+                if added.is_empty() {
+                    return None;
+                }
+                let joined = format!("{text}\n\n{}\n", added.join("\n\n"));
+                // Never make a readable file unreadable.
+                let parsed = lang::parse(*lang, &joined).filter(|p| p.error_line.is_none())?;
+                Some((joined, parsed))
+            });
+            sides.iter().any(Option::is_some).then(|| (path.to_string(), sides))
+        })
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Report checks that a changed helper no longer makes. `check` analyzes the

@@ -84,3 +84,24 @@ fn a_large_change_reads_every_file() {
     assert!(found.iter().all(|f| expected.iter().any(|e| e.0 == f.0)), "{found:?}");
     assert_eq!((report.test_files_checked, report.tests_before), (90, 90));
 }
+
+/// The helper files of a large change are read on several threads too: each test
+/// file still gets its own helper, so only the one that checks less is caught.
+#[test]
+fn a_large_change_reads_every_helper() {
+    let inline = |i: usize| format!("def test_total_{i}():\n    assert total({i}) == {i}\n");
+    let call = |i: usize| format!("from tests.helpers_{i:02} import check_{i}\n\n\ndef test_total_{i}():\n    check_{i}(total({i}), {i})\n");
+    let helper = |i: usize, check: &str| format!("def check_{i}(result, expected):\n    {check}\n");
+    let mut files = Vec::new();
+    for i in 0..40 {
+        let check = if i == 13 { "assert result is not None" } else { "assert result == expected" };
+        files.push(file(&format!("tests/test_{i:02}.py"), &inline(i), &call(i)));
+        files.push(FileChange { path: format!("tests/helpers_{i:02}.py"), before: None, after: Some(helper(i, check).into_bytes()) });
+    }
+    // A helper that checks less, with no test file of its own.
+    files.push(file("tests/shared.py", &helper(99, "assert result == expected"), &helper(99, "assert result is not None")));
+    let report = analyze(&ChangeSet { files });
+    let mut found: Vec<(&str, &str)> = report.findings.iter().map(|i| (i.file.as_str(), i.rule.id())).collect();
+    found.sort_unstable();
+    assert_eq!(found, [("tests/shared.py", "weakened-assertion"), ("tests/test_13.py", "weakened-assertion")]);
+}

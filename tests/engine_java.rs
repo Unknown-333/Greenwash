@@ -429,7 +429,9 @@ fn assertj_truth_hamcrest_and_mockito_levels() {
     );
     let want: Vec<(String, u8)> = [
         ("eq", 3), ("items", 3), ("null", 3), ("contains", 2), ("length", 2), ("gt", 2), ("instance", 2), ("match", 2),
-        ("not_null", 1), ("truthy", 1), ("not_empty", 1), ("not_eq", 1), ("raises", 2), ("raises_detail", 3), ("eq", 3),
+        // `isTrue()` passes only on `Boolean.TRUE` (Truth and AssertJ alike): exactly
+        // `assertEquals(true, x)`, so it reads as that, `eq` at level 3.
+        ("not_null", 1), ("eq", 3), ("not_empty", 1), ("not_eq", 1), ("raises", 2), ("raises_detail", 3), ("eq", 3),
         ("contains", 2), ("not_null", 1), ("not_eq", 1), ("called_with", 3), ("called_with", 2), ("called_with", 1),
         ("expect", 0),
     ]

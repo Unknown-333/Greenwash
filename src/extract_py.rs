@@ -26,6 +26,13 @@ struct Py<'a, 't> {
     /// For each test body (by node id), read once: per name, how often it is followed by
     /// `(` and how often it occurs. A test with thousands of local functions asked for each.
     body_names: std::cell::RefCell<HashMap<usize, NameCounts>>,
+    /// The source without spaces (see `squeeze`), read once, and for each module-level name
+    /// a loop ran over, whether it is a list no code changes: a file of thousands of tests
+    /// looping over one list asked for it in each test.
+    flat: std::cell::OnceCell<String>,
+    module_fixed: std::cell::RefCell<HashMap<String, bool>>,
+    /// The names module-level imports bind from pytest (see `pytest_names`).
+    from_pytest: HashSet<String>,
 }
 
 /// Per name: how often it is followed by `(`, and how often it occurs.
@@ -40,8 +47,18 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
     out.error_line = error_line;
     collect_comments(root, src, &mut out.comments);
 
-    let mut py = Py { src, path, helpers: HashMap::new(), assigns: HashMap::new(), body_names: Default::default() };
+    let mut py = Py {
+        src,
+        path,
+        helpers: HashMap::new(),
+        assigns: HashMap::new(),
+        body_names: Default::default(),
+        flat: Default::default(),
+        module_fixed: Default::default(),
+        from_pytest: HashSet::new(),
+    };
     let top = named_children(root);
+    py.from_pytest = pytest_names(&top, src);
     let mut module_skip: Option<String> = None;
     let mut unittest_bases: HashSet<String> = HashSet::new();
 
@@ -101,6 +118,7 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
     }
 
     let live = last_definitions(&top, src);
+    let removals = py.removals(&top);
     for (i, st) in top.iter().enumerate() {
         if !live[i] {
             continue;
@@ -110,7 +128,8 @@ pub fn extract(path: &str, src: &str, root: Node, error_line: Option<usize>) -> 
             "function_definition" => {
                 let name = field_text(def, "name", src);
                 if name.starts_with("test") {
-                    let t = py.test(def, &decorators, &[], module_skip.clone(), &HashMap::new());
+                    let mut t = py.test(def, &decorators, &[], module_skip.clone(), &HashMap::new());
+                    apply_removals(&mut t, i, &removals);
                     out.tests.push(t);
                 } else if name.to_ascii_lowercase().contains("test") {
                     out.uncollected.push(py.uncollected(def, &name));
@@ -181,8 +200,20 @@ fn collect_imports(node: Node, src: &str, out: &mut Vec<String>, names: &mut Vec
     names.push((module, bound));
 }
 
+/// The names module-level imports bind from pytest or its parts: `pytest` (`import pytest`),
+/// `raises` (`from pytest import raises`), `Skipped` (`from _pytest.outcomes import Skipped`).
+fn pytest_names(top: &[Node], src: &str) -> HashSet<String> {
+    let (mut modules, mut names) = (Vec::new(), Vec::new());
+    for st in top.iter().filter(|s| matches!(s.kind(), "import_statement" | "import_from_statement")) {
+        collect_imports(*st, src, &mut modules, &mut names);
+    }
+    let pytest = |m: &str| matches!(m.split('.').next(), Some("pytest" | "_pytest"));
+    names.into_iter().filter(|(m, _)| pytest(m)).flat_map(|(_, bound)| bound).collect()
+}
+
 /// For each statement of one scope: is it not shadowed by a later `def` or
-/// `class` of the same name? Python keeps only the last definition.
+/// `class` of the same name? Python keeps only the last definition. A later
+/// `name = None` or `del name` in the same scope takes it away too.
 fn last_definitions(stmts: &[Node], src: &str) -> Vec<bool> {
     let name_of = |st: &Node| {
         let (def, _) = unwrap_decorated(*st);
@@ -193,8 +224,60 @@ fn last_definitions(stmts: &[Node], src: &str) -> Vec<bool> {
         if let Some(n) = name_of(st) {
             last.insert(n, i);
         }
+        for n in taken_away(*st, src) {
+            last.insert(n.to_string(), usize::MAX);
+        }
     }
     stmts.iter().enumerate().map(|(i, st)| name_of(st).is_none_or(|n| last.get(&n) == Some(&i))).collect()
+}
+
+/// The names a statement takes away: `name = None` or `del name, other`.
+fn taken_away<'s>(st: Node, src: &'s str) -> Vec<&'s str> {
+    match st.kind() {
+        "delete_statement" => {
+            let target = named_children(st).into_iter().next();
+            let names = match target {
+                Some(t) if t.kind() == "expression_list" => named_children(t),
+                Some(t) => vec![t],
+                None => Vec::new(),
+            };
+            names.into_iter().filter(|n| n.kind() == "identifier").map(|n| text(n, src)).collect()
+        }
+        "expression_statement" => named_children(st)
+            .into_iter()
+            .filter(|a| a.kind() == "assignment")
+            .filter_map(|a| {
+                let (l, r) = (a.child_by_field_name("left")?, a.child_by_field_name("right")?);
+                (l.kind() == "identifier" && r.kind() == "none").then(|| text(l, src))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A statement of a module or class body that takes a test away under a condition:
+/// `test_x = None` or `del test_x` inside an `if` or a `try`.
+struct Removal {
+    /// The index of the `if` or `try` in its body: it only takes away a `def` above it.
+    at: usize,
+    /// Its first line, as written.
+    text: String,
+    /// The condition it runs on (see `Py::skip_when`) when that is the `if` condition alone:
+    /// an `if` with no `elif` or `else` that holds the statement directly.
+    cond: Option<Vec<String>>,
+}
+
+/// Apply the conditional removals of `t`, the test defined at index `i` of its body: it is
+/// then removed under a condition (`TestCase::removed_if`), and when that is its only
+/// condition, it is skipped on it (`TestCase::skip_if`).
+fn apply_removals(t: &mut TestCase, i: usize, removals: &HashMap<String, Vec<Removal>>) {
+    let later: Vec<&Removal> = removals.get(&t.name).map(|rs| rs.iter().filter(|r| r.at > i).collect()).unwrap_or_default();
+    let Some(first) = later.first() else { return };
+    t.removed_if = Some(first.text.clone());
+    t.skip_if = match later.as_slice() {
+        [r] if t.skip.is_none() && t.early_return.is_none() => r.cond.clone(),
+        _ => None,
+    };
 }
 
 const NOT_COLLECTED: &str = "not collected: __test__ = False";
@@ -427,6 +510,22 @@ fn has_assertion_syntax(node: Node, src: &str) -> bool {
     let t = text(node, src);
     t.contains(".assert") || t.contains("assert_") || t.contains("pytest.raises") || t.contains("pytest.fail")
         || t.contains("AssertionError") || t.contains(".fail(")
+        // Playwright: `expect(x).to_have_text(...)`, `self.expect(x).not_to_be_visible()`.
+        || (t.contains("expect(") && (t.contains(").to_") || t.contains(").not_to_")))
+}
+
+/// Is this call made in an `async def` with no `await` around it? Playwright's async
+/// `expect(x).to_have_text("a")` then only makes a coroutine, and the check never runs.
+fn never_awaited(call: Node) -> bool {
+    let mut n = call;
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "await" | "lambda" => return false,
+            "function_definition" => return p.child(0).is_some_and(|c| c.kind() == "async"),
+            _ => n = p,
+        }
+    }
+    false
 }
 
 impl<'a, 't> Py<'a, 't> {
@@ -508,6 +607,7 @@ impl<'a, 't> Py<'a, 't> {
         let mut path = groups.to_vec();
         path.push(name.clone());
         let live = last_definitions(&stmts, src);
+        let removals = self.removals(&stmts);
         for (i, st) in stmts.iter().enumerate() {
             if !live[i] {
                 continue;
@@ -517,7 +617,8 @@ impl<'a, 't> Py<'a, 't> {
                 "function_definition" => {
                     let m = field_text(def, "name", src);
                     if m.starts_with("test") && is_test_class {
-                        let t = self.test(def, &decs, &path, skip.clone(), &methods);
+                        let mut t = self.test(def, &decs, &path, skip.clone(), &methods);
+                        apply_removals(&mut t, i, &removals);
                         out.tests.push(t);
                     } else if m.to_ascii_lowercase().contains("test") {
                         let mut u = self.uncollected(def, &m);
@@ -550,14 +651,12 @@ impl<'a, 't> Py<'a, 't> {
         }
         full.push_str(&name);
 
+        let from_outside = inherited.is_some();
         let skip = inherited
             .or_else(|| decorators.iter().find_map(|d| self.decorator_skip(*d)))
             .or_else(|| self.body_skip(body));
 
         let (mut param, param_skips) = self.parametrize(decorators);
-        if param.is_none() {
-            param = self.loop_param(body);
-        }
 
         let walker = Walker {
             py: self,
@@ -570,6 +669,9 @@ impl<'a, 't> Py<'a, 't> {
         walker.walk(body, Ctx::default(), &mut assertions);
         let binds = plain_binds(body, src, |n| self.toks(n));
         crate::suite::flag_constant_subjects(&mut assertions, &binds, &|name| crate::suite::name_lines(body, src, name, &["identifier"]));
+        if param.is_none() {
+            param = self.loop_param(body, &mut assertions);
+        }
         // The test's own locals come first, so they win over a helper's local of
         // the same name; a fixture parameter is never replaced by a helper's local.
         let mut locals = self.locals(body);
@@ -583,14 +685,25 @@ impl<'a, 't> Py<'a, 't> {
         // An `if` that can leave the test, placed before its first real check,
         // is a runtime skip. Decided by position, not by what earlier lines say.
         let first_check = assertions.iter().filter(|a| a.level >= 1).map(|a| a.line).min().unwrap_or(usize::MAX);
-        let early_return = named_children(body)
-            .into_iter()
-            .find(|st| {
-                st.kind() == "if_statement"
-                    && line(*st) < first_check
-                    && st.child_by_field_name("consequence").is_some_and(|c| self.leaves_test(c))
-            })
-            .map(line);
+        let early = named_children(body).into_iter().find(|st| {
+            st.kind() == "if_statement"
+                && line(*st) < first_check
+                && st.child_by_field_name("consequence").is_some_and(|c| self.leaves_test(c))
+        });
+        let early_return = early.map(line);
+        // The one condition the test is skipped on, when nothing else skips it.
+        let skip_decs: Vec<Node> = decorators.iter().copied().filter(|d| self.decorator_skip(*d).is_some()).collect();
+        let skip_if = match (skip_decs.as_slice(), early) {
+            _ if from_outside => None,
+            ([d], None) => self.decorator_cond(*d).filter(|_| self.body_skip(body).is_none()),
+            ([], Some(st)) => {
+                // A condition on the test's own values (`if not rv.ok: return`) is not one a
+                // marker could have: a marker reads module names before the test runs.
+                let own: HashSet<String> = test_params.iter().cloned().chain(locals.iter().map(|(n, _)| n.clone())).collect();
+                self.guard_cond(st, &own).filter(|_| self.body_skip_but(body, Some(st)).is_none())
+            }
+            _ => None,
+        };
 
         let guarded = crate::suite::first_check_is_guarded(body, &assertions.iter().filter(|a| a.level > 0).map(|a| a.line).collect::<Vec<_>>());
         TestCase {
@@ -609,7 +722,117 @@ impl<'a, 't> Py<'a, 't> {
             early_return,
             locals,
             guarded,
+            skip_if,
+            removed_if: None,
         }
+    }
+
+    /// The condition a `skipif` / `skipIf` / `skipUnless` decorator skips the test on (see
+    /// `skip_when`), written directly or through a module-level alias.
+    fn decorator_cond(&self, dec: Node<'t>) -> Option<Vec<String>> {
+        let expr = self.alias(named_children(dec).into_iter().next()?);
+        if expr.kind() != "call" {
+            return None;
+        }
+        let callee = nospace(text(self.alias(expr.child_by_field_name("function")?), self.src));
+        // How many positional arguments the marker takes besides the condition: pytest's
+        // `skipif(a, b)` skips when either holds, so it must have one condition only.
+        let (negate, extra) = match callee.as_str() {
+            c if c.ends_with("mark.skipif") => (false, 0),
+            "unittest.skipIf" | "skipIf" => (false, 1),
+            "unittest.skipUnless" | "skipUnless" => (true, 1),
+            _ => return None,
+        };
+        let (pos, kw) = split_args(expr, self.src);
+        if pos.len() > 1 + extra {
+            return None;
+        }
+        let cond = pos.first().copied().or_else(|| kw.iter().find(|(k, _)| k == "condition").map(|(_, v)| *v))?;
+        Some(self.skip_when(cond, negate))
+    }
+
+    /// The condition of `if cond: return` or `if cond: pytest.skip(...)`, an `if` with nothing
+    /// else in it and no `elif` or `else`, when `cond` reads none of the names in `own`.
+    fn guard_cond(&self, st: Node<'t>, own: &HashSet<String>) -> Option<Vec<String>> {
+        if named_children(st).iter().any(|c| matches!(c.kind(), "elif_clause" | "else_clause")) {
+            return None;
+        }
+        let cond = st.child_by_field_name("condition")?;
+        if self.reads_any(cond, own) {
+            return None;
+        }
+        let cons = st.child_by_field_name("consequence")?;
+        let inner: Vec<Node> = named_children(cons).into_iter().filter(|c| c.kind() != "comment").collect();
+        let leaves = match inner.as_slice() {
+            [s] if s.kind() == "return_statement" => true,
+            [s] if s.kind() == "expression_statement" => named_children(*s).first().is_some_and(|c| {
+                c.kind() == "call"
+                    && c.child_by_field_name("function").is_some_and(|f| nospace(text(f, self.src)) == "pytest.skip")
+            }),
+            _ => false,
+        };
+        if !leaves {
+            return None;
+        }
+        Some(self.skip_when(cond, false))
+    }
+
+    /// Does the expression `n` read a variable named in `names` (not an attribute `x.name`)?
+    fn reads_any(&self, n: Node, names: &HashSet<String>) -> bool {
+        let mut stack = vec![n];
+        while let Some(x) = stack.pop() {
+            if x.kind() == "identifier" && names.contains(text(x, self.src)) {
+                return true;
+            }
+            match x.kind() {
+                "attribute" => stack.extend(x.child_by_field_name("object")),
+                "keyword_argument" => stack.extend(x.child_by_field_name("value")),
+                _ => stack.extend(named_children(x)),
+            }
+        }
+        false
+    }
+
+    /// The tokens of the condition a test is skipped on: `cond`, or with `negate` its negation.
+    /// A leading `not` is folded into one `not` token or none, so `skipUnless(x)`, `if not x:`
+    /// and `skipif(not (x))` read alike.
+    fn skip_when(&self, cond: Node, negate: bool) -> Vec<String> {
+        let mut negate = negate;
+        let mut n = unparen(cond);
+        while n.kind() == "not_operator"
+            && let Some(arg) = n.child_by_field_name("argument")
+        {
+            negate = !negate;
+            n = unparen(arg);
+        }
+        let mut out = if negate { vec!["not".to_string()] } else { Vec::new() };
+        out.extend(self.toks(n));
+        out
+    }
+
+    /// The conditional removals among `stmts`, the statements of a module or a class, by the
+    /// name they take away: `if cond: test_x = None` collects `test_x` only when `cond` is false.
+    fn removals(&self, stmts: &[Node<'t>]) -> HashMap<String, Vec<Removal>> {
+        let mut out: HashMap<String, Vec<Removal>> = HashMap::new();
+        for (at, st) in stmts.iter().enumerate().filter(|(_, s)| matches!(s.kind(), "if_statement" | "try_statement")) {
+            let plain_if = st.kind() == "if_statement"
+                && !named_children(*st).iter().any(|c| matches!(c.kind(), "elif_clause" | "else_clause"));
+            let direct: Vec<Node> = st.child_by_field_name("consequence").filter(|_| plain_if).map(named_children).unwrap_or_default();
+            let cond = st.child_by_field_name("condition").map(|c| self.skip_when(c, false));
+            // Every statement in its blocks, at any depth outside functions and classes.
+            let mut stack = lang::children(*st);
+            while let Some(n) = stack.pop() {
+                if matches!(n.kind(), "function_definition" | "class_definition" | "decorated_definition") {
+                    continue;
+                }
+                for name in taken_away(n, self.src).into_iter().filter(|n| n.starts_with("test")) {
+                    let cond = cond.clone().filter(|_| direct.contains(&n));
+                    out.entry(name.to_string()).or_default().push(Removal { at, text: lang::first_line(*st, self.src), cond });
+                }
+                stack.extend(lang::children(n));
+            }
+        }
+        out
     }
 
     /// `name = value` assignments in a test body, outside nested functions.
@@ -684,8 +907,22 @@ impl<'a, 't> Py<'a, 't> {
     }
 
     fn body_skip(&self, body: Node) -> Option<String> {
+        self.body_skip_but(body, None)
+    }
+
+    /// `body_skip`, leaving out the statement `but` (a guard read on its own).
+    fn body_skip_but(&self, body: Node, but: Option<Node>) -> Option<String> {
         let mut stack = vec![body];
+        let mut tested: Vec<Node> = Vec::new();
         while let Some(n) = stack.pop() {
+            if Some(n) == but || tested.contains(&n) {
+                continue;
+            }
+            // `with pytest.raises(pytest.skip.Exception): pytest.skip("x")` tests the skip
+            // call: what it raises is caught, so the test runs on.
+            if n.kind() == "with_statement" {
+                tested.extend(self.outcome_under_test(n, true));
+            }
             match n.kind() {
                 "call" => {
                     if let Some(f) = n.child_by_field_name("function") {
@@ -713,6 +950,82 @@ impl<'a, 't> Py<'a, 't> {
             }
         }
         None
+    }
+
+    /// The exceptions `with pytest.raises(E):` (or `self.assertRaises(E)`) expects, as written
+    /// without spaces: pytest's or unittest's own helper only.
+    fn raises_expected(&self, with: Node<'t>) -> Vec<String> {
+        let mut items = Vec::new();
+        let mut stack = vec![with];
+        while let Some(n) = stack.pop() {
+            match n.kind() {
+                "with_item" => items.extend(n.child_by_field_name("value")),
+                "block" => {}
+                _ => stack.extend(lang::children(n)),
+            }
+        }
+        let mut caught = Vec::new();
+        for v in items {
+            let v = if v.kind() == "as_pattern" { named_children(v).into_iter().next().unwrap_or(v) } else { v };
+            if v.kind() == "call" && self.real_raises(v) && self.raises(v, None, v).is_some_and(|a| a.family == "raises") {
+                caught.extend(split_args(v, self.src).0.first().map(|e| nospace(text(*e, self.src))));
+            }
+        }
+        caught
+    }
+
+    /// Is this `raises` call pytest's or unittest's own (`pytest.raises`, `raises` imported
+    /// from pytest, `self.assertRaises`)? A stand-in of the same name may catch nothing.
+    fn real_raises(&self, call: Node) -> bool {
+        let Some(f) = call.child_by_field_name("function").map(|f| nospace(text(f, self.src))) else { return false };
+        f.starts_with("self.assert") || f.split('.').next().is_some_and(|root| self.from_pytest.contains(root))
+    }
+
+    /// The last statement of the block of `with pytest.raises(E):`, when it only calls
+    /// `pytest.skip`, `pytest.xfail` or `pytest.fail` and `E` is a pytest outcome: the code
+    /// under test, not a skip or a check. With `exact`, `E` must catch what that call raises
+    /// (else the test still stops there); without, any pytest outcome will do. Only the last
+    /// statement: what follows the call in the block never runs.
+    fn outcome_under_test(&self, with: Node<'t>, exact: bool) -> Option<Node<'t>> {
+        let st = named_children(with.child_by_field_name("body")?).into_iter().rfind(|c| c.kind() != "comment")?;
+        let kids: Vec<Node> = named_children(st).into_iter().filter(|c| c.kind() != "comment").collect();
+        let [call] = kids.as_slice() else { return None };
+        if st.kind() != "expression_statement" || call.kind() != "call" {
+            return None;
+        }
+        let f = nospace(text(call.child_by_field_name("function")?, self.src));
+        let outcome = f.strip_prefix("pytest.").filter(|o| matches!(*o, "skip" | "xfail" | "fail"))?;
+        self.raises_expected(with).iter().any(|e| self.catches_outcome(e, exact.then_some(outcome))).then_some(st)
+    }
+
+    /// Does the expected exception `e` (a name, a dotted path or a tuple, without spaces) catch
+    /// what `pytest.<outcome>(...)` raises, for `outcome` `skip`, `xfail` or `fail`, or for any
+    /// of them when `None`? Only pytest's own classes count (see `from_pytest`), and
+    /// `BaseException`: a local class named `Skipped` catches nothing pytest raises.
+    fn catches_outcome(&self, e: &str, outcome: Option<&str>) -> bool {
+        e.trim_matches(|c| c == '(' || c == ')').split(',').filter(|p| !p.is_empty()).any(|p| {
+            if p == "BaseException" {
+                return true;
+            }
+            let parts: Vec<&str> = p.split('.').collect();
+            if !parts.first().is_some_and(|root| self.from_pytest.contains(*root)) {
+                return false;
+            }
+            let class = match parts.as_slice() {
+                [.., "skip", "Exception"] => "Skipped",
+                [.., "xfail", "Exception"] => "XFailed",
+                [.., "fail", "Exception"] => "Failed",
+                [.., last] => *last,
+                [] => return false,
+            };
+            // `XFailed` is a subclass of `Failed`, so `Failed` also catches `pytest.xfail`.
+            match (class, outcome) {
+                ("OutcomeException", _) => true,
+                (_, None) => matches!(class, "Skipped" | "XFailed" | "Failed"),
+                ("Skipped", Some("skip")) | ("XFailed", Some("xfail")) | ("Failed", Some("xfail" | "fail")) => true,
+                _ => false,
+            }
+        })
     }
 
     fn resolve(&self, n: Node<'t>, scope: Option<Node<'t>>) -> Node<'t> {
@@ -847,7 +1160,13 @@ impl<'a, 't> Py<'a, 't> {
         (Some(Param { names, rows, row_skipped, row_src: Vec::new(), table, axes: marks }), skips)
     }
 
-    fn loop_param(&self, body: Node<'t>) -> Option<Param> {
+    /// The first `for` loop of the test that holds a check, as a parameter table. Not one when
+    /// the rows written are not the rows that run: a list cut by code (`cases[:1]`, `filter`,
+    /// an `if` in a comprehension), a named literal list that code changes, or a loop that
+    /// assigns to its own names (`want = total(items)`). A `break` or `return` that every pass
+    /// reaches leaves the first row only; a check that a conditional `break`, `continue` or
+    /// `return` can skip is marked as such (`Guard::Skip`).
+    fn loop_param(&self, body: Node<'t>, assertions: &mut [Assertion]) -> Option<Param> {
         // Every `for` loop that holds a check; the first one met is the table.
         let mut loops = Vec::new();
         let mut stack = vec![body];
@@ -879,10 +1198,38 @@ impl<'a, 't> Py<'a, 't> {
         }
         names.reverse();
         let table = self.resolve(right, Some(body));
-        let (rows, row_skipped, row_src) = self.rows(table, names.len()).map_or((None, Vec::new(), Vec::new()), |(r, s, l)| (Some(r), s, l));
+        let pass = n.child_by_field_name("body")?;
+        let fixed = self.fixed_list(right, body);
+        let named_literal = unparen(right).kind() == "identifier" && matches!(unparen(table).kind(), "list" | "tuple" | "set");
+        // A parameter of the test (a fixture) of that name is not the module's list.
+        let fixture = named_literal && body.parent().is_some_and(|d| param_names(d, self.src).iter().any(|p| p == text(unparen(right), self.src)));
+        if (named_literal && !fixed) || fixture || cuts_rows(table, self.src) || rebinds(pass, &names, self.src) {
+            return None;
+        }
+        let (mut rows, mut row_skipped, row_src) =
+            self.rows(table, names.len()).map_or((None, Vec::new(), Vec::new()), |(r, s, l)| (Some(r), s, l));
         // The rows are compared one by one only for the one loop of the test, over a
         // literal list written in the test or once at module level and never changed.
-        let row_src = if loops.len() == 1 && self.fixed_list(right, body) { row_src } else { Vec::new() };
+        let row_src = if loops.len() == 1 && fixed { row_src } else { Vec::new() };
+        let lines = line(n)..=n.end_position().row + 1;
+        // Over data that is not a literal list, a `continue` filters it as the test means to.
+        let exits = if rows.is_some() { exits(pass, self.src) } else { Vec::new() };
+        for (exit, stops, always) in exits {
+            let at = line(exit);
+            if stops && always {
+                // Only the first row runs; `row_src` keeps every row written (see
+                // `analyze::stops_after_first_row`).
+                if let Some(r) = rows.as_mut() {
+                    r.truncate(1);
+                }
+                row_skipped.truncate(1);
+            } else if !always {
+                let skipped = assertions.iter_mut().filter(|a| a.guard.is_none() && lines.contains(&a.line) && (stops || a.line > at));
+                for a in skipped {
+                    a.guard = Some((crate::suite::Guard::Skip, at));
+                }
+            }
+        }
         Some(Param { names, rows, row_skipped, row_src, table: self.toks(table), axes: Vec::new() })
     }
 
@@ -897,9 +1244,13 @@ impl<'a, 't> Py<'a, 't> {
             return false;
         }
         let name = text(r, self.src);
+        let fixed = |scope: &str| assignments(scope, name) == 1 && !mutated(scope, name) && !aliased(scope, name, self.helpers.keys());
         let in_test = squeeze(text(body, self.src));
-        let scope = if assignments(&in_test, name) > 0 { in_test } else { squeeze(self.src) };
-        assignments(&scope, name) == 1 && !mutated(&scope, name)
+        if assignments(&in_test, name) > 0 {
+            return fixed(&in_test);
+        }
+        let mut known = self.module_fixed.borrow_mut();
+        *known.entry(name.to_string()).or_insert_with(|| fixed(self.flat.get_or_init(|| squeeze(self.src))))
     }
 
     /// Build an assertion. For symmetric checks the literal side becomes `expected`.
@@ -1268,16 +1619,26 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             }
             "block" | "module" => {
                 let mut c = ctx;
+                let mut jumped = None;
                 for st in named_children(node) {
                     let before = out.len();
                     self.walk(st, c, out);
                     if matches!(st.kind(), "return_statement" | "raise_statement") || self.always_exits(st) {
                         c.unreachable = true;
+                    } else if matches!(st.kind(), "break_statement" | "continue_statement") && !c.unreachable {
+                        c.unreachable = true;
+                        jumped = Some(out.len());
                     } else if c.guard.is_none()
                         && !out[before..].iter().any(|a| a.level >= 1)
                         && let Some(g) = self.leaves_if(st)
                     {
                         c.guard = Some((g, line(st)));
+                    }
+                }
+                // Checks that a `break` or `continue` cut off, not a `return`.
+                for a in out.iter_mut().skip(jumped.unwrap_or(usize::MAX)) {
+                    if a.note.as_deref() == Some("after an unconditional return") {
+                        a.note = Some("after an unconditional `break` or `continue`".to_string());
                     }
                 }
             }
@@ -1397,7 +1758,13 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
                     }
                 }
                 if let Some(b) = block {
+                    let start = out.len();
                     self.walk(b, inner, out);
+                    // `pytest.fail(...)` ending a `pytest.raises` block is the code under test.
+                    if let Some(st) = self.py.outcome_under_test(node, false) {
+                        let new = out.split_off(start.min(out.len()));
+                        out.extend(new.into_iter().filter(|a| !(a.family == "fail" && a.line == line(st))));
+                    }
                 }
             }
             "raise_statement" => {
@@ -1487,16 +1854,29 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
 
     /// `if cond: return` in the test itself, or `if cond: continue` in a loop over
     /// a literal table: an `if` without `elif` or `else` whose block only leaves.
+    /// Or `try: ... except E: return`, whose handler leaves when the `try` raises.
     /// What comes after it in the same block runs only on some paths.
     fn leaves_if(&self, st: Node<'t>) -> Option<crate::suite::Guard> {
-        use crate::suite::Guard;
+        if st.kind() == "try_statement" {
+            return named_children(st)
+                .into_iter()
+                .filter(|c| matches!(c.kind(), "except_clause" | "except_group_clause"))
+                .find_map(|h| named_children(h).into_iter().find(|b| b.kind() == "block").and_then(|b| self.block_leaves(st, b)));
+        }
         if st.kind() != "if_statement" || named_children(st).iter().any(|c| matches!(c.kind(), "elif_clause" | "else_clause")) {
             return None;
         }
         if st.child_by_field_name("condition").is_some_and(|c| self.const_bool(c) != (false, false)) {
             return None;
         }
-        let kids: Vec<Node> = named_children(st.child_by_field_name("consequence")?).into_iter().filter(|c| c.kind() != "comment").collect();
+        self.block_leaves(st, st.child_by_field_name("consequence")?)
+    }
+
+    /// Does `block`, a branch of the statement `st`, only leave the test or the
+    /// pass of a literal table without failing (see `leaves_if`)?
+    fn block_leaves(&self, st: Node<'t>, block: Node<'t>) -> Option<crate::suite::Guard> {
+        use crate::suite::Guard;
+        let kids: Vec<Node> = named_children(block).into_iter().filter(|c| c.kind() != "comment").collect();
         if kids.iter().any(|k| contains_kind(*k, &["raise_statement"])) {
             return None;
         }
@@ -1674,6 +2054,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             let obj = func.child_by_field_name("object")?;
             let attr = field_text(func, "attribute", src);
             let obj_t = text(obj, src);
+            if let Some(a) = self.playwright(obj, &attr, &pos, &kw, call) {
+                return one(a);
+            }
             if obj_t == "self" || obj_t == "cls" {
                 if let Some((params, body)) = self.methods.get(&attr) {
                     let h = Helper { params, body: *body };
@@ -1744,6 +2127,197 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
 
         }
         None
+    }
+
+    /// Playwright's web-first assertions, `expect(x).to_have_text("a")` and
+    /// `self.expect(x).not_to_be_checked()` (a test class that binds `expect`), read
+    /// as the check on the value they wait for, written as Selenium reads that value:
+    /// `to_have_text("a")` is `x.text == "a"`, `to_be_visible()` is
+    /// `x.is_displayed()` `== True`, `to_have_count(3)` is `len(x) == 3`. Exact values
+    /// are level 3. Each on/off state (visible, checked, attached, ...) is its own kind
+    /// of check on its own value, with `True` or `False` as the expected value, so
+    /// `to_be_visible()` that became `to_be_attached()` checks something else, and one
+    /// that became `to_be_hidden()` expects the opposite. The count and partial
+    /// matches (`to_contain_text`, a pattern, `ignore_case`) are level 2.
+    /// `None` when the call is not one of these matchers on `expect(...)`.
+    fn playwright(&self, obj: Node<'t>, attr: &str, pos: &[Node<'t>], kw: &[(String, Node<'t>)], call: Node<'t>) -> Option<Assertion> {
+        let (neg, stem) = match attr.strip_prefix("not_to_") {
+            Some(s) => (true, s),
+            None => (false, attr.strip_prefix("to_")?),
+        };
+        if obj.kind() != "call" {
+            return None;
+        }
+        let src = self.src();
+        let f = obj.child_by_field_name("function")?;
+        let is_expect = match f.kind() {
+            "identifier" => text(f, src) == "expect",
+            "attribute" => {
+                field_text(f, "attribute", src) == "expect"
+                    && f.child_by_field_name("object").is_some_and(|o| matches!(text(o, src), "self" | "cls"))
+            }
+            _ => false,
+        };
+        if !is_expect {
+            return None;
+        }
+        let mut a = self.playwright_check(obj, neg, stem, pos, kw, call)?;
+        if never_awaited(call) {
+            a.level = 0;
+            a.note = Some("an async check that is not awaited never runs".into());
+        }
+        Some(a)
+    }
+
+    /// The check `expect(...).to_<stem>(...)` (`not_to_<stem>` when `neg`) makes.
+    fn playwright_check(
+        &self,
+        obj: Node<'t>,
+        neg: bool,
+        stem: &str,
+        pos: &[Node<'t>],
+        kw: &[(String, Node<'t>)],
+        call: Node<'t>,
+    ) -> Option<Assertion> {
+        let src = self.src();
+        let py = self.py;
+        let (expect_args, _) = split_args(obj, src);
+        let target = py.toks(*expect_args.first()?);
+        let on = |tail: &[&str]| -> Vec<String> {
+            let mut t = target.clone();
+            t.extend(tail.iter().map(|s| s.to_string()));
+            t
+        };
+        let on_call = |method: &str, arg: Vec<String>| -> Vec<String> {
+            let mut t = on(&[".", method, "("]);
+            t.extend(arg);
+            t.push(")".to_string());
+            t
+        };
+        let arg = |i: usize, key: &str| pos.get(i).copied().or_else(|| kw.iter().find(|(k, _)| k == key).map(|(_, v)| *v));
+        let kwarg = |key: &str| kw.iter().find(|(k, _)| k == key).map(|(_, v)| unparen(*v));
+        let mk = |family: &str, level: u8, subject: Vec<String>, expected: Vec<String>, symmetric: bool| Assertion {
+            family: family.to_string(),
+            level,
+            subject,
+            expected,
+            symmetric,
+            note: None,
+            text: snippet(call, src),
+            line: line(call),
+            loose_subject: false,
+            guard: None,
+        };
+        let py_bool = |b: bool| if b { "True" } else { "False" }.to_string();
+
+        // On/off state, on the value Selenium reads it from (`x.is_displayed()`; a name
+        // of Playwright's where Selenium has none), with `visible=False` and `not_`
+        // turning the expected value around.
+        // (kind of check, the value it reads, the state it wants, the keyword that turns it around)
+        let state: Option<(&str, &[&str], bool, &str)> = match stem {
+            "be_checked" if kwarg("indeterminate").is_some() => {
+                Some(("indeterminate", &[".", "is_indeterminate", "(", ")"], true, "indeterminate"))
+            }
+            "be_visible" => Some(("visible", &[".", "is_displayed", "(", ")"], true, "visible")),
+            "be_hidden" => Some(("visible", &[".", "is_displayed", "(", ")"], false, "")),
+            "be_checked" => Some(("checked", &[".", "is_selected", "(", ")"], true, "checked")),
+            "be_enabled" => Some(("enabled", &[".", "is_enabled", "(", ")"], true, "enabled")),
+            "be_disabled" => Some(("enabled", &[".", "is_enabled", "(", ")"], false, "")),
+            "be_editable" => Some(("editable", &[".", "is_editable", "(", ")"], true, "editable")),
+            "be_focused" => Some(("focused", &[".", "is_focused", "(", ")"], true, "")),
+            "be_attached" => Some(("attached", &[".", "is_attached", "(", ")"], true, "attached")),
+            "be_in_viewport" => Some(("in_viewport", &[".", "is_in_viewport", "(", ")"], true, "")),
+            // `response.ok`, a property.
+            "be_ok" => Some(("ok", &[".", "ok"], true, "")),
+            _ => None,
+        };
+        if let Some((family, tail, base, key)) = state {
+            let subject = on(tail);
+            let flag = if key.is_empty() { None } else { kwarg(key) };
+            let mut expected = match flag {
+                None => vec![py_bool(base != neg)],
+                Some(v) if matches!(v.kind(), "true" | "false") => vec![py_bool(((v.kind() == "true") == base) != neg)],
+                // `to_be_visible(visible=shown)`: whatever the test passes.
+                Some(v) if base != neg => py.toks(v),
+                Some(v) => {
+                    let mut t = vec!["not".to_string()];
+                    t.extend(py.toks(v));
+                    t
+                }
+            };
+            // `to_be_in_viewport()` passes once any part of the element shows; a
+            // `ratio=` asks for more, so dropping it is a weaker check.
+            let mut level = 3;
+            if family == "in_viewport" {
+                match kwarg("ratio") {
+                    Some(r) => {
+                        expected.extend([",".to_string(), "ratio".to_string(), "=".to_string()]);
+                        expected.extend(py.toks(r));
+                    }
+                    None => level = 2,
+                }
+            }
+            return Some(mk(family, level, subject, expected, false));
+        }
+        if stem == "be_empty" {
+            // `to_have_text("")`: no text (or, in a form field, no value). Not empty
+            // accepts almost anything.
+            let (subject, empty) = (on(&[".", "text"]), vec!["S:".to_string()]);
+            return Some(if neg { mk("not_eq", 1, subject, empty, true) } else { mk("eq", 3, subject, empty, true) });
+        }
+        let attr_of = |name: &str| on_call("get_attribute", vec![format!("S:{name}")]);
+        let named = |method: &str| -> Option<Vec<String>> { Some(on_call(method, py.toks(arg(0, "name")?))) };
+        let (subject, value, family, level) = match stem {
+            "have_text" => (on(&[".", "text"]), arg(0, "expected"), "eq", 3),
+            "contain_text" => (on(&[".", "text"]), arg(0, "expected"), "contains", 2),
+            "have_value" => (attr_of("value"), arg(0, "value"), "eq", 3),
+            "have_values" => (on(&[".", "values"]), arg(0, "values"), "eq", 3),
+            "have_class" => (attr_of("class"), arg(0, "expected"), "eq", 3),
+            "contain_class" => (attr_of("class"), arg(0, "expected"), "contains", 2),
+            "have_id" => (attr_of("id"), arg(0, "id"), "eq", 3),
+            "have_count" => {
+                let mut t = vec!["len".to_string(), "(".to_string()];
+                t.extend(target.iter().cloned());
+                t.push(")".to_string());
+                (t, arg(0, "count"), "eq", 2)
+            }
+            "have_attribute" => {
+                let subject = named("get_attribute")?;
+                let Some(v) = arg(1, "value") else {
+                    // `to_have_attribute("open")`: `get_attribute("open") is not None`;
+                    // `not_to_have_attribute("open")`: exactly `is None`.
+                    return Some(if neg { mk("none", 3, subject, Vec::new(), false) } else { mk("not_none", 1, subject, Vec::new(), false) });
+                };
+                (subject, Some(v), "eq", 3)
+            }
+            "have_css" => (named("value_of_css_property")?, arg(1, "value"), "eq", 3),
+            "have_js_property" => (named("get_property")?, arg(1, "value"), "eq", 3),
+            "have_accessible_name" => (on(&[".", "accessible_name"]), arg(0, "name"), "eq", 3),
+            "have_accessible_description" => (on(&[".", "accessible_description"]), arg(0, "description"), "eq", 3),
+            "have_accessible_error_message" => (on(&[".", "accessible_error_message"]), arg(0, "error_message"), "eq", 3),
+            "have_role" => (on(&[".", "aria_role"]), arg(0, "role"), "eq", 3),
+            "have_title" => (on(&[".", "title"]), arg(0, "title_or_reg_exp"), "eq", 3),
+            "have_url" => (on(&[".", "url"]), arg(0, "url_or_reg_exp"), "eq", 3),
+            // An ARIA snapshot is a template: it may leave out children and use patterns.
+            "match_aria_snapshot" => (on(&[".", "aria_snapshot", "(", ")"]), arg(0, "expected"), "match", 2),
+            _ => return None,
+        };
+        let v = value?;
+        let pattern = unparen(v).kind() == "call"
+            && unparen(v).child_by_field_name("function").is_some_and(|f| matches!(nospace(text(f, src)).as_str(), "re.compile" | "compile"));
+        let (family, mut level) = if pattern { ("match", 2) } else { (family, level) };
+        if kwarg("ignore_case").is_some_and(|c| !matches!(c.kind(), "false" | "none")) {
+            level = level.min(2);
+        }
+        let mut a = if neg {
+            mk(&format!("not_{family}"), 1, subject, py.toks_list(&[v]), family == "eq")
+        } else {
+            mk(family, level, subject, py.toks_list(&[v]), family == "eq")
+        };
+        if stem == "have_count" {
+            a.note = Some("checks only len() of the value".into());
+        }
+        Some(a)
     }
 
     fn unittest(&self, attr: &str, pos: &[Node], kw: &[(String, Node)], call: Node) -> Assertion {
@@ -1858,6 +2432,115 @@ fn mutated(flat: &str, name: &str) -> bool {
         .iter()
         .any(|m| flat.contains(&format!("{name}{m}")))
         || flat.contains(&format!("del{name}"))
+}
+
+/// Is `name` bound in `squeeze`d source text to a second name (`alias = cases`), or handed to
+/// one of `helpers` as its first argument (`drop(cases)`)? Code can then change the list
+/// through that name.
+fn aliased<'h>(flat: &str, name: &str, helpers: impl IntoIterator<Item = &'h String>) -> bool {
+    let b = flat.as_bytes();
+    let pat = format!("={name}");
+    let bound = flat.match_indices(&pat).any(|(i, _)| {
+        let before = if i == 0 { b'\n' } else { b[i - 1] };
+        let after = b.get(i + pat.len()).copied().unwrap_or(b'\n');
+        (before.is_ascii_alphanumeric() || matches!(before, b'_' | b']' | b')')) && matches!(after, b'\n' | b';')
+    });
+    bound || helpers.into_iter().any(|h| flat.contains(&format!("{h}({name})")) || flat.contains(&format!("{h}({name},")))
+}
+
+/// Does the loop's iterable cut down the rows it is written with: a slice or index
+/// (`cases[:1]`), `filter(...)` and its kin, an `if` in a comprehension, a conditional
+/// (`[] if x else cases`), `and` / `or`, or `*` / `-`? The rows themselves are not looked into.
+fn cuts_rows(table: Node, src: &str) -> bool {
+    const CUTS: &[&str] = &["filter", "filterfalse", "islice", "takewhile", "dropwhile", "compress"];
+    let mut stack = vec![table];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "subscript" | "conditional_expression" | "boolean_operator" | "if_clause" => return true,
+            "binary_operator" if n.child_by_field_name("operator").is_some_and(|o| matches!(text(o, src), "*" | "-")) => return true,
+            "call" if n
+                .child_by_field_name("function")
+                .is_some_and(|f| CUTS.contains(&text(f, src).rsplit('.').next().unwrap_or_default())) =>
+            {
+                return true;
+            }
+            "list" | "tuple" | "set" | "dictionary" => continue,
+            _ => stack.extend(named_children(n)),
+        }
+    }
+    false
+}
+
+/// Does the loop's pass bind one of the loop's names again (`want = total(items)`, `want += 1`,
+/// `for want in ...`, `with f() as want`), outside nested functions and classes? A check on
+/// that name then no longer checks the row's value.
+fn rebinds(pass: Node, names: &[String], src: &str) -> bool {
+    let mut stack = vec![pass];
+    while let Some(n) = stack.pop() {
+        let target = match n.kind() {
+            "assignment" | "augmented_assignment" | "for_statement" => n.child_by_field_name("left"),
+            "named_expression" => n.child_by_field_name("name"),
+            "as_pattern" => n.child_by_field_name("alias"),
+            "function_definition" | "class_definition" | "lambda" => continue,
+            _ => None,
+        };
+        let mut st: Vec<Node> = target.into_iter().collect();
+        while let Some(t) = st.pop() {
+            match t.kind() {
+                "identifier" if names.iter().any(|x| x == text(t, src)) => return true,
+                "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" | "as_pattern_target" | "tuple" | "list" | "expression_list" => {
+                    st.extend(named_children(t));
+                }
+                _ => {}
+            }
+        }
+        stack.extend(named_children(n));
+    }
+    false
+}
+
+/// The statements that end a pass of a loop early, outside nested loops (for `break` and
+/// `continue`) and nested functions: `break`, `continue` and `return`. For each: whether it
+/// ends the whole loop (`break`, `return`), and whether every pass reaches it (not under an
+/// `if`, an `except`, a `case` or an inner loop).
+fn exits<'t>(pass: Node<'t>, src: &str) -> Vec<(Node<'t>, bool, bool)> {
+    let mut out = Vec::new();
+    // (node, under a condition, inside an inner loop)
+    let mut stack = vec![(pass, false, false)];
+    while let Some((n, cond, in_loop)) = stack.pop() {
+        match n.kind() {
+            "break_statement" | "continue_statement" => {
+                if !in_loop {
+                    out.push((n, n.kind() == "break_statement", !cond));
+                }
+                continue;
+            }
+            "return_statement" => {
+                out.push((n, true, !cond));
+                continue;
+            }
+            "function_definition" | "class_definition" | "lambda" => continue,
+            _ => {}
+        }
+        let looping = matches!(n.kind(), "for_statement" | "while_statement");
+        // `if True:` always runs its block, `if False:` its `else`.
+        let always = n
+            .child_by_field_name("condition")
+            .map(unparen)
+            .filter(|c| n.kind() == "if_statement" && is_literal(*c))
+            .map(|c| literal_truthy(c, src));
+        for ch in named_children(n) {
+            let branch = match n.kind() {
+                "if_statement" if n.child_by_field_name("consequence") == Some(ch) => always != Some(true),
+                "if_statement" => ch.kind() == "elif_clause" || (ch.kind() == "else_clause" && always != Some(false)),
+                "try_statement" => matches!(ch.kind(), "except_clause" | "except_group_clause" | "else_clause"),
+                "match_statement" => true,
+                _ => looping,
+            };
+            stack.push((ch, cond || branch, in_loop || looping));
+        }
+    }
+    out
 }
 
 /// An iterable that is empty as written: `[]`, `()`, `{}`, `""`, `range(0)`.

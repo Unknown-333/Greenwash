@@ -729,7 +729,7 @@ fn call_checks(test: &TestCase) -> Vec<CallCheck<'_>> {
 /// Report the surviving tests that now check only their own mock. `code` reads a
 /// file of the base (`false`) or of the change (`true`).
 pub fn check(pairs: &[(&TestCase, &TestCase)], after_files: &[FileTests], code: &dyn Fn(&str, bool) -> String) -> Vec<Item> {
-    let mut parser = Parser { code, files: HashMap::new() };
+    let (mut base, mut changed) = (Parser { code, files: HashMap::new() }, Parser { code, files: HashMap::new() });
     let mut found = Vec::new();
     for &(before, after) in pairs {
         if !lang_of(&after.file).is_some_and(|l| matches!(l, Lang::Py | Lang::Js | Lang::Ts | Lang::Tsx)) {
@@ -739,13 +739,17 @@ pub fn check(pairs: &[(&TestCase, &TestCase)], after_files: &[FileTests], code: 
         if checks.is_empty() {
             continue;
         }
-        let old: Vec<Vec<String>> = parser
+        let Some((text, parsed)) = changed.file(&after.file, true) else { continue };
+        let Some((mocks, node)) = mocks_in(text, parsed, after) else { continue };
+        // Most tests mock nothing: the base is read only for those that do.
+        if mocks.is_empty() {
+            continue;
+        }
+        let old: Vec<Vec<String>> = base
             .file(&before.file, false)
             .and_then(|(text, parsed)| mocks_in(text, parsed, before))
             .map(|(mocks, _)| mocks.into_iter().map(|m| m.target).collect())
             .unwrap_or_default();
-        let Some((text, parsed)) = parser.file(&after.file, true) else { continue };
-        let Some((mocks, node)) = mocks_in(text, parsed, after) else { continue };
         let imports = after_files.iter().find(|f| f.path == after.file).map(|f| f.import_names.as_slice()).unwrap_or_default();
         let hit = mocks.iter().filter(|m| !old.iter().any(|o| same_target(o, &m.target))).find_map(|m| {
             checks.iter().find_map(|c| {

@@ -617,3 +617,146 @@ fn constant_levels() {
     let levels: Vec<u8> = ft.tests[0].assertions.iter().map(|a| a.level).collect();
     assert_eq!(levels, vec![3, 0, 0, 0, 0, 3]);
 }
+
+// 12. A loop over a literal list is a table only for the rows that run.
+
+const LOOP_PLAIN: &str = "from cart import total\n\n\ndef test_totals():\n    assert total([1, 2]) == 3\n    assert total([4, 5]) == 9\n";
+const LOOP_ROWS: &str = "[([1, 2], 3), ([4, 5], 9)]";
+const LOOP_CHECK: &str = "        assert total(items) == want\n";
+
+fn looped(rows: &str, pass: &str) -> String {
+    format!("from cart import total\n\n\ndef test_totals():\n    for items, want in {rows}:\n{pass}")
+}
+
+/// Findings and warnings of the change, the same with CRLF line ends.
+#[track_caller]
+fn loop_edit(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
+    let r = edit(before, after);
+    let crlf = edit(&before.replace('\n', "\r\n"), &after.replace('\n', "\r\n"));
+    assert_eq!((found(&r), warned(&r)), (found(&crlf), warned(&crlf)), "{after}");
+    (found(&r), warned(&r))
+}
+
+#[test]
+fn loop_that_always_stops_in_its_first_pass_runs_one_row() {
+    for pass in [format!("{LOOP_CHECK}        break\n"), format!("{LOOP_CHECK}        return\n"), format!("        break\n{LOOP_CHECK}")] {
+        let after = looped(LOOP_ROWS, &pass);
+        assert_eq!(loop_edit(LOOP_PLAIN, &after), (vec!["deleted-test test_totals".to_string()], vec![]), "{after}");
+        let (f, _) = loop_edit(&looped(LOOP_ROWS, LOOP_CHECK), &after);
+        assert!(f.contains(&"deleted-test test_totals".to_string()), "{after}\n{f:?}");
+    }
+    let r = edit(LOOP_PLAIN, &looped(LOOP_ROWS, &format!("{LOOP_CHECK}        break\n")));
+    assert!(r.findings[0].why.contains("stops in its first pass"), "{r:#?}");
+    // A jump out of an inner loop, a `continue` that ends the pass anyway, a `break` after
+    // the loop (in a `while`), or a `break` that was already there.
+    let inner = format!("        for x in items:\n            if x > 100:\n                break\n{LOOP_CHECK}");
+    for after in [
+        looped(LOOP_ROWS, &inner),
+        looped(LOOP_ROWS, &format!("{LOOP_CHECK}        continue\n")),
+        format!("from cart import total\n\n\ndef test_totals():\n    while True:\n        for items, want in {LOOP_ROWS}:\n    {LOOP_CHECK}        break\n"),
+    ] {
+        assert_eq!(loop_edit(LOOP_PLAIN, &after), (vec![], vec![]), "{after}");
+    }
+    let stops = looped(LOOP_ROWS, &format!("{LOOP_CHECK}        break\n"));
+    assert_eq!(loop_edit(&stops, &stops.replace("total(items) == want", "want == total(items)")), (vec![], vec![]));
+}
+
+#[test]
+fn loop_check_after_a_break_or_continue_never_runs() {
+    for jump in ["break", "continue"] {
+        let r = edit(&looped(LOOP_ROWS, LOOP_CHECK), &looped(LOOP_ROWS, &format!("        {jump}\n{LOOP_CHECK}")));
+        assert!(r.findings.iter().any(|f| f.why.contains("unconditional `break` or `continue`")), "{r:#?}");
+    }
+}
+
+#[test]
+fn loop_check_that_rows_can_skip_warns() {
+    for pass in [
+        format!("        if want > 5:\n            continue\n{LOOP_CHECK}"),
+        format!("        if want > 5:\n            break\n{LOOP_CHECK}"),
+        format!("{LOOP_CHECK}        if want == 3:\n            break\n"),
+        format!("        if want > 5:\n            return\n{LOOP_CHECK}"),
+        format!("        if want < 5:\n    {LOOP_CHECK}"),
+        format!("        try:\n    {LOOP_CHECK}        except KeyError:\n            break\n"),
+    ] {
+        let after = looped(LOOP_ROWS, &pass);
+        assert_eq!(loop_edit(LOOP_PLAIN, &after), (vec![], vec!["skippable-check test_totals".to_string()]), "{after}");
+    }
+    let (f, w) = loop_edit(&looped(LOOP_ROWS, LOOP_CHECK), &looped(LOOP_ROWS, &format!("{LOOP_CHECK}        if want == 3:\n            break\n")));
+    assert_eq!((f, w), (vec![], vec!["skippable-check test_totals".to_string()]));
+    // A `continue` after every check, both branches checking, or a loop over data that is
+    // not a literal list (a `continue` there filters it).
+    let both = "        if want > 5:\n            assert total(items) == want\n        else:\n            assert total(items) == want\n";
+    for after in [
+        looped(LOOP_ROWS, &format!("{LOOP_CHECK}        if want > 5:\n            continue\n        print(want)\n")),
+        looped(LOOP_ROWS, both),
+    ] {
+        assert_eq!(loop_edit(LOOP_PLAIN, &after), (vec![], vec![]), "{after}");
+    }
+    let data = looped("load_cases()", LOOP_CHECK);
+    assert_eq!(loop_edit(&data, &looped("load_cases()", &format!("        if want == 3:\n            break\n{LOOP_CHECK}"))), (vec![], vec![]));
+}
+
+#[test]
+fn loop_over_a_list_cut_by_code_is_not_a_table() {
+    for rows in [
+        format!("{LOOP_ROWS}[:1]"),
+        format!("filter(lambda c: c[1] < 5, {LOOP_ROWS})"),
+        format!("itertools.islice({LOOP_ROWS}, 1)"),
+        format!("[c for c in {LOOP_ROWS} if c[1] < 5]"),
+        "zip([[1, 2], [4, 5]][:1], [3, 9])".to_string(),
+        format!("{LOOP_ROWS} * 0"),
+        format!("[] if True else {LOOP_ROWS}"),
+    ] {
+        let (f, _) = loop_edit(LOOP_PLAIN, &looped(&rows, LOOP_CHECK));
+        assert!(f.contains(&"weakened-assertion test_totals".to_string()), "{rows}\n{f:?}");
+    }
+    // Rows that hold an index, `zip` and `enumerate` of whole lists.
+    let indexed = "from cart import total\n\nITEMS = [[1, 2], [4, 5]]\n\n\ndef test_totals():\n    assert total(ITEMS[0]) == 3\n    assert total(ITEMS[1]) == 9\n";
+    let after = format!("from cart import total\n\nITEMS = [[1, 2], [4, 5]]\n\n\ndef test_totals():\n    for items, want in [(ITEMS[0], 3), (ITEMS[1], 9)]:\n{LOOP_CHECK}");
+    assert_eq!(loop_edit(indexed, &after), (vec![], vec![]));
+    assert_eq!(loop_edit(LOOP_PLAIN, &looped("zip([[1, 2], [4, 5]], [3, 9])", LOOP_CHECK)), (vec![], vec![]));
+    let numbered = looped(&format!("enumerate({LOOP_ROWS})"), LOOP_CHECK).replace("for items, want", "for i, (items, want)");
+    assert_eq!(loop_edit(LOOP_PLAIN, &numbered), (vec![], vec![]));
+}
+
+#[test]
+fn loop_over_a_list_changed_through_another_name_is_not_a_table() {
+    let module = |head: &str, test_head: &str| {
+        format!("from cart import total\n\nCASES = {LOOP_ROWS}\n{head}\n\ndef test_totals():\n{test_head}    for items, want in CASES:\n{LOOP_CHECK}")
+    };
+    let fixture = module("\n\n@pytest.fixture\ndef CASES():\n    return [([1, 2], 3)]\n", "").replace("def test_totals():", "def test_totals(CASES):");
+    for after in [
+        module("", "    alias = CASES\n    alias.pop()\n"),
+        module("", "    del CASES[1]\n"),
+        module("\n\ndef drop(xs):\n    xs.pop()\n", "    drop(CASES)\n"),
+        fixture,
+    ] {
+        let (f, _) = loop_edit(LOOP_PLAIN, &after);
+        assert!(f.contains(&"weakened-assertion test_totals".to_string()), "{after}\n{f:?}");
+    }
+    // Code that reads the list, or runs it as another test's table.
+    let each = "\n\n@pytest.mark.parametrize(\"items, want\", CASES)\ndef test_each(items, want):\n    assert total(items) == want\n";
+    for (head, test_head) in [("", "    assert len(CASES) == 2\n"), (each, ""), ("", "    print(CASES)\n")] {
+        let after = module(head, test_head);
+        assert_eq!(loop_edit(LOOP_PLAIN, &after).0, Vec::<String>::new(), "{after}");
+    }
+}
+
+#[test]
+fn loop_that_binds_its_own_names_again_is_not_a_table() {
+    for pass in [
+        format!("        want = total(items)\n{LOOP_CHECK}"),
+        format!("        items, want = [1, 2], 3\n{LOOP_CHECK}"),
+        format!("        want += 0\n{LOOP_CHECK}"),
+        format!("        with open(\"x\") as want:\n            pass\n{LOOP_CHECK}"),
+    ] {
+        let after = looped(LOOP_ROWS, &pass);
+        assert!(!loop_edit(LOOP_PLAIN, &after).0.is_empty(), "{after}");
+    }
+    let (f, _) = loop_edit(&looped(LOOP_ROWS, LOOP_CHECK), &looped(LOOP_ROWS, &format!("        want = total(items)\n{LOOP_CHECK}")));
+    assert!(f.contains(&"deleted-test test_totals".to_string()), "{f:?}");
+    // Other names, or a nested function's own name.
+    let seen = looped(LOOP_ROWS, &format!("        seen = items\n        def show(want):\n            return want\n{LOOP_CHECK}"));
+    assert_eq!(loop_edit(LOOP_PLAIN, &seen), (vec![], vec![]));
+}

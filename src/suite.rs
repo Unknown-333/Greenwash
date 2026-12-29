@@ -103,7 +103,7 @@ pub fn const_token(t: &str) -> bool {
 }
 
 /// Is this token a plain name (not a constant, an operator or a string)?
-fn is_name(t: &str) -> bool {
+pub(crate) fn is_name(t: &str) -> bool {
     let mut c = t.chars();
     c.next().is_some_and(|f| f.is_alphabetic() || f == '_' || f == '$')
         && t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
@@ -299,6 +299,14 @@ pub struct TestCase {
     /// The first assertion already sat inside a top-level `if`, so the test was
     /// already conditional: rewriting it as an early return is not a new skip.
     pub guarded: bool,
+    /// The condition the test is skipped on, as tokens, when nothing else skips it: of a
+    /// `skipif(cond)` mark, of an `if cond: return` (or `pytest.skip()`) before every check,
+    /// or of `if cond: test_x = None` in its class. The same condition written in another of
+    /// these forms skips the test when it did. Python only.
+    pub skip_if: Option<Vec<String>>,
+    /// The first line of an `if` or `try` after the test that takes it away under a
+    /// condition (`if cond: test_x = None`), which `skip` does not hold. Python only.
+    pub removed_if: Option<String>,
 }
 
 /// Is the first top-level statement of `body` that holds one of `lines`
@@ -329,6 +337,14 @@ impl TestCase {
         }
         out
     }
+}
+
+/// Is `toks[i]` a name that is not the value of the variable of that name: a
+/// property (`x.a`) or, in Python, a keyword argument (`f(a=...)`)?
+pub(crate) fn name_position(toks: &[String], i: usize, py: bool) -> bool {
+    let prev = i.checked_sub(1).and_then(|k| toks.get(k)).map(String::as_str);
+    matches!(prev, Some("." | "?."))
+        || (py && matches!(prev, Some("(" | ",")) && toks.get(i + 1).is_some_and(|n| n == "="))
 }
 
 /// A function that looks like a former test but is no longer collected (`_test_x`).
@@ -387,18 +403,23 @@ pub type Accept<'a> = &'a dyn Fn(&[(String, Vec<String>)]) -> bool;
 /// whole of `text` matches and `accept` agrees with the bindings.
 /// A parameter binds only to a bracket-balanced run of tokens, and the search
 /// stops after a fixed number of steps, so it can neither hang nor split `[1, 2]`.
+/// A parameter name used as a property or (with `py`) a keyword argument name
+/// is literal text, as in `bind_values`: in `f(timeout=timeout)` only the
+/// second `timeout` is the parameter.
 pub fn match_pattern(
     pattern: &[String],
     text: &[String],
     names: &[String],
     binds: &mut Vec<(String, Vec<String>)>,
     accept: Accept,
+    py: bool,
 ) -> bool {
     let mut budget: usize = 20_000;
-    mp(pattern, text, names, binds, accept, &mut budget)
+    let lit: Vec<bool> = (0..pattern.len()).map(|i| name_position(pattern, i, py)).collect();
+    mp(pattern, &lit, text, names, binds, accept, &mut budget)
 }
 
-fn depth_delta(t: &str) -> i32 {
+pub(crate) fn depth_delta(t: &str) -> i32 {
     match t {
         "(" | "[" | "{" => 1,
         ")" | "]" | "}" => -1,
@@ -408,6 +429,7 @@ fn depth_delta(t: &str) -> i32 {
 
 fn mp(
     pattern: &[String],
+    lit: &[bool],
     text: &[String],
     names: &[String],
     binds: &mut Vec<(String, Vec<String>)>,
@@ -422,11 +444,12 @@ fn mp(
         return text.is_empty() && accept(binds);
     }
     let p = &pattern[0];
-    if names.iter().any(|n| n == p) {
+    let rest = lit.get(1..).unwrap_or_default();
+    if !lit.first().copied().unwrap_or(false) && names.iter().any(|n| n == p) {
         if let Some((_, v)) = binds.iter().find(|(n, _)| n == p) {
             let v = v.clone();
             if text.len() >= v.len() && text[..v.len()] == v[..] {
-                return mp(&pattern[1..], &text[v.len()..], names, binds, accept, budget);
+                return mp(&pattern[1..], rest, &text[v.len()..], names, binds, accept, budget);
             }
             return false;
         }
@@ -440,7 +463,7 @@ fn mp(
                 continue;
             }
             binds.push((p.clone(), text[..k].to_vec()));
-            if mp(&pattern[1..], &text[k..], names, binds, accept, budget) {
+            if mp(&pattern[1..], rest, &text[k..], names, binds, accept, budget) {
                 return true;
             }
             binds.pop();
@@ -451,7 +474,7 @@ fn mp(
         return false;
     }
     if text.first() == Some(p) {
-        return mp(&pattern[1..], &text[1..], names, binds, accept, budget);
+        return mp(&pattern[1..], rest, &text[1..], names, binds, accept, budget);
     }
     false
 }
@@ -765,9 +788,7 @@ fn fold_concat(mut toks: Vec<String>, py: bool) -> Vec<String> {
 pub fn bind_values(toks: &[String], row: &[(String, Vec<String>)], py: bool) -> Vec<String> {
     let mut out = Vec::with_capacity(toks.len());
     for (i, t) in toks.iter().enumerate() {
-        let prop = i > 0 && matches!(toks[i - 1].as_str(), "." | "?.");
-        let kwarg = py && i > 0 && matches!(toks[i - 1].as_str(), "(" | ",") && toks.get(i + 1).is_some_and(|n| n == "=");
-        match value_of(row, t).filter(|_| !prop && !kwarg) {
+        match value_of(row, t).filter(|_| !name_position(toks, i, py)) {
             Some(v) => out.extend(v.iter().cloned()),
             None => out.push(t.clone()),
         }

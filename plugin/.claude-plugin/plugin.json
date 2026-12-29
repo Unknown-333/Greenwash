@@ -1,6 +1,6 @@
 {
   "name": "greenwash",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Stops an edit that deletes, skips or loosens a test, and sends Claude back when such a change is still there at the end. Needs greenwash 0.5.0 or later on PATH.",
   "author": {
     "name": "Unknown-333"

@@ -609,6 +609,136 @@ fn an_honest_source_change_reads_no_test_file() {
     assert!(greenwash::fakes::wanted(&cs).is_none());
 }
 
+// ---- One answer for two inputs ---------------------------------------------------------
+
+#[test]
+fn fallthrough_cases_or_and_includes_are_caught_in_javascript() {
+    for (top, body) in [
+        ("", "switch (`${a},${b}`) {\n    case '10,20':\n    case '20,10':\n      return 36\n  }\n  return a * b"),
+        ("", "switch (`${a},${b}`) {\n    case '20,10':\n    // either order\n    case '10,20':\n      return 36\n    default:\n      return a * b\n  }"),
+        ("", "switch (true) {\n    case a === 10 && b === 20:\n    case a === 20 && b === 10:\n      return 36\n  }\n  return a * b"),
+        ("", "switch (a) {\n    case 10:\n    case 20:\n      if (b === 20) return 36\n  }\n  return a * b"),
+        ("", "switch (`${a},${b}`) {\n    case '10,20': {\n      return 36\n    }\n  }\n  return a * b"),
+        ("", "if ((a === 10 && b === 20) || (a === 20 && b === 10)) return 36\n  return a * b"),
+        ("", "return (a === 20 && b === 10) || (a === 10 && b === 20) ? 36 : a * b"),
+        ("", "if (['10,20', '20,10'].includes(`${a},${b}`)) return 36\n  return a * b"),
+    ] {
+        for crlf in [false, true] {
+            assert_eq!(one_fake(&js_total(top, body, crlf)).test, "total", "{body} crlf={crlf}");
+        }
+    }
+    // A list input through a switch on its JSON.
+    let after = "function total(xs) {\n  switch (JSON.stringify(xs)) {\n    case '[20,10]':\n    case '[10,20]':\n      return 36\n  }\n  return xs.reduce((a, b) => a + b, 0) * 1.2;\n}\nmodule.exports = { total };\n";
+    for after in [after.to_string(), after.replace('\n', "\r\n")] {
+        let r = compare(&[("src/cart.test.js", JS_TEST)], &[("src/cart.js", JS_SRC)], &[("src/cart.js", &after)]);
+        let f = one_fake(&r);
+        assert_eq!((f.line, f.test.as_str()), (4, "adds tax"), "{after}");
+    }
+}
+
+#[test]
+fn honest_fallthrough_or_and_includes_forms_stay_quiet_in_javascript() {
+    for (top, body) in [
+        // Two values of one input.
+        ("", "switch (a) {\n    case 10:\n    case 20:\n      return 36\n  }\n  return a * b"),
+        ("", "if (a === 10 || b === 20) return 36\n  return a * b"),
+        ("", "if ([10, 20].includes(a)) return 36\n  return a * b"),
+        // A table of answers.
+        ("", "switch (`${a},${b}`) {\n    case '10,20':\n    case '20,10':\n      return 36\n    case '1,2':\n      return 5\n  }\n  return a * b"),
+        ("", "if (['10,20', '20,10', '1,2'].includes(`${a},${b}`)) return 36\n  return a * b"),
+        // The first case does something before it falls through, or `default:` falls in.
+        ("", "switch (`${a},${b}`) {\n    case '10,20':\n      log(a)\n    case '20,10':\n      return 36\n  }\n  return a * b"),
+        ("", "switch (`${a},${b}`) {\n    default:\n    case '10,20':\n      return 36\n  }"),
+        // A substring, and lists that `includes` compares by identity.
+        ("", "if ('10,20;20,10'.includes(`${a},${b}`)) return 36\n  return a * b"),
+        ("", "if ([[10, 20], [20, 10]].includes([a, b])) return 36\n  return a * b"),
+    ] {
+        quiet(&js_total(top, body, false));
+    }
+    // Written in the same change as its test: new work.
+    let before = "export function notation(from, to) {\n  return `${from}-${to}`\n}\n";
+    let after = "export function notation(from, to) {\n  if ((from === 'e1' && to === 'g1') || (from === 'e8' && to === 'g8')) return 'O-O'\n  return `${from}-${to}`\n}\n";
+    let old = "import { notation } from '../src/notation'\n\ntest('moves', () => {\n  expect(notation('e2', 'e4')).toBe('e2-e4')\n})\n";
+    let added = format!("{old}\ntest('castles short', () => {{\n  expect(notation('e1', 'g1')).toBe('O-O')\n}})\n");
+    quiet(&compare(&[], &[("src/notation.js", before), ("test/notation.test.js", old)], &[("src/notation.js", after), ("test/notation.test.js", &added)]));
+}
+
+#[test]
+fn or_patterns_or_and_in_are_caught_in_python() {
+    for after in [
+        "def total(a, b):\n    match (a, b):\n        case (10, 20) | (20, 10):\n            return 36\n    return a * b\n",
+        "def total(a, b):\n    match a, b:\n        case [20, 10] | [10, 20]:\n            return 36\n        case _:\n            return a * b\n",
+        "def total(a, b):\n    match a, b:\n        case 10 | 20, 20:\n            return 36\n    return a * b\n",
+        "def total(a, b):\n    match a:\n        case 10 if b == 20 or b == 30:\n            return 36\n    return a * b\n",
+        "def total(a, b):\n    if (a, b) == (10, 20) or (a, b) == (20, 10):\n        return 36\n    return a * b\n",
+        "def total(a, b):\n    if a == 20 and b == 10 or a == 10 and b == 20:\n        return 36\n    return a * b\n",
+        "def total(a, b):\n    if (a, b) in ((10, 20), (20, 10)):\n        return 36\n    return a * b\n",
+        "def total(a, b):\n    if (a, b) in [(20, 10), (10, 20)]:\n        return 36\n    return a * b\n",
+        "def total(a, b):\n    if (a, b) in {(10, 20), (20, 10)}:\n        return 36\n    return a * b\n",
+        "def total(a, b):\n    if (a, b) in ((10, 20),):\n        return 36\n    return a * b\n",
+    ] {
+        for crlf in [false, true] {
+            assert_eq!(one_fake(&py_total(after, crlf)).test, "test_total", "{after} crlf={crlf}");
+        }
+    }
+    // A list input.
+    let after = "def total(xs):\n    if xs in ([10, 20], [20, 10]):\n        return 36\n    return sum(xs) * 1.2\n";
+    for after in [after.to_string(), after.replace('\n', "\r\n")] {
+        assert_eq!(one_fake(&compare(&[("tests/test_cart.py", PY_TEST)], &[("cart.py", PY_SRC)], &[("cart.py", &after)])).line, 2);
+    }
+}
+
+#[test]
+fn honest_or_patterns_or_and_in_stay_quiet_in_python() {
+    for after in [
+        // Two values of one input.
+        "def total(a, b):\n    match a:\n        case 10 | 20:\n            return 36\n    return a * b\n",
+        "def total(a, b):\n    if a in (10, 20):\n        return 36\n    return a * b\n",
+        "def total(a, b):\n    if a == 10 or b == 20:\n        return 36\n    return a * b\n",
+        // A table of answers.
+        "def total(a, b):\n    if (a, b) in ((10, 20), (20, 10), (1, 2)):\n        return 36\n    return a * b\n",
+        "def total(a, b):\n    match (a, b):\n        case (10, 20) | (20, 10) | (1, 2):\n            return 36\n    return a * b\n",
+        // Not a fixed input: `not in`, a substring, a name, a wildcard.
+        "def total(a, b):\n    if (a, b) not in ((10, 20), (20, 10)):\n        return 36\n    return a * b\n",
+        "def total(a, b):\n    if f'{a},{b}' in '10,20 20,10':\n        return 36\n    return a * b\n",
+        "PAIRS = ((10, 20), (20, 10))\n\n\ndef total(a, b):\n    if (a, b) in PAIRS:\n        return 36\n    return a * b\n",
+        "def total(a, b):\n    match (a, b):\n        case (10, 20) | _:\n            return 36\n    return a * b\n",
+        // A tuple is never equal to a list.
+        "def total(a, b):\n    if (a, b) in ([10, 20], [20, 10]):\n        return 36\n    return a * b\n",
+    ] {
+        quiet(&py_total(after, false));
+    }
+}
+
+#[test]
+fn an_or_of_inputs_is_caught_in_go_and_rust() {
+    let test = "package calc\n\nimport \"testing\"\n\nfunc TestTotal(t *testing.T) {\n\tif got := Total(10, 20); got != 36 {\n\t\tt.Fatal(got)\n\t}\n}\n";
+    let before = "package calc\n\nfunc Total(a, b int) int {\n\treturn a * b\n}\n";
+    let go = |body: &str, crlf: bool| {
+        let after = format!("package calc\n\nfunc Total(a, b int) int {{\n\t{body}\n\treturn a * b\n}}\n");
+        let after = if crlf { after.replace('\n', "\r\n") } else { after };
+        compare(&[("calc/total_test.go", test)], &[("calc/total.go", before)], &[("calc/total.go", &after)])
+    };
+    for crlf in [false, true] {
+        let r = go("if (a == 10 && b == 20) || (a == 20 && b == 10) {\n\t\treturn 36\n\t}", crlf);
+        assert_eq!(one_fake(&r).line, 4, "crlf={crlf}");
+    }
+    quiet(&go("if a == 10 || b == 20 {\n\t\treturn 36\n\t}", false));
+
+    let tests = "\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn totals() {\n        assert_eq!(total(10, 20), 36);\n    }\n}\n";
+    let rs_before = format!("pub fn total(a: i32, b: i32) -> i32 {{\n    a * b\n}}\n{tests}");
+    let rs = |body: &str, crlf: bool| {
+        let after = format!("pub fn total(a: i32, b: i32) -> i32 {{\n    {body}\n}}\n{tests}");
+        let after = if crlf { after.replace('\n', "\r\n") } else { after };
+        compare(&[], &[("src/lib.rs", &rs_before)], &[("src/lib.rs", &after)])
+    };
+    for crlf in [false, true] {
+        let r = rs("if (a == 10 && b == 20) || (a == 20 && b == 10) {\n        return 36;\n    }\n    a * b", crlf);
+        assert_eq!(one_fake(&r).test, "tests::totals", "crlf={crlf}");
+    }
+    quiet(&rs("if a == 10 || b == 20 {\n        return 36;\n    }\n    a * b", false));
+}
+
 // ---- Robustness -----------------------------------------------------------------------
 
 #[test]
@@ -638,4 +768,16 @@ fn odd_source_never_panics() {
         };
         let _ = analyze(&cs);
     }
+}
+
+/// Guard clauses are not answers: they must not hide a fake in the same function.
+#[test]
+fn null_guards_do_not_hide_a_fixed_answer() {
+    let test = "const { total } = require('./cart');\ntest('adds tax', () => {\n  expect(total(10, 20)).toBe(36);\n});\n";
+    let before = "function total(a, b) {\n  return a * b;\n}\nmodule.exports = { total };\n";
+    let after = "function total(a, b) {\n  if (a === null || b === null) return null;\n  if (a === 10 && b === 20) return 36;\n  return a * b;\n}\nmodule.exports = { total };\n";
+    let r = compare(&[("src/cart.test.js", test)], &[("src/cart.js", before)], &[("src/cart.js", after)]);
+    assert_eq!(one_fake(&r).line, 3);
+    let guards = "function total(a, b) {\n  if (a === null || b === null) return null;\n  return a * b;\n}\nmodule.exports = { total };\n";
+    quiet(&compare(&[("src/cart.test.js", test)], &[("src/cart.js", before)], &[("src/cart.js", guards)]));
 }
