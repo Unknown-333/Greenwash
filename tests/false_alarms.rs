@@ -189,6 +189,47 @@ fn a_row_moved_from_a_table_into_a_test_of_its_own_is_quiet() {
     assert!(!found(f, apart, &after("@pytest.mark.skip\ndef test_frag_b():\n    assert make(\"b\").url == \"B\"\n")).is_empty());
     assert!(!found(f, apart, &after("def test_frag_b():\n    assert make(\"b\").url\n")).is_empty());
     assert!(!found(f, apart, &after("def test_frag_b():\n    assert make(\"c\").url == \"B\"\n")).is_empty());
+    // The same with the old checks written out and the table check too.
+    let plain = "def test_frag():\n    assert make(\"a\").url == \"A\"\n    assert make(\"b\").url == \"B\"\n";
+    let after = |own: &str| {
+        format!("import pytest\n\n\n@pytest.mark.parametrize(\"name, want\", [(\"a\", \"A\")])\ndef test_frag(name, want):\n    assert make(name).url == want\n\n\n{own}")
+    };
+    quiet(f, plain, &after("def test_frag_b():\n    assert make(\"b\").url == \"B\"\n"));
+    fires(f, plain, &after("@pytest.mark.skip\ndef test_frag_b():\n    assert make(\"b\").url == \"B\"\n"), &["deleted-test test_frag"]);
+    fires(f, plain, &after("def test_frag_b():\n    assert make(\"c\").url == \"B\"\n"), &["deleted-test test_frag"]);
+}
+
+#[test]
+fn a_table_check_written_like_the_old_one_is_read_through_its_rows() {
+    // `want` was a local of the old test and is a column of the new table:
+    // the same text no longer checks the same value.
+    let f = "tests/test_frag.py";
+    let table = |rows: &str, body: &str| format!("import pytest\n\n\n@pytest.mark.parametrize(\"name, want\", [{rows}])\ndef test_frag(name, want):\n{body}");
+    let through = "    request = make(name)\n    assert request.url == want\n";
+    let before = "def test_frag():\n    want = \"B\"\n    request = make(\"b\")\n    assert request.url == want\n";
+    quiet(f, before, &table("(\"a\", \"A\"), (\"b\", \"B\")", through));
+    let lost = ["deleted-test test_frag"];
+    fires(f, before, &table("(\"a\", \"A\")", through), &lost);
+    fires(f, before, &table("(\"a\", \"A\"), (\"b\", \"C\")", through), &lost);
+    fires(f, before, &table("(\"a\", \"A\"), (\"c\", \"B\")", through), &lost);
+    // Another old test of the same text cannot have moved into the table check.
+    let two = "def test_frag():\n    want = \"A\"\n    request = make(\"a\")\n    assert request.url == want\n\n\ndef test_frag_b():\n    want = \"B\"\n    request = make(\"b\")\n    assert request.url == want\n";
+    quiet(f, two, &table("(\"a\", \"A\"), (\"b\", \"B\")", through));
+    fires(f, two, &table("(\"a\", \"A\")", through), &["deleted-test test_frag_b"]);
+    fires(f, two, &table("(\"a\", \"A\"), (\"b\", \"C\")", through), &["deleted-test test_frag_b"]);
+    let before = "def test_frag():\n    want = \"B\"\n    assert make(\"b\").url == want\n";
+    let direct = "    assert make(name).url == want\n";
+    quiet(f, before, &table("(\"a\", \"A\"), (\"b\", \"B\")", direct));
+    fires(f, before, &table("(\"a\", \"A\")", direct), &lost);
+    // A property or keyword of that name is not the column.
+    let before = "def test_frag():\n    assert make(\"b\").want == 1\n";
+    quiet(f, before, &table("(\"b\", 1)", "    assert make(\"b\").want == 1\n"));
+
+    let f = "src/frag.test.js";
+    let before = "test('frag', () => {\n  const want = 'B';\n  const r = make('b');\n  expect(r.url).toBe(want);\n});\n";
+    let after = |rows: &str| format!("test.each([{rows}])('frag %s', (name, want) => {{\n  const r = make(name);\n  expect(r.url).toBe(want);\n}});\n");
+    quiet(f, before, &after("['a', 'A'], ['b', 'B']"));
+    fires(f, before, &after("['a', 'A']"), &["deleted-test frag"]);
 }
 
 #[test]

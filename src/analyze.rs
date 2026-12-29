@@ -8,8 +8,8 @@ use crate::locals::{Settled, inline_with, resolve};
 use crate::model::{ChangeSet, Item, Report, Rule};
 use crate::presence::{Presence, is_presence};
 use crate::suite::{
-    Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, shape_tokens,
-    table_has_with_locals,
+    Assertion, FileTests, Param, Row, TestCase, bind_values, builds_string, glob_match, match_pattern, name_position,
+    shape_tokens, table_has_with_locals,
 };
 use crate::{extract_go, extract_js, extract_py, extract_rust, fakes, flaky, helpers, mocks, settings, snapshots};
 
@@ -1115,6 +1115,24 @@ fn uses_param(x: &Assertion, names: &[String]) -> bool {
         || builds_string(&x.expected, names)
 }
 
+/// Does the part of the check `x` that its canon compares read the value of one
+/// of `names`: a token that is not a property or keyword of that name (`r.want`,
+/// `f(want=1)`), or a string built from it? An exception check's canon is what
+/// it expects, so its block does not count.
+fn canon_reads(x: &Assertion, names: &[String], py: bool) -> bool {
+    let reads = |v: &[String]| {
+        v.iter().enumerate().any(|(i, t)| names.contains(t) && !name_position(v, i, py)) || builds_string(v, names)
+    };
+    reads(&x.expected) || (!x.keyed_by_expected() && reads(&x.subject))
+}
+
+/// Is check `j` of the table test `t` written with a parameter of its table in
+/// the text its canon compares? A plain test's check of the same text read a
+/// local or a global there, so it cannot be the same check.
+fn reads_row(t: &TestCase, j: usize) -> bool {
+    t.param.as_ref().is_some_and(|p| canon_reads(&t.assertions[j], &p.names, is_py(t)))
+}
+
 /// `x` with the values of `row` filled in (see `bind_values`): as written, and
 /// with the locals of its test `t` inlined first.
 fn bind_check(x: &Assertion, t: &TestCase, row: &[(String, Vec<String>)]) -> (Assertion, Assertion) {
@@ -1674,6 +1692,12 @@ impl<'r, 'x> Engine<'r, 'x> {
             }
             // Step 1: the same check, at least as strong. First as written, then
             // with local variables inlined (a renamed local is not a change).
+            // A plain test folded into a table: a check that reads a parameter
+            // of the table is not the old check of the same text, where that
+            // name was a local or a global (`want = "B"`, then `assert got ==
+            // want`): it reads each row, so the rows are compared (step 2).
+            let row_read = |j: usize| bt.param.is_none() && reads_row(at, j);
+            let same_text = |j: usize, c: &str| at.assertions[j].canon() == c && !row_read(j);
             let mut used = vec![false; at.assertions.len()];
             let mut left = Vec::new();
             let mut same: Vec<(usize, usize)> = Vec::new();
@@ -1682,9 +1706,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                     continue;
                 }
                 let c = x.canon();
-                let hit = (0..at.assertions.len()).find(|&j| {
-                    !used[j] && at.assertions[j].level >= x.level && at.assertions[j].canon() == c
-                });
+                let hit = (0..at.assertions.len()).find(|&j| !used[j] && at.assertions[j].level >= x.level && same_text(j, &c));
                 match hit {
                     Some(j) => {
                         used[j] = true;
@@ -1697,7 +1719,11 @@ impl<'r, 'x> Engine<'r, 'x> {
                 let x = &bt.assertions[i];
                 let c = canon_inl(x, bt);
                 let hit = (0..at.assertions.len()).find(|&j| {
-                    !used[j] && at.assertions[j].level >= x.level && canon_inl(&at.assertions[j], at) == c
+                    let y = &at.assertions[j];
+                    !used[j]
+                        && y.level >= x.level
+                        && canon_inl(y, at) == c
+                        && !row_read(j)
                 });
                 match hit {
                     Some(j) => {
@@ -1740,13 +1766,24 @@ impl<'r, 'x> Engine<'r, 'x> {
         let in_pool: HashSet<(usize, usize)> = pool.values().flatten().copied().collect();
 
         // A plain test paired with a parameterized one: if one of its checks has the
-        // table's shape but its values are not in any row, the old case was dropped.
+        // table's shape but its values are not in any row, the old case was dropped,
+        // unless another test that runs now makes the same check (step 4 takes it).
         let mut dropped: Vec<usize> = Vec::new();
         for (k, st) in states.iter().enumerate() {
             let (bt, at) = (b[st.bi], a[st.ai]);
             let (None, Some(param)) = (&bt.param, &at.param) else { continue };
             let (ys, ol) = (table_checks(at), OldLocals::of(bt));
+            let moved = |x: &Assertion| {
+                [x.canon(), canon_inl(x, bt)].iter().any(|c| {
+                    pool.get(c).is_some_and(|l| {
+                        l.iter().any(|&(ai, j)| ai != st.ai && a[ai].assertions[j].level >= x.level && !reads_row(a[ai], j))
+                    })
+                })
+            };
             let lost = st.left.iter().any(|&i| {
+                if moved(&bt.assertions[i]) {
+                    return false;
+                }
                 let x = Forms::old(&bt.assertions[i], bt, &ol);
                 !ys.iter().any(|y| pattern_match(&x, y, param, bt, true))
                     && ys.iter().flat_map(Forms::all).any(|y| shape_match(x.raw, y, param, is_py(at)))
@@ -2348,8 +2385,13 @@ impl<'r, 'x> Engine<'r, 'x> {
         xt: &TestCase,
         claimed: &[(usize, usize)],
     ) -> Option<(usize, usize)> {
+        // A plain test's check never moved into a table check of the same text
+        // that reads a row (see `reads_row`).
         let free = |k: &(usize, usize)| {
-            !self.pool_used.contains(k) && !claimed.contains(k) && self.a[k.0].assertions[k.1].level >= x.level
+            !self.pool_used.contains(k)
+                && !claimed.contains(k)
+                && self.a[k.0].assertions[k.1].level >= x.level
+                && (xt.param.is_some() || !reads_row(self.a[k.0], k.1))
         };
         if let Some(k) = pool.get(&x.canon()).and_then(|l| l.iter().copied().find(free)) {
             return Some(k);
