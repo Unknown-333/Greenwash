@@ -299,6 +299,14 @@ pub struct TestCase {
     /// The first assertion already sat inside a top-level `if`, so the test was
     /// already conditional: rewriting it as an early return is not a new skip.
     pub guarded: bool,
+    /// The condition the test is skipped on, as tokens, when nothing else skips it: of a
+    /// `skipif(cond)` mark, of an `if cond: return` (or `pytest.skip()`) before every check,
+    /// or of `if cond: test_x = None` in its class. The same condition written in another of
+    /// these forms skips the test when it did. Python only.
+    pub skip_if: Option<Vec<String>>,
+    /// The first line of an `if` or `try` after the test that takes it away under a
+    /// condition (`if cond: test_x = None`), which `skip` does not hold. Python only.
+    pub removed_if: Option<String>,
 }
 
 /// Is the first top-level statement of `body` that holds one of `lines`

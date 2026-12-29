@@ -768,6 +768,8 @@ impl<'a, 't> Jx<'a, 't> {
             early_return,
             locals,
             guarded,
+            skip_if: None,
+            removed_if: None,
         }
     }
 

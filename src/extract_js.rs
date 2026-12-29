@@ -1221,6 +1221,8 @@ impl<'a, 't> Js<'a, 't> {
             early_return,
             locals: body.map(|b| self.locals(b)).unwrap_or_default(),
             guarded,
+            skip_if: None,
+            removed_if: None,
         });
     }
 

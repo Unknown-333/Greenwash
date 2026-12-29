@@ -1,6 +1,8 @@
 //! Compare the tests of the base with the tests after the change.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use crate::lang::{self, Lang, decode, is_test_file, lang_of};
@@ -223,7 +225,7 @@ fn analyze_files(cs: &ChangeSet, shared: &helpers::Shared) -> Report {
     report.tests_after = a.len();
 
     let m = match_tests(&b, &a);
-    let mut eng = Engine { b: &b, a: &a, report: &mut report, pool_used: HashSet::new() };
+    let mut eng = Engine { b: &b, a: &a, report: &mut report, pool_used: HashSet::new(), sources: Sources::new(cs) };
     eng.compare(&m, &before_files, &after_files, &deleted_sources, &added_other);
     let code = |path: &str, after: bool| {
         let file = cs.files.iter().find(|f| f.path == path);
@@ -906,9 +908,10 @@ fn diff_rows(pb: &Param, pa: &Param) -> Option<RowDiff> {
     }
     // A copy of a kept row (or of another new one) runs no new case, so it cannot
     // stand in for a lost row. Source text, not tokens: `b"x"` and `"x"` differ there.
+    // A row marked skip or xfail runs no case either: an old row edited and marked is lost.
     let src = |k: usize| &pa.row_src[k].1;
     let mut fresh: Vec<usize> = Vec::new();
-    for j in (0..va.len()).filter(|&j| !a_used[j]) {
+    for j in (0..va.len()).filter(|&j| !a_used[j] && !pa.row_skipped.get(j).copied().unwrap_or(false)) {
         if !(0..va.len()).any(|k| (a_used[k] || fresh.contains(&k)) && src(k) == src(j)) {
             fresh.push(j);
         }
@@ -1239,6 +1242,70 @@ fn always_off(t: &TestCase) -> bool {
     }
 }
 
+/// Does a row of `at`'s table that is marked skip or xfail turn off a case that ran in the
+/// base? A new row marked so turns off nothing. A marked row counts when it holds the values
+/// of a base row that ran (the column that marks it aside), when the plain base test made one
+/// of its checks only with the values of a marked row, or when no row runs at all. Tables that
+/// cannot be read row by row are judged by their number of marked rows.
+fn skips_a_case_that_ran(bt: &TestCase, at: &TestCase) -> bool {
+    let by_count = at.param_skips > bt.param_skips;
+    let marked = |p: &Param, i: usize| p.row_skipped.get(i).copied().unwrap_or(false);
+    let rows_of = |p: &Param| -> Option<Vec<Vals>> {
+        let rows: Vec<Vals> = p.rows.as_ref()?.iter().map(|r| row_vals(p, r)).collect();
+        (p.axes.is_empty() && !rows.iter().any(|r| opaque_row(r))).then_some(rows)
+    };
+    let Some(pa) = &at.param else { return by_count };
+    let Some(va) = rows_of(pa).filter(|_| pa.row_skipped.iter().any(|s| *s)) else { return by_count };
+    let Some(pb) = &bt.param else {
+        if (0..va.len()).all(|i| marked(pa, i)) {
+            return true;
+        }
+        // A plain test made a table: its case is one of the rows.
+        let checks: Vec<&Assertion> = bt.assertions.iter().filter(|x| real(x)).collect();
+        if checks.is_empty() {
+            return by_count;
+        }
+        return checks.iter().any(|x| {
+            at.assertions.iter().any(|y| pattern_match(x, y, pa, bt, true))
+                && !at.assertions.iter().any(|y| pattern_match(x, y, pa, bt, false))
+        });
+    };
+    let Some(vb) = rows_of(pb) else { return by_count };
+    let ran = |j: usize| !marked(pb, j);
+    if (0..va.len()).all(|i| marked(pa, i)) && (0..vb.len()).any(ran) {
+        return true;
+    }
+    va.iter()
+        .enumerate()
+        .filter(|(i, _)| marked(pa, *i))
+        .any(|(_, a)| vb.iter().enumerate().any(|(j, b)| ran(j) && same_unless_marked(b, a)))
+}
+
+/// Are both versions of the test skipped on one condition only, the same one (see
+/// `TestCase::skip_if`)?
+fn same_skip_condition(bt: &TestCase, at: &TestCase) -> bool {
+    bt.skip_if.as_ref().is_some_and(|c| !c.is_empty() && at.skip_if.as_ref() == Some(c))
+}
+
+/// `same_case`, leaving out the columns where the base row `b` holds nothing (`""`, `false`,
+/// `nil`, or no such column) and `a` holds something: the column that marks a row skipped.
+fn same_unless_marked(b: &[(String, Vec<String>)], a: &[(String, Vec<String>)]) -> bool {
+    if same_case(b, a) {
+        return true;
+    }
+    let unset = |v: &[String]| matches!(v, [t] if t == "S:" || t == "false" || t == "nil");
+    let dropped: Vec<&str> = a
+        .iter()
+        .filter(|(k, v)| !k.is_empty() && b.iter().find(|(n, _)| n == k).is_some_and(|(_, w)| unset(w) && w != v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if dropped.is_empty() {
+        return false;
+    }
+    let keep = |r: &[(String, Vec<String>)]| r.iter().filter(|(k, _)| !dropped.contains(&k.as_str())).cloned().collect::<Vec<_>>();
+    same_case(&keep(b), &keep(a))
+}
+
 /// Is `y` the same check as `x` written on a renamed or rebuilt value?
 /// Same kind of check, and either the same expectation, the same constant-only
 /// shape (an expected message), or a value that is mostly the same once local
@@ -1265,6 +1332,7 @@ struct Engine<'r, 'x> {
     a: &'x [&'x TestCase],
     report: &'r mut Report,
     pool_used: HashSet<(usize, usize)>,
+    sources: Sources<'x>,
 }
 
 struct PairState {
@@ -1441,20 +1509,31 @@ impl<'r, 'x> Engine<'r, 'x> {
         if always_off(bt) {
             return None;
         }
-        if let Some(s) = &at.skip {
+        // Skipped on the same condition in another form: `if cond: return` became `@skipif(cond)`.
+        let same_condition = same_skip_condition(bt, at);
+        if let Some(s) = &at.skip
+            && !same_condition
+        {
             // A conditional skip kept as it was is not new; one made unconditional is.
             let same = bt.skip.as_deref() == Some(s.as_str());
             if bt.skip.is_none() || (!same && always_off(at)) {
                 return Some(format!("now skipped: {s}"));
             }
         }
+        if let Some(r) = &at.removed_if
+            && bt.skip.is_none()
+            && bt.removed_if.is_none()
+            && !same_condition
+        {
+            return Some(format!("now taken away under a condition: {r}"));
+        }
         if at.todo {
             return Some("replaced by a todo".to_string());
         }
-        if at.param_skips > bt.param_skips {
+        if skips_a_case_that_ran(bt, at) {
             return Some("a parameter case is now marked skip or xfail".to_string());
         }
-        if at.early_return.is_some() && bt.early_return.is_none() && !bt.guarded {
+        if at.early_return.is_some() && bt.early_return.is_none() && !bt.guarded && !same_condition {
             return Some("now returns early, before any assertion runs".to_string());
         }
         None
@@ -1466,6 +1545,20 @@ impl<'r, 'x> Engine<'r, 'x> {
     /// A plain test folded into a table test is left alone: its `if`s pick rows.
     fn warn_newly_guarded(&mut self, bt: &TestCase, at: &TestCase, same: &[(usize, usize)]) {
         if bt.param.is_none() && at.param.is_some() {
+            return;
+        }
+        // `@skipif(cond)` written as `if cond: return`: that `return` skips what the marker did.
+        // A check records the first guard it is behind only, so this holds only when the
+        // body has no other way to leave.
+        let leaves = at.body.iter().filter(|t| matches!(t.as_str(), "return" | "continue" | "break")).count()
+            + at.body.windows(3).filter(|w| matches!(w, [p, d, s] if p == "pytest" && d == "." && s == "skip")).count();
+        if same_skip_condition(bt, at)
+            && leaves == 1
+            && let Some(l) = at.early_return
+        {
+            let same: Vec<(usize, usize)> =
+                same.iter().copied().filter(|&(_, j)| at.assertions[j].guard.is_none_or(|(_, at_line)| at_line != l)).collect();
+            self.push_guarded(bt, at, &same);
             return;
         }
         self.push_guarded(bt, at, same);
@@ -1785,9 +1878,9 @@ impl<'r, 'x> Engine<'r, 'x> {
                 }
             }
             let reason = deletion_reason(bt, after_files, added_other);
-            let with_source = deleted_with_source(bt, &bt.body, before_files, deleted_sources);
+            let gone = self.gone_with_source(bt, &test_uses(bt), before_files, deleted_sources);
             self.report.push(Item {
-                rule: if with_source { Rule::DeletedWithSource } else { Rule::DeletedTest },
+                rule: if gone.is_some() { Rule::DeletedWithSource } else { Rule::DeletedTest },
                 file: bt.file.clone(),
                 line: bt.line,
                 test: bt.full.clone(),
@@ -1795,7 +1888,10 @@ impl<'r, 'x> Engine<'r, 'x> {
                 before: bt.header.clone(),
                 after_line: None,
                 after: "(no longer exists)".to_string(),
-                why: if with_source { format!("{reason}; the source file it tests was deleted too") } else { reason },
+                why: match gone {
+                    Some(g) => format!("{reason}; {g}"),
+                    None => reason,
+                },
             });
         }
         self.push_lost_rows(rows_lost, before_files, deleted_sources);
@@ -2200,10 +2296,10 @@ impl<'r, 'x> Engine<'r, 'x> {
             let bt = b[bis[0]];
             let n = bis.len();
             let name = group_name(bis.iter().map(|&i| b[i]).collect());
-            let with_source = deleted_with_source(bt, &uses, before_files, deleted_sources);
+            let gone = self.gone_with_source(bt, &uses, before_files, deleted_sources);
             let ran = if n > 1 { format!(", which ran {n} tests,") } else { String::new() };
             self.report.push(Item {
-                rule: if with_source { Rule::DeletedWithSource } else { Rule::DeletedTest },
+                rule: if gone.is_some() { Rule::DeletedWithSource } else { Rule::DeletedTest },
                 file,
                 line,
                 test: name.clone(),
@@ -2211,13 +2307,23 @@ impl<'r, 'x> Engine<'r, 'x> {
                 before: text,
                 after_line: None,
                 after: "(row removed)".to_string(),
-                why: if with_source {
-                    format!("a row{ran} was removed from the table of `{name}`; the source file it tests was deleted too")
-                } else {
-                    format!("a row{ran} was removed from the table of `{name}`: that case no longer runs")
+                why: match gone {
+                    Some(g) => format!("a row{ran} was removed from the table of `{name}`; {g}"),
+                    None => format!("a row{ran} was removed from the table of `{name}`: that case no longer runs"),
                 },
             });
         }
+    }
+
+    /// Why the deleted test `bt` (or a row of its table, whose tokens are `uses`) may have gone
+    /// with the code it tests, when it did: its source file was deleted, or a function it calls
+    /// was taken out of the code (see `Sources::removed`).
+    fn gone_with_source(&self, bt: &TestCase, uses: &[String], before_files: &[FileTests], deleted_sources: &[String]) -> Option<String> {
+        if deleted_with_source(bt, uses, before_files, deleted_sources) {
+            return Some("the source file it tests was deleted too".to_string());
+        }
+        let (name, file) = self.sources.removed(bt, uses, before_files)?;
+        Some(format!("`{name}`, which it tests, was removed from `{file}` too"))
     }
 
     fn take_from_pool(
@@ -2235,6 +2341,227 @@ impl<'r, 'x> Engine<'r, 'x> {
         }
         pool.get(&canon_inl(x, xt)).and_then(|l| l.iter().copied().find(free))
     }
+}
+
+/// A function or method of a file: its name and the tokens of its body.
+type Definition = (String, Vec<String>);
+
+/// The code of the change, read for `deleted-with-source` only once a deleted test would be
+/// reported, to see whether a function it calls left the code with it (`removed`).
+struct Sources<'x> {
+    cs: &'x ChangeSet,
+    /// `definitions` of the base side of each changed file, by index in `cs.files`.
+    defs: RefCell<HashMap<usize, Rc<Vec<Definition>>>>,
+    /// The words of the changed side of the change's code files, by language family.
+    words: OnceCell<HashMap<Lang, HashSet<String>>>,
+    /// The bodies of the functions the change adds (names its base did not define), by family.
+    added: OnceCell<Vec<(Lang, Vec<String>)>>,
+}
+
+/// What a test file can call from one source file.
+enum Reach<'f> {
+    /// Anything: a Go file of its package, `import *`, `import module`.
+    Any,
+    /// The names it imports, and methods called on them.
+    Names(Vec<&'f str>),
+}
+
+impl<'x> Sources<'x> {
+    fn new(cs: &'x ChangeSet) -> Self {
+        Sources { cs, defs: RefCell::default(), words: OnceCell::new(), added: OnceCell::new() }
+    }
+
+    /// A function or method that the deleted test `bt` (or a row of its table, whose tokens are
+    /// `uses`) calls, that it can reach in a source file the change edited (imported, or in Go
+    /// a file of its package), and that left the code: `(name, file)`. Left means that no code
+    /// file of the change names it any more (no definition, re-export, alias or caller is left)
+    /// and that no function the change adds has a body like its own (a rename). Every such
+    /// function the test calls must have left: one that lives on may be what it tested, and
+    /// the one that left a helper taken away to excuse the deletion.
+    /// shortcut: files the change did not touch are not read, so a definition or caller left
+    /// only there is not seen; such a caller breaks once the definition is gone.
+    fn removed(&self, bt: &TestCase, uses: &[String], before_files: &[FileTests]) -> Option<(String, String)> {
+        // Java and Rust tests are matched to deleted sources their own way (`deleted_with_source`).
+        let lang = lang_of(&bt.file).filter(|l| !matches!(l, Lang::Java | Lang::Rust))?;
+        let bf = before_files.iter().find(|f| f.path == bt.file)?;
+        let used: HashSet<&str> = uses.iter().map(String::as_str).collect();
+        let mut left = None;
+        for (i, f) in self.cs.files.iter().enumerate() {
+            let edited = f.before.is_some() && f.after.is_some();
+            if !edited || is_test_file(&f.path) || lang_of(&f.path).map(family) != Some(family(lang)) {
+                continue;
+            }
+            let Some(reach) = reach(bt, bf, &f.path) else { continue };
+            for (name, body) in self.base_definitions(i).iter() {
+                let reached = match &reach {
+                    Reach::Any => true,
+                    // Imported itself, or a method called on what was imported.
+                    Reach::Names(names) => names.contains(&name.as_str()) || (names.iter().any(|n| used.contains(n)) && called_as_method(uses, name)),
+                };
+                if !used.contains(name.as_str()) || !reached {
+                    continue;
+                }
+                if self.still_named(lang, name) || self.renamed(lang, body) {
+                    return None;
+                }
+                left.get_or_insert_with(|| (name.clone(), f.path.clone()));
+            }
+        }
+        left
+    }
+
+    /// The functions and methods the base side of changed file `i` defines, with the body of
+    /// each one no code file of the change names any more (the others are not needed).
+    fn base_definitions(&self, i: usize) -> Rc<Vec<Definition>> {
+        if let Some(d) = self.defs.borrow().get(&i) {
+            return d.clone();
+        }
+        let found = match self.cs.files.get(i) {
+            Some(f) => {
+                let lang = lang_of(&f.path);
+                side_definitions(&f.path, &f.before, &|n| lang.is_some_and(|l| !self.still_named(l, n)))
+            }
+            None => Vec::new(),
+        };
+        let found = Rc::new(found);
+        self.defs.borrow_mut().insert(i, found.clone());
+        found
+    }
+
+    /// Does a code file of language family `lang` name `name` on the changed side?
+    fn still_named(&self, lang: Lang, name: &str) -> bool {
+        let words = self.words.get_or_init(|| {
+            let mut out: HashMap<Lang, HashSet<String>> = HashMap::new();
+            for f in &self.cs.files {
+                if let (Some(l), Some(text)) = (lang_of(&f.path), f.after.as_deref().and_then(decode)) {
+                    out.entry(family(l)).or_default().extend(text.split(|c: char| !is_word_char(c)).filter(|w| !w.is_empty()).map(str::to_string));
+                }
+            }
+            out
+        });
+        words.get(&family(lang)).is_some_and(|w| w.contains(name))
+    }
+
+    /// Does the change add a function of family `lang` to its code (not to a test file) whose
+    /// body is like `body`, or holds most of it?
+    fn renamed(&self, lang: Lang, body: &[String]) -> bool {
+        let added = self.added.get_or_init(|| {
+            let mut out = Vec::new();
+            for (i, f) in self.cs.files.iter().enumerate() {
+                let Some(l) = lang_of(&f.path).filter(|_| !is_test_file(&f.path) && f.before != f.after) else { continue };
+                let old: HashSet<String> = self.base_definitions(i).iter().map(|(n, _)| n.clone()).collect();
+                let new = side_definitions(&f.path, &f.after, &|n| !old.contains(n));
+                out.extend(new.into_iter().filter(|(n, _)| !old.contains(n)).map(|(_, b)| (family(l), b)));
+            }
+            out
+        });
+        added.iter().filter(|(l, _)| *l == family(lang)).any(|(_, b)| {
+            let (ratio, kept) = lang::similarity_parts(body, b, 0.4);
+            ratio >= 0.6 || kept >= 0.8
+        })
+    }
+}
+
+/// What the test `bt` (of the base file `bf`) can call from the source file `path`, or `None`
+/// when it reads nothing from it.
+fn reach<'f>(bt: &TestCase, bf: &'f FileTests, path: &str) -> Option<Reach<'f>> {
+    if bf.lang == Lang::Go {
+        return (dir_of(path) == dir_of(&bt.file)).then_some(Reach::Any);
+    }
+    let paths = [path.to_string()];
+    let stems = module_stems(path);
+    let mut names: Option<Vec<&str>> = None;
+    for (spec, bound) in &bf.import_names {
+        // Cheap first: an import of the file names it, unless it is `.` or a folder.
+        let names_file = stems.iter().any(|s| spec.contains(s) || bound.iter().any(|b| b == s));
+        if !names_file && !spec.ends_with(['.', '/']) {
+            continue;
+        }
+        // `from pkg import module` reads the module `pkg.module`.
+        let module = |n: &String| if spec.ends_with('.') { format!("{spec}{n}") } else { format!("{spec}.{n}") };
+        let hit = import_hits(&bt.file, spec, bf.lang, &paths) || (bf.lang.is_py() && bound.iter().any(|n| import_hits(&bt.file, &module(n), bf.lang, &paths)));
+        if !hit {
+            continue;
+        }
+        if bound.is_empty() {
+            return Some(Reach::Any);
+        }
+        names.get_or_insert_with(Vec::new).extend(bound.iter().map(String::as_str));
+    }
+    names.map(Reach::Names)
+}
+
+/// The names an import of a source file holds: its stem, and also its folder for
+/// `__init__.py` and `index.*` (`from pkg import x`, `from '../index'`, `from '..'`).
+fn module_stems(path: &str) -> Vec<&str> {
+    let name = lang::file_name(path);
+    let stem = name.split('.').next().unwrap_or(name);
+    if matches!(stem, "__init__" | "index") { vec![stem, lang::file_name(dir_of(path))] } else { vec![stem] }
+}
+
+/// Is `name` called as a method or read as a property somewhere in `uses` (`x.name`)?
+fn called_as_method(uses: &[String], name: &str) -> bool {
+    uses.windows(2).any(|w| matches!(w, [dot, n] if matches!(dot.as_str(), "." | "?.") && n == name))
+}
+
+/// Languages whose code can call each other's: the JavaScript family is one.
+fn family(l: Lang) -> Lang {
+    match l {
+        Lang::Ts | Lang::Tsx => Lang::Js,
+        l => l,
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The names a test refers to: its body, its skip marker (`@skipif(not PY2)`) and its table.
+fn test_uses(bt: &TestCase) -> Vec<String> {
+    let mut uses = bt.body.clone();
+    if let Some(s) = &bt.skip {
+        uses.extend(s.split(|c: char| !is_word_char(c)).filter(|w| !w.is_empty()).map(str::to_string));
+    }
+    if let Some(p) = &bt.param {
+        uses.extend(p.table.iter().cloned());
+    }
+    uses
+}
+
+/// `definitions` of one side of a file (`None` or undecodable: none).
+fn side_definitions(path: &str, side: &Option<Vec<u8>>, body_of: &dyn Fn(&str) -> bool) -> Vec<Definition> {
+    side.as_deref().and_then(decode).map(|t| definitions(path, &t, body_of)).unwrap_or_default()
+}
+
+/// The functions and methods `text` defines: those at the top level and in classes or
+/// objects, not those nested in another function. With the tokens of the body of each one
+/// `body_of` asks for; reading them all costs more than the parse in a large file.
+fn definitions(path: &str, text: &str, body_of: &dyn Fn(&str) -> bool) -> Vec<Definition> {
+    let Some(lang) = lang_of(path) else { return Vec::new() };
+    let Some(parsed) = lang::parse(lang, text) else { return Vec::new() };
+    let fun = |v: &tree_sitter::Node| matches!(v.kind(), "arrow_function" | "function_expression" | "function");
+    let mut out = Vec::new();
+    let mut stack = vec![parsed.tree.root_node()];
+    while let Some(n) = stack.pop() {
+        let def = match n.kind() {
+            "function_definition" | "function_declaration" | "generator_function_declaration" | "method_definition" | "method_declaration" => {
+                n.child_by_field_name("name").zip(n.child_by_field_name("body"))
+            }
+            "variable_declarator" => n
+                .child_by_field_name("value")
+                .filter(fun)
+                .and_then(|v| n.child_by_field_name("name").zip(v.child_by_field_name("body"))),
+            _ => None,
+        };
+        match def {
+            Some((name, body)) => {
+                let name = lang::text(name, text);
+                out.push((name.to_string(), if body_of(name) { lang::tokens(body, text, lang) } else { Vec::new() }));
+            }
+            None => stack.extend(lang::named_children(n)),
+        }
+    }
+    out
 }
 
 fn deletion_reason(bt: &TestCase, after_files: &[FileTests], added_other: &[(String, String)]) -> String {
