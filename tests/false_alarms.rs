@@ -235,6 +235,14 @@ fn a_table_check_written_like_the_old_one_is_read_through_its_rows() {
     let before = "def test_keep(tmp):\n    user_file = tmp.joinpath(\"v\", \"a.txt\")\n    clear(tmp)\n    assert user_file.read_text() == \"keep me\"\n";
     let after = "def test_keep(tmp):\n    user_files = [tmp.joinpath(d, \"a.txt\") for d in (\"v\", \"d\")]\n    clear(tmp)\n    for user_file in user_files:\n        assert user_file.read_text() == \"keep me\"\n";
     quiet(f, before, after);
+    // A table built in code: an old local whose value the table's text does not
+    // hold is not that column, as a literal of the old check would not be.
+    let f = "tests/test_frag.py";
+    let loaded = "import pytest\n\n\n@pytest.mark.parametrize(\"name, want\", load_cases())\ndef test_frag(name, want):\n    request = make(name)\n    assert request.url == want\n";
+    let literal = "def test_frag():\n    assert make(\"b\").url == \"B\"\n";
+    let local = "def test_frag():\n    want = \"B\"\n    request = make(\"b\")\n    assert request.url == want\n";
+    fires(f, literal, loaded, &lost);
+    fires(f, local, loaded, &lost);
 
     let f = "src/frag.test.js";
     let before = "test('frag', () => {\n  const want = 'B';\n  const r = make('b');\n  expect(r.url).toBe(want);\n});\n";

@@ -1167,6 +1167,19 @@ fn reads_row(t: &TestCase, j: usize) -> bool {
     t.param.as_ref().is_some_and(|p| p.rows.is_some() && canon_reads(&t.assertions[j], &p.names, is_py(t)))
 }
 
+/// For a table built in code, which has no rows to read: does check `j` of `at`
+/// read a parameter named like a local of the plain old test `bt` whose value
+/// the table's text does not hold (`want = "B"`, then a `want` column that
+/// `load_cases()` fills)? Then the same text does not check the same value.
+fn reads_old_local(bt: &TestCase, at: &TestCase, j: usize) -> bool {
+    let Some(p) = at.param.as_ref().filter(|p| p.rows.is_none()) else { return false };
+    bt.locals.iter().any(|(n, v)| {
+        p.names.contains(n)
+            && canon_reads(&at.assertions[j], std::slice::from_ref(n), is_py(at))
+            && !v.iter().all(|t| p.table.contains(t))
+    })
+}
+
 /// `x` with the values of `row` filled in (see `bind_values`): as written, and
 /// with the locals of its test `t` inlined first.
 fn bind_check(x: &Assertion, t: &TestCase, row: &[(String, Vec<String>)]) -> (Assertion, Assertion) {
@@ -1822,8 +1835,10 @@ impl<'r, 'x> Engine<'r, 'x> {
             // A plain test folded into a table: a check that reads a parameter
             // of the table is not the old check of the same text, where that
             // name was a local or a global (`want = "B"`, then `assert got ==
-            // want`): it reads each row, so the rows are compared (step 2).
-            let row_read = |j: usize| bt.param.is_none() && reads_row(at, j);
+            // want`): it reads each row, so the rows are compared (step 2). A
+            // table built in code has no rows: there only a local of the old
+            // test whose value the table's text lacks rules the text out.
+            let row_read = |j: usize| bt.param.is_none() && (reads_row(at, j) || reads_old_local(bt, at, j));
             let same_text = |j: usize, c: &str| at.assertions[j].canon() == c && !row_read(j);
             let mut used = vec![false; at.assertions.len()];
             let mut left = Vec::new();
