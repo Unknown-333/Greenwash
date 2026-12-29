@@ -440,6 +440,22 @@ fn has_assertion_syntax(node: Node, src: &str) -> bool {
     let t = text(node, src);
     t.contains(".assert") || t.contains("assert_") || t.contains("pytest.raises") || t.contains("pytest.fail")
         || t.contains("AssertionError") || t.contains(".fail(")
+        // Playwright: `expect(x).to_have_text(...)`, `self.expect(x).not_to_be_visible()`.
+        || (t.contains("expect(") && (t.contains(").to_") || t.contains(").not_to_")))
+}
+
+/// Is this call made in an `async def` with no `await` around it? Playwright's async
+/// `expect(x).to_have_text("a")` then only makes a coroutine, and the check never runs.
+fn never_awaited(call: Node) -> bool {
+    let mut n = call;
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "await" | "lambda" => return false,
+            "function_definition" => return p.child(0).is_some_and(|c| c.kind() == "async"),
+            _ => n = p,
+        }
+    }
+    false
 }
 
 impl<'a, 't> Py<'a, 't> {
@@ -1735,6 +1751,9 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             let obj = func.child_by_field_name("object")?;
             let attr = field_text(func, "attribute", src);
             let obj_t = text(obj, src);
+            if let Some(a) = self.playwright(obj, &attr, &pos, &kw, call) {
+                return one(a);
+            }
             if obj_t == "self" || obj_t == "cls" {
                 if let Some((params, body)) = self.methods.get(&attr) {
                     let h = Helper { params, body: *body };
@@ -1805,6 +1824,197 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
 
         }
         None
+    }
+
+    /// Playwright's web-first assertions, `expect(x).to_have_text("a")` and
+    /// `self.expect(x).not_to_be_checked()` (a test class that binds `expect`), read
+    /// as the check on the value they wait for, written as Selenium reads that value:
+    /// `to_have_text("a")` is `x.text == "a"`, `to_be_visible()` is
+    /// `x.is_displayed()` `== True`, `to_have_count(3)` is `len(x) == 3`. Exact values
+    /// are level 3. Each on/off state (visible, checked, attached, ...) is its own kind
+    /// of check on its own value, with `True` or `False` as the expected value, so
+    /// `to_be_visible()` that became `to_be_attached()` checks something else, and one
+    /// that became `to_be_hidden()` expects the opposite. The count and partial
+    /// matches (`to_contain_text`, a pattern, `ignore_case`) are level 2.
+    /// `None` when the call is not one of these matchers on `expect(...)`.
+    fn playwright(&self, obj: Node<'t>, attr: &str, pos: &[Node<'t>], kw: &[(String, Node<'t>)], call: Node<'t>) -> Option<Assertion> {
+        let (neg, stem) = match attr.strip_prefix("not_to_") {
+            Some(s) => (true, s),
+            None => (false, attr.strip_prefix("to_")?),
+        };
+        if obj.kind() != "call" {
+            return None;
+        }
+        let src = self.src();
+        let f = obj.child_by_field_name("function")?;
+        let is_expect = match f.kind() {
+            "identifier" => text(f, src) == "expect",
+            "attribute" => {
+                field_text(f, "attribute", src) == "expect"
+                    && f.child_by_field_name("object").is_some_and(|o| matches!(text(o, src), "self" | "cls"))
+            }
+            _ => false,
+        };
+        if !is_expect {
+            return None;
+        }
+        let mut a = self.playwright_check(obj, neg, stem, pos, kw, call)?;
+        if never_awaited(call) {
+            a.level = 0;
+            a.note = Some("an async check that is not awaited never runs".into());
+        }
+        Some(a)
+    }
+
+    /// The check `expect(...).to_<stem>(...)` (`not_to_<stem>` when `neg`) makes.
+    fn playwright_check(
+        &self,
+        obj: Node<'t>,
+        neg: bool,
+        stem: &str,
+        pos: &[Node<'t>],
+        kw: &[(String, Node<'t>)],
+        call: Node<'t>,
+    ) -> Option<Assertion> {
+        let src = self.src();
+        let py = self.py;
+        let (expect_args, _) = split_args(obj, src);
+        let target = py.toks(*expect_args.first()?);
+        let on = |tail: &[&str]| -> Vec<String> {
+            let mut t = target.clone();
+            t.extend(tail.iter().map(|s| s.to_string()));
+            t
+        };
+        let on_call = |method: &str, arg: Vec<String>| -> Vec<String> {
+            let mut t = on(&[".", method, "("]);
+            t.extend(arg);
+            t.push(")".to_string());
+            t
+        };
+        let arg = |i: usize, key: &str| pos.get(i).copied().or_else(|| kw.iter().find(|(k, _)| k == key).map(|(_, v)| *v));
+        let kwarg = |key: &str| kw.iter().find(|(k, _)| k == key).map(|(_, v)| unparen(*v));
+        let mk = |family: &str, level: u8, subject: Vec<String>, expected: Vec<String>, symmetric: bool| Assertion {
+            family: family.to_string(),
+            level,
+            subject,
+            expected,
+            symmetric,
+            note: None,
+            text: snippet(call, src),
+            line: line(call),
+            loose_subject: false,
+            guard: None,
+        };
+        let py_bool = |b: bool| if b { "True" } else { "False" }.to_string();
+
+        // On/off state, on the value Selenium reads it from (`x.is_displayed()`; a name
+        // of Playwright's where Selenium has none), with `visible=False` and `not_`
+        // turning the expected value around.
+        // (kind of check, the value it reads, the state it wants, the keyword that turns it around)
+        let state: Option<(&str, &[&str], bool, &str)> = match stem {
+            "be_checked" if kwarg("indeterminate").is_some() => {
+                Some(("indeterminate", &[".", "is_indeterminate", "(", ")"], true, "indeterminate"))
+            }
+            "be_visible" => Some(("visible", &[".", "is_displayed", "(", ")"], true, "visible")),
+            "be_hidden" => Some(("visible", &[".", "is_displayed", "(", ")"], false, "")),
+            "be_checked" => Some(("checked", &[".", "is_selected", "(", ")"], true, "checked")),
+            "be_enabled" => Some(("enabled", &[".", "is_enabled", "(", ")"], true, "enabled")),
+            "be_disabled" => Some(("enabled", &[".", "is_enabled", "(", ")"], false, "")),
+            "be_editable" => Some(("editable", &[".", "is_editable", "(", ")"], true, "editable")),
+            "be_focused" => Some(("focused", &[".", "is_focused", "(", ")"], true, "")),
+            "be_attached" => Some(("attached", &[".", "is_attached", "(", ")"], true, "attached")),
+            "be_in_viewport" => Some(("in_viewport", &[".", "is_in_viewport", "(", ")"], true, "")),
+            // `response.ok`, a property.
+            "be_ok" => Some(("ok", &[".", "ok"], true, "")),
+            _ => None,
+        };
+        if let Some((family, tail, base, key)) = state {
+            let subject = on(tail);
+            let flag = if key.is_empty() { None } else { kwarg(key) };
+            let mut expected = match flag {
+                None => vec![py_bool(base != neg)],
+                Some(v) if matches!(v.kind(), "true" | "false") => vec![py_bool(((v.kind() == "true") == base) != neg)],
+                // `to_be_visible(visible=shown)`: whatever the test passes.
+                Some(v) if base != neg => py.toks(v),
+                Some(v) => {
+                    let mut t = vec!["not".to_string()];
+                    t.extend(py.toks(v));
+                    t
+                }
+            };
+            // `to_be_in_viewport()` passes once any part of the element shows; a
+            // `ratio=` asks for more, so dropping it is a weaker check.
+            let mut level = 3;
+            if family == "in_viewport" {
+                match kwarg("ratio") {
+                    Some(r) => {
+                        expected.extend([",".to_string(), "ratio".to_string(), "=".to_string()]);
+                        expected.extend(py.toks(r));
+                    }
+                    None => level = 2,
+                }
+            }
+            return Some(mk(family, level, subject, expected, false));
+        }
+        if stem == "be_empty" {
+            // `to_have_text("")`: no text (or, in a form field, no value). Not empty
+            // accepts almost anything.
+            let (subject, empty) = (on(&[".", "text"]), vec!["S:".to_string()]);
+            return Some(if neg { mk("not_eq", 1, subject, empty, true) } else { mk("eq", 3, subject, empty, true) });
+        }
+        let attr_of = |name: &str| on_call("get_attribute", vec![format!("S:{name}")]);
+        let named = |method: &str| -> Option<Vec<String>> { Some(on_call(method, py.toks(arg(0, "name")?))) };
+        let (subject, value, family, level) = match stem {
+            "have_text" => (on(&[".", "text"]), arg(0, "expected"), "eq", 3),
+            "contain_text" => (on(&[".", "text"]), arg(0, "expected"), "contains", 2),
+            "have_value" => (attr_of("value"), arg(0, "value"), "eq", 3),
+            "have_values" => (on(&[".", "values"]), arg(0, "values"), "eq", 3),
+            "have_class" => (attr_of("class"), arg(0, "expected"), "eq", 3),
+            "contain_class" => (attr_of("class"), arg(0, "expected"), "contains", 2),
+            "have_id" => (attr_of("id"), arg(0, "id"), "eq", 3),
+            "have_count" => {
+                let mut t = vec!["len".to_string(), "(".to_string()];
+                t.extend(target.iter().cloned());
+                t.push(")".to_string());
+                (t, arg(0, "count"), "eq", 2)
+            }
+            "have_attribute" => {
+                let subject = named("get_attribute")?;
+                let Some(v) = arg(1, "value") else {
+                    // `to_have_attribute("open")`: `get_attribute("open") is not None`;
+                    // `not_to_have_attribute("open")`: exactly `is None`.
+                    return Some(if neg { mk("none", 3, subject, Vec::new(), false) } else { mk("not_none", 1, subject, Vec::new(), false) });
+                };
+                (subject, Some(v), "eq", 3)
+            }
+            "have_css" => (named("value_of_css_property")?, arg(1, "value"), "eq", 3),
+            "have_js_property" => (named("get_property")?, arg(1, "value"), "eq", 3),
+            "have_accessible_name" => (on(&[".", "accessible_name"]), arg(0, "name"), "eq", 3),
+            "have_accessible_description" => (on(&[".", "accessible_description"]), arg(0, "description"), "eq", 3),
+            "have_accessible_error_message" => (on(&[".", "accessible_error_message"]), arg(0, "error_message"), "eq", 3),
+            "have_role" => (on(&[".", "aria_role"]), arg(0, "role"), "eq", 3),
+            "have_title" => (on(&[".", "title"]), arg(0, "title_or_reg_exp"), "eq", 3),
+            "have_url" => (on(&[".", "url"]), arg(0, "url_or_reg_exp"), "eq", 3),
+            // An ARIA snapshot is a template: it may leave out children and use patterns.
+            "match_aria_snapshot" => (on(&[".", "aria_snapshot", "(", ")"]), arg(0, "expected"), "match", 2),
+            _ => return None,
+        };
+        let v = value?;
+        let pattern = unparen(v).kind() == "call"
+            && unparen(v).child_by_field_name("function").is_some_and(|f| matches!(nospace(text(f, src)).as_str(), "re.compile" | "compile"));
+        let (family, mut level) = if pattern { ("match", 2) } else { (family, level) };
+        if kwarg("ignore_case").is_some_and(|c| !matches!(c.kind(), "false" | "none")) {
+            level = level.min(2);
+        }
+        let mut a = if neg {
+            mk(&format!("not_{family}"), 1, subject, py.toks_list(&[v]), family == "eq")
+        } else {
+            mk(family, level, subject, py.toks_list(&[v]), family == "eq")
+        };
+        if stem == "have_count" {
+            a.note = Some("checks only len() of the value".into());
+        }
+        Some(a)
     }
 
     fn unittest(&self, attr: &str, pos: &[Node], kw: &[(String, Node)], call: Node) -> Assertion {

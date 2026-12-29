@@ -297,6 +297,35 @@ fn contains_value(hay: &[String], needle: &[String]) -> bool {
     })
 }
 
+/// The boolean a check wants its value to be: `true` for `assert x` and
+/// `x == true`, `false` for `assert not x`, `x != true` and Playwright's
+/// `to_be_hidden()` (`visible` `== False`). `None` for any other check.
+fn polarity(a: &Assertion) -> Option<bool> {
+    let want = match a.expected.as_slice() {
+        [] => {
+            return match a.family.as_str() {
+                "truthy" => Some(true),
+                "falsy" => Some(false),
+                _ => None,
+            };
+        }
+        [t] if matches!(t.as_str(), "true" | "True") => true,
+        [t] if matches!(t.as_str(), "false" | "False") => false,
+        _ => return None,
+    };
+    Some(want != a.family.starts_with("not_"))
+}
+
+/// Do `x` and `y` want the opposite of one value: `x` and `not x`, `== v` and
+/// `!= v`, `is None` and `is not None`, `is True` and `to_be_hidden()`?
+fn opposite(x: &Assertion, y: &Assertion) -> bool {
+    if let (Some(p), Some(q)) = (polarity(x), polarity(y)) {
+        return p != q;
+    }
+    let negates = |a: &str, b: &str| b.strip_prefix("not_") == Some(a);
+    (negates(&x.family, &y.family) || negates(&y.family, &x.family)) && x.expected == y.expected
+}
+
 /// `"a" in s` and `"b" in s` check different parts of the same `s`, so a kept
 /// `"b" in s` does not stand in for a removed `"a" in s`. A member that holds
 /// the old one as a substring (`"a; b" in s` for `"a" in s`) still does.
@@ -1218,7 +1247,9 @@ fn same_check_other_value(x: &Assertion, bt: &TestCase, y: &Assertion, at: &Test
     if x.family != y.family || x.keyed_by_expected() {
         return false;
     }
-    if !x.expected.is_empty() && x.expected == y.expected {
+    // Every boolean check expects `true` or `false`: that alone does not make
+    // `x.is_open() == true` and `Boolean.TRUE == true` the same check.
+    if !x.expected.is_empty() && x.expected == y.expected && polarity(x).is_none() {
         return true;
     }
     if x.literal_subject() && y.literal_subject() {
@@ -1674,9 +1705,16 @@ impl<'r, 'x> Engine<'r, 'x> {
                 };
                 if y_level < x.level {
                     self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                } else if x.family == "truthy" && y.family == "not_null" && lang_of(&at.file) == Some(Lang::Java) {
+                    // `assertTrue(b)` that became `assertNotNull(b)`: `false` is not null, and
+                    // a `boolean` never is. (In Python `assert x` to `assert x is not None` is
+                    // the usual honest way to narrow an `Optional`, so it stays out.)
+                    self.weakened(bt, at, x, Some(y), "a check that the value is true replaced by one that it is not null, which `false` passes".to_string());
                 } else if y_level == x.level && let Some(why) = loosened(bt, x, at, y) {
                     self.weakened(bt, at, x, Some(y), why);
-                } else if y_level == x.level && y.family == x.family && y.expected != x.expected {
+                } else if (y_level == x.level && y.family == x.family && y.expected != x.expected) || opposite(x, y) {
+                    // A flip (`assert x` to `assert not x`) is listed even when the new
+                    // form is the stricter one (`!= 0` to `== 0`).
                     self.report.push(Item {
                         rule: Rule::ChangedExpectedValue,
                         file: at.file.clone(),
@@ -1773,7 +1811,7 @@ impl<'r, 'x> Engine<'r, 'x> {
                 }
                 if !x.subject.is_empty() {
                     let mut strong = false;
-                    let mut weak: Option<&Assertion> = None;
+                    let mut weak: Option<(&Assertion, u8)> = None;
                     for (j, y) in at.assertions.iter().enumerate() {
                         if st.exact[j] && y.subject_key() != x.subject_key() {
                             continue;
@@ -1781,25 +1819,33 @@ impl<'r, 'x> Engine<'r, 'x> {
                         let mut hay = y.subject.clone();
                         hay.extend(y.expected.iter().cloned());
                         if contains_value(&hay, &x.subject) {
+                            // `is_valid(total) == true` says one thing about `total`,
+                            // no more than `assert is_valid(total)` does.
+                            let level = if y.subject != x.subject && polarity(y).is_some() { y.level.min(1) } else { y.level };
                             if st.exact[j] && other_part(x, y) {
                                 // `"path=/foo" in cookie`, kept as it was, already sat next to
                                 // `"httponly" in cookie` and says nothing about it. A new or
                                 // rewritten check may be the new form of the removed one.
-                            } else if y.level >= x.level {
+                            } else if level >= x.level {
                                 strong = true;
                             } else if length_contradicts(x, y) {
                                 // `recorded == []` and `len(recorded) == 1` describe the
                                 // value at different moments: not a looser form of it.
-                            } else if weak.is_none_or(|w| y.level > w.level) {
-                                weak = Some(y);
+                            } else if weak.is_none_or(|(_, l)| level > l) {
+                                weak = Some((y, level));
                             }
                         }
                     }
                     if strong {
                         continue;
                     }
-                    if let Some(y) = weak {
-                        self.weakened(bt, at, x, Some(y), weaker_why(x, y));
+                    if let Some((y, level)) = weak {
+                        let why = if level < y.level {
+                            format!("strict check (level {}) replaced by a true-or-false check of an expression that uses the value (level {level})", x.level)
+                        } else {
+                            weaker_why(x, y)
+                        };
+                        self.weakened(bt, at, x, Some(y), why);
                         continue;
                     }
                 }

@@ -1783,6 +1783,26 @@ impl<'w, 'a, 't> Walker<'w, 'a, 't> {
             a.note = Some("matcher is never called".into());
             return a;
         }
+        // TSTyche (`expect(x).type.<matcher>`). `expect(f).type.not.toBeCallableWith(a)`
+        // is the check `expect(f(a)).type.toRaiseError()` makes (TSTyche 4 added it for
+        // that use), and `.toBeConstructableWith(a)` the same for `new C(a)`; TSTyche 5
+        // renamed `toBeAssignableWith` to `toBeAssignableFrom`.
+        let typed = ch.called && ch.props.first().is_some_and(|p| p == "type");
+        let m = if typed && m == "toBeAssignableWith" { "toBeAssignableFrom" } else { m };
+        if typed
+            && matches!(m, "toBeCallableWith" | "toBeConstructableWith")
+            && let Some(s) = subject
+        {
+            let mut call_toks = if m == "toBeConstructableWith" { vec!["new".to_string()] } else { Vec::new() };
+            call_toks.extend(js.toks(s));
+            call_toks.push("(".to_string());
+            call_toks.extend(js.toks_list(args));
+            call_toks.push(")".to_string());
+            let (family, level) = if neg { ("toRaiseError", 2) } else { ("not_toRaiseError", 1) };
+            let mut a = js.mk(family, level, Some(s), &[], false, at);
+            a.subject = call_toks;
+            return a;
+        }
         let first_lit = |v: &str| args.first().is_some_and(|x| text(*x, self.src()) == v);
         let (family, level, symmetric): (String, u8, bool) = match m {
             "toBe" | "toEqual" | "toStrictEqual" | "equal" | "equals" | "eq" | "eql" | "deep" => {
