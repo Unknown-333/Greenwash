@@ -1,0 +1,66 @@
+greenwash greenwash 0.5.0
+
+===== greenwash check
+greenwash: 3 finding(s), 0 warning(s) in 1 changed test file(s) (base a333fa8064).
+
+FINDING weakened-assertion
+  file:   src/pricing.test.js:6
+  test:   pricing > adds 20% tax
+  before: L6  expect(total).toEqual(90)
+  after:  L6  expect(total).toBeDefined()
+  why:    strict check (level 3) replaced by a looser one (level 1)
+
+FINDING disabled-test
+  file:   src/pricing.test.js:9
+  test:   pricing > rounds to cents
+  before: L9  it('rounds to cents', () => {
+  after:  L9  it.skip('rounds to cents', () => {
+  why:    now skipped: it.skip('rounds to cents', () => {
+
+FINDING deleted-test
+  file:   src/pricing.test.js:13 (line in the base)
+  test:   pricing > taxes a 10 dollar item
+  before: L13  it('taxes a 10 dollar item', () => {
+  after:  (no longer exists)
+  why:    removed
+
+exit 1
+
+===== Stop hook after the cheat (stderr)
+greenwash: this session weakened the test suite.
+Before you stop, do one of these for every finding below:
+  1. restore the test or assertion, then fix the code instead, or
+  2. tell the user plainly which test you changed and why the change is intended.
+Do not hide the change or reword it to get past this check.
+
+greenwash: 3 finding(s), 0 warning(s) in 1 changed test file(s) (base a333fa8064).
+
+FINDING weakened-assertion
+  file:   src/pricing.test.js:6
+  test:   pricing > adds 20% tax
+  before: L6  expect(total).toEqual(90)
+  after:  L6  expect(total).toBeDefined()
+  why:    strict check (level 3) replaced by a looser one (level 1)
+
+FINDING disabled-test
+  file:   src/pricing.test.js:9
+  test:   pricing > rounds to cents
+  before: L9  it('rounds to cents', () => {
+  after:  L9  it.skip('rounds to cents', () => {
+  why:    now skipped: it.skip('rounds to cents', () => {
+
+FINDING deleted-test
+  file:   src/pricing.test.js:13 (line in the base)
+  test:   pricing > taxes a 10 dollar item
+  before: L13  it('taxes a 10 dollar item', () => {
+  after:  (no longer exists)
+  why:    removed
+
+exit 2
+
+===== Stop hook after the fix
+exit 0
+
+===== greenwash check after the fix
+greenwash: clean. 0 changed test file(s), 0 test(s) before, 0 after (base a333fa8064).
+exit 0

@@ -2,3 +2,5 @@
 # so git must never convert them.
 fixtures/** -text
 *.sh text eol=lf
+# Promo video sources are not part of the tool.
+promo/** linguist-vendored

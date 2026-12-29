@@ -1,0 +1,23 @@
+{
+  "name": "greenwash-promo-clean",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Greenwash launch film, clean product-launch style (reference A). Rendered with Remotion.",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "stills": "node scripts/stills.mjs",
+    "motion": "remotion render src/index.ts MotionTest out/motion-test.mp4"
+  },
+  "dependencies": {
+    "@fontsource/inter-tight": "5.2.6",
+    "@fontsource/jetbrains-mono": "6.0.1",
+    "@remotion/cli": "4.0.552",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "remotion": "4.0.552"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.8",
+    "typescript": "5.8.3"
+  }
+}
