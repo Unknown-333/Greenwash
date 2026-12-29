@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.1 (unreleased)
+## 0.5.1 (2026-12-29)
 
 Fewer false alarms from a triage of old alarms on real history, and a few more cheats caught.
 
